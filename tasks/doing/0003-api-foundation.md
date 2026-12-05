@@ -1,10 +1,10 @@
 ---
 id: 0003
 title: API foundation (v1 router, error model, server info, test fixtures)
-owner: unassigned
+owner: codex
 depends-on: 0002
 spec: docs/specs/sync-protocol.md §2, §14, §15; docs/architecture.md
-branch:
+branch: task/0003-api-foundation
 ---
 
 # 0003 — API foundation
