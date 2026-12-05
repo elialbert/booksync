@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from booksync.api.pagination import decode_page_token, encode_page_token
 from booksync.errors import ApiError
 from booksync.library.serialize import rest_book
-from booksync.models import Book
+from booksync.models import Book, Position
 from booksync.sync.revisions import allocate_rev, lock_sync_state
 
 
@@ -66,10 +66,11 @@ def remove_book(
 def list_books(
     session: Session,
     *,
+    user_id: UUID,
     q: str | None,
     tag: str | None,
     removed: bool,
-    sort: Literal["title", "added"],
+    sort: Literal["title", "added", "recent"],
     limit: int,
     page_token: str | None,
 ) -> dict:
@@ -100,8 +101,24 @@ def list_books(
         )
     if tag is not None:
         statement = statement.where(Book.tags.contains([tag]))
-    key = func.lower(Book.sort_title) if sort == "title" else Book.created_at
-    filters = {"q": q, "tag": tag, "removed": removed, "sort": sort}
+    if sort == "recent":
+        statement = statement.outerjoin(
+            Position,
+            (Position.book_id == Book.id)
+            & (Position.user_id == user_id)
+            & Position.deleted_at.is_(None),
+        )
+        # A finite sentinel keeps keyset pagination simple for unread books.
+        key = func.coalesce(Position.updated_at, datetime.min.replace(tzinfo=UTC))
+    else:
+        key = func.lower(Book.sort_title) if sort == "title" else Book.created_at
+    filters = {
+        "q": q,
+        "tag": tag,
+        "removed": removed,
+        "sort": sort,
+        **({"user_id": str(user_id)} if sort == "recent" else {}),
+    }
     if page_token is not None:
         token = decode_page_token(page_token)
         try:
@@ -110,7 +127,7 @@ def list_books(
             value = token["key"]
             if not isinstance(value, str):
                 raise ValueError
-            if sort == "added":
+            if sort != "title":
                 value = datetime.fromisoformat(value)
                 if value.tzinfo is None:
                     raise ValueError

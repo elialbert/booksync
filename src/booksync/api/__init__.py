@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from booksync.api.auth import router as auth_router
 from booksync.api.books import router as books_router
 from booksync.api.server import router as server_router
+from booksync.api.sync import router as sync_router
 from booksync.errors import PROBLEM_TYPE, Problem
 
 _problem_schema = Problem.model_json_schema()
@@ -37,3 +38,5 @@ router = APIRouter(
 router.include_router(server_router)
 router.include_router(auth_router)
 router.include_router(books_router)
+
+router.include_router(sync_router)

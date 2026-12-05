@@ -1,0 +1,206 @@
+import hashlib
+import json
+from datetime import UTC, datetime
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DataError
+from sqlalchemy.orm import Session
+
+from booksync.errors import ApiError, Problem
+from booksync.models import (
+    AppliedOp,
+    Book,
+    BookFile,
+    DevicePosition,
+    Position,
+    SyncState,
+)
+from booksync.sync.cursors import expired
+from booksync.sync.locators import validate_locator
+from booksync.sync.positions import position_entity
+from booksync.sync.revisions import lock_sync_state
+from booksync.sync.rules import position_status
+from booksync.sync.writes import write_fields
+
+
+class Operation(BaseModel):
+    op_id: UUID
+    type: str
+    action: str
+    base_rev: int = Field(strict=True, ge=0)
+    book_id: UUID | None = None
+    book: dict | None = None
+    fields: dict = Field(default_factory=dict)
+
+
+class PositionFields(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    locator: object
+    file_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    client_time: AwareDatetime | None = None
+
+
+def op_error(op_id: object, status: str, error: ApiError) -> dict:
+    return {
+        "op_id": str(op_id) if op_id is not None else None,
+        "status": status,
+        "error": Problem(
+            title=error.title,
+            status=error.status,
+            code=error.code,
+            detail=error.detail,
+            errors=error.errors,
+        ).model_dump(exclude_none=True),
+    }
+
+
+def invalid_op(code: str = "validation_failed") -> ApiError:
+    return ApiError(422, code, "Invalid operation", "Invalid sync operation")
+
+
+def payload_hash(raw: dict) -> bytes:
+    return hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in raw.items() if key != "op_id"},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+    ).digest()
+
+
+def resolve_book(session: Session, op: Operation) -> Book | None:
+    if op.book_id is not None:
+        return session.get(Book, op.book_id)
+    if op.book is None:
+        raise invalid_op()
+    sha256 = op.book.get("sha256")
+    if (
+        not isinstance(sha256, str)
+        or len(sha256) != 64
+        or any(char not in "0123456789abcdefABCDEF" for char in sha256)
+    ):
+        raise invalid_op()
+    book = session.scalar(
+        select(Book).join(BookFile).where(BookFile.blob_sha256 == sha256.lower())
+    )
+    if book is None:
+        raise ApiError(404, "book_not_found", "Book not found", "Upload the book first")
+    return book
+
+
+def apply_position(
+    session: Session, user_id: UUID, device_id: UUID, op: Operation
+) -> dict:
+    if op.type != "position" or op.action != "set":
+        raise invalid_op()
+    book = resolve_book(session, op)
+    if book is None or book.purged_at is not None:
+        return {"op_id": str(op.op_id), "status": "gone"}
+    fields = PositionFields.model_validate(op.fields)
+    progression = validate_locator(fields.locator)
+    now = datetime.now(UTC)
+    values = {
+        "locator": fields.locator,
+        "total_progression": progression,
+        "file_sha256": fields.file_sha256.lower(),
+        "client_time": fields.client_time,
+    }
+    report = insert(DevicePosition).values(
+        user_id=user_id, book_id=book.id, device_id=device_id, received_at=now, **values
+    )
+    session.execute(
+        report.on_conflict_do_update(
+            index_elements=["user_id", "book_id", "device_id"],
+            set_={**values, "received_at": now},
+        )
+    )
+    row = session.get(Position, (user_id, book.id))
+    status = position_status(
+        row.rev if row else None,
+        row.device_id if row else None,
+        op.base_rev,
+        device_id,
+        deleted=row is not None and row.deleted_at is not None,
+    )
+    if status == "applied":
+        if row is None:
+            row = Position(user_id=user_id, book_id=book.id)
+        # Writer identity is part of the stored position. Server receipt time
+        # alone does not turn an identical report into a new feed revision.
+        write_fields(session, row, {**values, "device_id": device_id})
+        session.add(row)
+        session.flush()
+    result = {
+        "op_id": str(op.op_id),
+        "status": status,
+        "rev": row.rev,
+    }
+    if status == "conflict":
+        result["conflicts"] = [
+            {
+                "field": "locator",
+                "server": row.locator,
+                "yours": fields.locator,
+            }
+        ]
+        result["entity"] = position_entity(session, row)
+    return result
+
+
+def push_ops(
+    session: Session, user_id: UUID, device_id: UUID, epoch: str | None, ops: list
+) -> dict:
+    lock_sync_state(session)
+    state = session.get(SyncState, 1)
+    # Check the complete envelope before any op, including malformed ops whose
+    # base_rev is nevertheless a valid integer from another timeline.
+    bases = [raw.get("base_rev", 0) for raw in ops if isinstance(raw, dict)]
+    if (
+        epoch is not None
+        and epoch != state.epoch
+        or any(type(base) is int and base > state.head_rev for base in bases)
+    ):
+        raise expired("epoch_changed")
+    if epoch is None and any(base != 0 for base in bases):
+        raise ApiError(400, "bad_request", "Bad request", "An epoch is required")
+    results = []
+    for raw in ops:
+        op_id = raw.get("op_id") if isinstance(raw, dict) else None
+        try:
+            with session.begin_nested():
+                op = Operation.model_validate(raw)
+                op_id = op.op_id
+                digest = payload_hash(raw)
+                stored = session.get(AppliedOp, (user_id, op.op_id))
+                if stored is not None:
+                    if stored.payload_hash != digest:
+                        raise invalid_op("op_id_reused")
+                    result = {**stored.result, "replayed": True}
+                else:
+                    result = apply_position(session, user_id, device_id, op)
+                    if result["status"] in {"applied", "merged", "conflict", "gone"}:
+                        session.add(
+                            AppliedOp(
+                                user_id=user_id,
+                                op_id=op.op_id,
+                                payload_hash=digest,
+                                rev=result.get("rev"),
+                                result=result,
+                            )
+                        )
+                session.flush()
+        except (ValidationError, ValueError, UnicodeError, DataError):
+            result = op_error(op_id, "rejected", invalid_op())
+        except ApiError as exc:
+            result = op_error(
+                op_id, "retry" if exc.code == "book_not_found" else "rejected", exc
+            )
+        results.append(result)
+    head_rev = session.scalar(select(SyncState.head_rev).where(SyncState.id == 1))
+    session.commit()
+    return {"results": results, "head_rev": head_rev}

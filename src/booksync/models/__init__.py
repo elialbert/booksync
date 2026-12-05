@@ -2,5 +2,17 @@
 
 from booksync.models.auth import Device, SyncState, Token, User
 from booksync.models.library import Blob, Book, BookFile
+from booksync.models.sync import AppliedOp, DevicePosition, Position
 
-__all__ = ["Blob", "Book", "BookFile", "Device", "SyncState", "Token", "User"]
+__all__ = [
+    "AppliedOp",
+    "DevicePosition",
+    "Position",
+    "Blob",
+    "Book",
+    "BookFile",
+    "Device",
+    "SyncState",
+    "Token",
+    "User",
+]
