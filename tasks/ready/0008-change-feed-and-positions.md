@@ -10,7 +10,7 @@ branch:
 # 0008 — Change feed and positions
 
 The core of sync. Get the engine right with one entity (positions) plus
-books in the pull; 0009 adds annotations and book edits to the same engine.
+books in the pull; 0009 adds annotations, book edits and book states to the same engine.
 
 ## Deliverables
 
@@ -35,7 +35,8 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
    for rev < `min_valid_rev`).
    Afterwards, in a separate short transaction, set
    `devices.last_pull_rev = GREATEST(COALESCE(last_pull_rev, 0), rev)`.
-   Structure the union so adding `annotations` in 0009 is one more branch.
+   Structure the union so 0009 adds `annotations` and `book_states` as one
+   branch each.
 5. **`POST /v1/sync/push`** (§7.3):
    - take the server-wide lock first (`SELECT … FOR UPDATE` on the one
      `sync_state` row);
@@ -69,7 +70,7 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
 
 ## Out of scope
 
-Annotations, book metadata ops (0009). Tombstone pruning, purge (0010).
+Annotations, book metadata ops, book states (0009). Tombstone pruning, purge (0010).
 
 ## Done when
 

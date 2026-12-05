@@ -14,7 +14,8 @@ branch:
 1. **Migration + models** for `blobs`, `books`, `book_files` (§5): library
    tables with no `user_id` (one shared household library, §4).
    `book_files` has `UNIQUE (blob_sha256)`. Include `books.rev` and
-   `field_meta`, unused until 0009.
+   `field_meta` (this task writes only `field_meta.removed`; 0009 adds the
+   other edits).
 2. **`sync/revisions.py`: `allocate_rev(session) -> int`** using
    `UPDATE sync_state SET head_rev = head_rev + 1 RETURNING head_rev` on the
    one server-wide row (§7.1). Test that two concurrent transactions (from
@@ -34,7 +35,10 @@ branch:
    fallback for now: OPF `dc:title`, else filename.
 5. **`POST /v1/books`** (scope `write`): multipart only, `file` (+ optional
    hex `sha256`). Enforce `max_upload_mb` while streaming (`413`). Verify
-   digest (`422 checksum_mismatch`). Library-wide dedup by sha256, whoever
+   digest (`422 checksum_mismatch`). Validation, metadata and the blob
+   rename happen first; then one short transaction takes the `sync_state`
+   lock (§10.1), checks dedup inside it and inserts `blobs` with
+   `ON CONFLICT DO NOTHING`. Library-wide dedup by sha256, whoever
    uploaded it first: existing → `200` with `deduplicated: true`; if it was removed, un-remove it as a real
    write (new rev, `field_meta.removed = {rev, device}`). New → `201`, rev
    allocated, `field_meta` empty. Response shape per §10.1.
@@ -44,7 +48,9 @@ branch:
 6. **`GET /v1/books`** (the shared library: paged, `q` on title/author,
    `removed` filter, sort `title|added`), **`GET /v1/books/{id}`**,
    **`DELETE /v1/books/{id}`** (soft remove for everyone, by any user with
-   `write`, new rev; `?purge=true` is 0010's, return 400 for now).
+   `write`: new rev and `field_meta.removed = {rev, device}`; already
+   removed → no-op, no new rev; `?purge=true` is 0010's, return 400 for
+   now). 0009 reroutes it through the merge engine.
 7. **`GET /v1/books/{id}/file`** with single-range `Range`, `If-Range`,
    `If-None-Match`, and the §10.3 headers (`ETag`, `Content-Digest`,
    `Accept-Ranges`, `X-Content-Type-Options: nosniff`, sanitized
@@ -60,7 +66,9 @@ search indexing (0011; just set `index_state='pending'`), the change feed
 ## Done when
 
 Tests: upload, dedup, re-upload of a removed book un-removes it
-with a new rev, the same bytes uploaded by a second user return the first
+with a new rev, `DELETE` records `field_meta.removed` and a second `DELETE`
+allocates no rev, two users uploading the same new file concurrently get one
+book (one `201`, one `200`, no `500`), the same bytes uploaded by a second user return the first
 user's book (`deduplicated: true`, one book, one blob), a second user lists,
 downloads and can remove a book the first uploaded,
 checksum mismatch, invalid EPUB, zip bomb (with lying size headers), too

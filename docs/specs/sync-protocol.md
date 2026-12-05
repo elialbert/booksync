@@ -25,7 +25,7 @@ Contents: [1 Principles](#1-principles) ·
 | --- | --- |
 | Offline-first client | The client's local store is authoritative for reading. Sync is a background reconciliation, never on the reading path. |
 | The server orders, clocks don't | Every accepted change gets a **server revision** (`rev`) from one server-wide counter. Ordering and conflict detection use `rev` and `base_rev` preconditions. Client timestamps are stored for display only. |
-| Stable identities | Rows are keyed by UUIDs (annotations: client-generated) or by `(user, book)` (positions). Nothing mutable is keyed by a locator or locator hash. |
+| Stable identities | Rows are keyed by UUIDs (annotations: client-generated) or by `(user, book)` (positions, book states). Nothing mutable is keyed by a locator or locator hash. |
 | Lossless | Readium Locator JSON is stored verbatim. Client-specific extras ride in an opaque `client_data` object that the server round-trips untouched. |
 | Idempotent writes | Every push op carries a client `op_id`. Replays return the stored result. |
 | Small and boring | Postgres, files on disk, one process. No queue service, no CRDT library. |
@@ -51,7 +51,7 @@ Contents: [1 Principles](#1-principles) ·
 
 | Entity | Notes |
 | --- | --- |
-| **User** | A member of the household. A server may have several; they share one library (§4) and each has their own devices, tokens, positions, annotations and (later) reading sessions. No self-registration and no user-management API in v1: users are created with the CLI (`booksync user add <name>`). A user with `disabled_at` set cannot log in, and all their tokens get `401 user_disabled`. |
+| **User** | A member of the household. A server may have several; they share one library (§4) and each has their own devices, tokens, positions, book states (`favorite`), annotations and (later) reading sessions. No self-registration and no user-management API in v1: users are created with the CLI (`booksync user add <name>`). A user with `disabled_at` set cannot log in, and all their tokens get `401 user_disabled`. |
 | **Device** | One install of a client, or one agent/script identity. Every token is bound to exactly one device, so every write has a `device_id`. |
 | **Token** | Opaque bearer secret, `bks_` + 32 random bytes base32 (no padding). The server stores only `sha256(token)` and an 8-char display prefix. Long-lived, revocable, optional expiry. No JWT, no refresh tokens. |
 
@@ -430,7 +430,7 @@ Response, one result per op, in order:
 | --- | --- | --- |
 | `applied` | Every field was written (or already had that value). | Record `rev`; clear the op. |
 | `merged` | Written, but the server combined at least one field with a concurrent change (section 8). `entity` is the result. | Replace local row with `entity`; clear op. |
-| `conflict` | Fields listed in `conflicts` were not written because another device changed them after `base_rev`; the op's other fields were written. `entity` is the current server row. | Annotations and books: adopt `entity`, clear op; may surface it, and re-push with the new `base_rev` if the user insists. Positions: keep the local position and record an offer (§16.6). |
+| `conflict` | Fields listed in `conflicts` were not written because another device changed them after `base_rev`; the op's other fields were written. `entity` is the current server row. | Annotations, books and book states: adopt `entity`, clear op; may surface it, and re-push with the new `base_rev` if the user insists. Positions: keep the local position and record an offer (§16.6). |
 | `gone` | Target is tombstoned. | Delete locally; clear op. |
 | `rejected` | Invalid (`error` has a problem object). | Clear op; log. Never retry unchanged. |
 | `retry` | Temporarily impossible, e.g. `book_not_found` before upload. | Keep op; retry later. |
@@ -487,7 +487,7 @@ own outbox orders them). No rule reads client clocks.
 | **Book metadata** scalar fields, concurrent | Server value kept. | `conflict` |
 | **Book `tags`**, concurrent | Union of server and incoming sets. | `merged` |
 | **Book state** `favorite` | Inserts the row if missing; otherwise like a book scalar field (concurrent → server value kept). Applies to a removed book. | `applied` / `conflict` |
-| **Book `removed`** | Ordinary shared field: any user's remove hides the book from everyone's library and search. Soft and reversible: no position or annotation of any user is touched. Un-removing (any user, by `removed=false` or by re-uploading the same bytes, which writes `removed=false` with a new `rev` and `field_meta.removed`) brings the book back for everyone with every user's position and annotations as they were. | per field |
+| **Book `removed`** | Ordinary shared field: any user's remove hides the book from everyone's library and search. Soft and reversible: no position, book state or annotation of any user is touched. Removing goes through this rule from push and from `DELETE /v1/books/{id}` alike, so it always records `field_meta.removed`; removing a removed book is a no-op. Un-removing (any user, by `removed=false` or by re-uploading the same bytes through either upload path, which writes `removed=false` with a new `rev` and `field_meta.removed`) brings the book back for everyone with every user's position, book state and annotations as they were. | per field |
 | **Book purge** (`DELETE /v1/books/{id}?purge=true`, REST only, any user with a `device`-kind token) | Tombstones the book and **every user's** position, book state and annotations on it (each its own consecutive `rev`), deletes their `device_positions` and the `book_files`; blob GC removes unreferenced blobs. Irreversible. Re-uploading the same bytes later creates a new `book_id`. | – |
 | Any op referencing a purged book | Ignored. | `gone` |
 
@@ -501,7 +501,7 @@ server row. Devices never merge independently, so they cannot disagree.
 | Item | Rule |
 | --- | --- |
 | Tombstones | Annotation rows with `deleted_at`, book rows with `purged_at`, position and book state rows with `deleted_at` (purge only). Payload nulled except ids and `book_id`. They appear in the feed as `"deleted": true`. |
-| Retention | `BOOKSYNC_TOMBSTONE_RETENTION_DAYS` (default 180). A daily in-process job (and CLI `booksync sync prune`) hard-deletes older tombstones of every user and sets the server-wide `sync_state.min_valid_rev = GREATEST(min_valid_rev, <highest pruned rev>)`. |
+| Retention | `BOOKSYNC_TOMBSTONE_RETENTION_DAYS` (default 180). A daily in-process job (and CLI `booksync sync prune`) hard-deletes older tombstones of every user and sets the server-wide `sync_state.min_valid_rev = GREATEST(min_valid_rev, <highest pruned rev>)`. In one transaction it deletes child tombstones (annotations, book states, positions) before book tombstones, and takes the highest pruned rev across all four tables, so a foreign key never blocks the delete or cascades away a higher-rev child unseen. |
 | Stale cursor | `410 cursor_expired` per the checks in §7.2 (pull) and §7.3 (push). The `reason` selects one of the two reconciliations below. |
 | Full resync, `reason: "pruned"` | The server deleted data the client missed. Client pulls with no cursor (snapshot mode, §7.2) until `has_more=false`, staging the ids it sees. Snapshot pages are not checked against `min_valid_rev`, and the last page returns an incremental cursor at `head_rev`, so this always terminates. Then, in one local transaction: upsert all seen rows as server baselines (rows with pending outbox ops keep their local values, §16.4); delete local synced rows (ones that have a server rev) that were not seen and have no pending ops; keep rows that exist only in the outbox (never pushed). Then store the new cursor and epoch, and push the outbox unchanged. The epoch is the same, so existing ops stay valid. |
 | Device staleness | `GET /v1/devices` shows `last_pull_rev` and `last_seen_at`, so a user can see which device would need a full resync. Pruning does not wait for stale devices. `min_valid_rev` is server-wide, so a device idle past retention resyncs even if only another user's tombstones were pruned; that costs a snapshot, nothing more. |
@@ -517,9 +517,16 @@ optional `sha256` (hex, verified if given). One encoding only, e.g.
 `curl -F file=@book.epub`. Max `BOOKSYNC_MAX_UPLOAD_MB` (default 200).
 
 Server steps: stream to a temp file under `data_dir` while hashing → verify
-the digest if supplied (`422 checksum_mismatch`) → validate EPUB → dedup against the library →
-atomic rename into the blob store → create book, extract metadata and cover →
-allocate rev → queue search indexing.
+the digest if supplied (`422 checksum_mismatch`) → validate EPUB → extract
+metadata and cover → atomic rename into the blob store (if the blob already
+exists, discard the temp file) → **one short transaction holding the
+`sync_state` lock** (§7.1): dedup against the library, insert `blobs` rows
+with `ON CONFLICT DO NOTHING`, then either create the book (`201`) or return
+the existing one (`200`, `deduplicated`, un-removing it if removed, §4) →
+allocate rev → commit → queue search indexing. Taking the lock before the
+dedup check means two users uploading the same new file at once get one
+book, not a unique-constraint error, and a concurrent purge cannot
+interleave.
 
 EPUB validation (`422 invalid_epub`), shared by every code path that opens a
 zip (validation, metadata, covers, text extraction):
@@ -545,10 +552,10 @@ A minimal tus-like protocol, no extra dependency.
 
 | Request | Response |
 | --- | --- |
-| `POST /v1/uploads` `{"sha256": "9f86d0…", "size": 482113, "filename": "lhod.epub"}` | `201 {"id": "u-…", "offset": 0, "expires_at": "…", "chunk_size": 8388608}`, or `200 {"status": "exists", "book": {…}}` if the library already has these bytes |
+| `POST /v1/uploads` `{"sha256": "9f86d0…", "size": 482113, "filename": "lhod.epub"}` | `201 {"id": "u-…", "offset": 0, "expires_at": "…", "chunk_size": 8388608}`, or `200 {"status": "exists", "book": {…}}` if the library already has these bytes. If that book is removed, the server first un-removes it as §4 says (under the `sync_state` lock: new `rev`, `field_meta.removed` = this device), so `book` carries `removed: false` and the new `rev`. |
 | `HEAD /v1/uploads/{id}` | `204`, `Upload-Offset: <n>` |
 | `PATCH /v1/uploads/{id}` with `Upload-Offset: <n>`, `Content-Type: application/offset+octet-stream`, body = next chunk | `204` + new `Upload-Offset`; `409 upload_offset_mismatch` (with current offset) if `n` ≠ stored offset |
-| final `PATCH` (offset reaches `size`) | Server re-hashes the assembled file, then proceeds as 10.1: `201 {"book": …}` or `422 checksum_mismatch` (upload discarded) |
+| final `PATCH` (offset reaches `size`) | Server re-hashes the assembled file, then proceeds as 10.1: `201 {"book": …}`, `200 {"book": …, "deduplicated": true}` if the same bytes reached the library during the upload (un-removed if removed), or `422 checksum_mismatch` (upload discarded) |
 | `DELETE /v1/uploads/{id}` | `204`, abandons |
 
 Upload sessions belong to the user who started them (another user's upload
@@ -586,9 +593,9 @@ current row. Only `/v1/sync/push` does per-field partial application.
 | Method and path | Purpose |
 | --- | --- |
 | `GET /v1/books?q=&tag=&removed=false&sort=title\|added\|recent&limit=&page_token=` | List the shared library. `q` matches title, author, series. `sort=recent` uses the caller's positions. |
-| `GET /v1/books/{id}` | One book, with the caller's `position` and `favorite` embedded. |
-| `PATCH /v1/books/{id}` | Edit metadata (any user). A `favorite` field in the body writes the caller's book state in the same transaction (last-writer-wins: `If-Match` applies to the book row only). `409 precondition_failed` with the current row when `If-Match` is stale and a field conflicts. |
-| `DELETE /v1/books/{id}` | Soft remove for everyone (`removed=true`, §8). `?purge=true` purges, including every user's positions, book states and annotations; requires a `device`-kind token (`403 forbidden`). |
+| `GET /v1/books/{id}` | One book, with the caller's `position` and `favorite` embedded (`favorite: false` when the caller has no book state row). |
+| `PATCH /v1/books/{id}` | Edit metadata (any user). A `favorite` field in the body writes the caller's book state in the same transaction (last-writer-wins: `If-Match` applies to the book row only); changing both the book and the book state allocates two consecutive revs. The response embeds `favorite` like `GET`. `409 precondition_failed` with the current row when `If-Match` is stale and a field conflicts. |
+| `DELETE /v1/books/{id}` | Soft remove for everyone: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed. `?purge=true` purges, including every user's positions, book states and annotations; requires a `device`-kind token (`403 forbidden`). |
 | `GET /v1/books/{id}/positions` | The caller's current position plus each of the caller's devices' last reported position (for "furthest read"). |
 | `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `?format=markdown` exports. |
 | `POST /v1/books/{id}/annotations` | Create; `id` optional (server generates). |
@@ -644,7 +651,7 @@ navigation document as JSON. (Phase 3 unless trivial.)
 | Feature | Sketch |
 | --- | --- |
 | Reading history and stats | Per-user `reading_sessions` table (Q8: history is derived from these, no position log; start simple): `user_id`, client UUID, `book_id`, `device_id`, `client_started_at`, `duration_s`, `start_progression`, `end_progression`, `pages`. Insert-only push op (`type: "session"`), idempotent by id, no conflicts. `GET /v1/stats?from=&to=` aggregates the caller's sessions. Client times are fine here: they are facts about the session, not ordering. |
-| Import/export | `GET /v1/export` streams a zip: `manifest.json` (the library's books plus the caller's positions, annotations and sessions, in the feed's JSON shapes) + `books/<sha256>.epub`. `POST /v1/import` accepts the same; ids preserved, dedup by sha256. Also Markdown annotation export. |
+| Import/export | `GET /v1/export` streams a zip: `manifest.json` (the library's books plus the caller's positions, book states, annotations and sessions, in the feed's JSON shapes) + `books/<sha256>.epub`. `POST /v1/import` accepts the same; ids preserved, dedup by sha256. Also Markdown annotation export. |
 | Collections | `collections` + `collection_books`, both feed entities, same rules. **Shared** household shelves, like `tags` (any user edits them); no per-user collections. |
 | MCP server | Thin wrapper over the REST API with an `api` token. |
 | User management API | `POST/GET/PATCH /v1/users` behind an `admin` scope, if the CLI proves insufficient. |
@@ -759,7 +766,8 @@ client:
    local book (unique by fingerprint) to the new `book_id`. Book rows are
    shared, so a pulled book change may come from another user: a book
    pulled with `removed: true` is hidden from the library, but its local
-   position and annotations are kept, since un-removing restores them.
+   position, book state and annotations are kept, since un-removing restores
+   them.
 8. **Books before ops.** Uploads (or claims) a book before pushing ops that
    reference it; ops that return `retry` stay queued.
 9. **Account partitioning.** Partitions local sync state per (server URL,
@@ -874,3 +882,21 @@ follow from Q4:
 | Q5: English stemming everywhere | `book_text.ts_config`, per-book language detection and the per-config sub-query merge are removed; `tsv` is `to_tsvector('english', text)` with one GIN index and one query (§5, §12). |
 | Q9: per-user `favorite` | `books.favorite` and `book/update`'s `favorite` removed. New per-user `book_states` table and feed entity `book_state` (`id` = `book_id`), written by `book_state/update`, scalar conflict rule, tombstoned by purge (§5, §7, §8, §9, §11, §16.7). |
 | Q10: purge needs a device token | `DELETE /v1/books/{id}?purge=true` returns `403 forbidden` to `api` tokens (§3.1, §8, §11, §15). |
+
+### Third round — review
+
+Cross-vendor review (Antigravity) of the third-round changes. Blocking
+findings:
+
+| # | Finding | Change |
+| --- | --- | --- |
+| T1 | `POST /v1/uploads` `exists` did not un-remove a removed book, so re-importing in the app left it hidden | `exists` un-removes first (new `rev`, `field_meta.removed`) and returns `removed: false` (§10.2). 0012 tests it. |
+| T2 | `DELETE /v1/books/{id}` didn't record `field_meta.removed`, so a stale offline un-remove would silently win | REST remove is a `removed=true` write through the merge engine: `field_meta.removed`, `If-Match`, no-op if already removed (§8, §11). 0006 records it directly; 0009 routes it through the engine. |
+
+Non-blocking findings adopted: upload commit runs in one short transaction
+holding the `sync_state` lock, with the dedup check inside it and `ON
+CONFLICT DO NOTHING` on `blobs`; final resumable `PATCH` may return `200`
+dedup (§10.1, §10.2). Pruning deletes child tombstones before books and
+takes the highest rev across all four tables (§9, 0010). Book-state wording
+added to §1, §3.1, §7.3, §8, §11, §13 and §16.7; 0008, 0009 and 0010 task
+lists updated.

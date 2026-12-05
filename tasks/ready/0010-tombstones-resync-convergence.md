@@ -18,8 +18,10 @@ branch:
    each with its own consecutive rev; deletes their `device_positions` and
    the `book_files` rows. Later ops on the book → `gone`.
 2. **Pruning** (`sync/prune.py`): hard-delete tombstones (of all users)
-   older than `tombstone_retention_days`, set `sync_state.min_valid_rev =
-   GREATEST(min_valid_rev, highest pruned rev)`, delete `applied_ops` older
+   older than `tombstone_retention_days`, in one transaction, children
+   (annotations, book states, positions) before books; set
+   `sync_state.min_valid_rev = GREATEST(min_valid_rev, highest pruned rev)`
+   with the highest rev taken across all four tables; delete `applied_ops` older
    than 30 days, and delete unreferenced blobs (no `book_files` or
    `books.cover_sha256` reference, older than 1 hour, to avoid racing an
    upload; `book_text` rows go with them via the cascade once 0011 lands).
@@ -55,8 +57,11 @@ branch:
    - a background sync with a concurrent position from another device never
      moves the local position (an offer is recorded instead);
    - two users: one removes a book and un-removes it, and the other's
-     annotations and position survive unchanged; one purges it, and the
-     other's client drops the book and its annotations via tombstones;
+     annotations, position and `favorite` survive unchanged; one purges it,
+     and the other's client drops the book, its annotations and its book
+     state via tombstones;
+   - pruning a purged book whose child tombstones have higher revs than the
+     book's sets `min_valid_rev` to the highest of them;
    - an `api` token with `write` can remove a book but gets `403 forbidden`
      on purge.
 

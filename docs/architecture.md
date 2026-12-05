@@ -36,7 +36,7 @@ to it.
 | `auth/` | Argon2id passwords, token minting and hashing, `current_principal` dependency (user, device, token kind, scopes; rejects disabled users), trusted-proxy-aware login rate limit | §3 |
 | `storage/` | Content-addressed blob store: streaming write + hash to temp, atomic rename, open for range reads, GC of unreferenced blobs, upload scratch files | §10 |
 | `epub/` | One safe zip reader (entry count, path checks, streaming decompressed-size cap) used by everything below; `defusedxml` OPF/container parsing, metadata, raster-only cover, spine text extraction | §10.1, §12 |
-| `library/` | The shared household library: book creation from a stored blob, library-wide dedup, metadata edits, removal and purge; `serialize_book()`, the one `book.data` shape used by REST, the feed and search | §4, §7.2, §11 |
+| `library/` | The shared household library: book creation from a stored blob, library-wide dedup (checked under the `sync_state` lock), metadata edits, removal and purge; `serialize_book()`, the one `book.data` shape used by REST, the feed and search | §4, §7.2, §11 |
 | `sync/` | `allocate_rev` (the one server-wide counter lock), incremental and snapshot cursors, pull query (all books plus the caller's own rows), push engine (epoch check, lock, payload-hashed `applied_ops`), per-entity merge rules (`rules.py`, pure functions), tombstone pruning, epoch reset | §7–9 |
 | `search/` | Indexing worker (polls `book_files.index_state`), one `english`-config FTS query over the library and snippet-to-locator mapping | §12 |
 | `jobs.py` | Small registry of in-process periodic tasks (created in 0003; later tasks register into it): index sweep, tombstone/op pruning, expired uploads, blob GC | §9, §10.2 |

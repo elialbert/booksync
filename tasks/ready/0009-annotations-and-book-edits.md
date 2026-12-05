@@ -16,8 +16,8 @@ branch:
    `PATCH /v1/books/{id}` accept any user's write.
    Also `book_states` (§5), PK `(user_id, book_id)`, holding the per-user
    `favorite` (`books` has no `favorite` column).
-2. **Push ops** `annotation/upsert` and `annotation/delete`, and
-   `book/update`, implementing every annotation and book row of the §8
+2. **Push ops** `annotation/upsert`, `annotation/delete`, `book/update` and
+   `book_state/update`, implementing every annotation, book and book state row of the §8
    table on 0008's engine:
    - `field_meta`: every provided annotation field recorded at creation;
      book fields with no entry count as rev 0;
@@ -38,8 +38,11 @@ branch:
 3. Add the caller's `annotations` and `book_states` to the pull union with the §7.2 `data` shapes;
    tombstones as `"deleted": true` with only `book_id`.
 4. **REST** (§11): `PATCH /v1/books/{id}` (a `favorite` in the body writes
-   the caller's book state, last-writer-wins; the caller's `favorite` is
-   embedded in `GET /v1/books/{id}`), `GET /v1/books/{id}/annotations`
+   the caller's book state, last-writer-wins, two consecutive revs when both
+   change; the caller's `favorite` is embedded in `GET /v1/books/{id}`,
+   `false` without a row), `DELETE /v1/books/{id}` without `purge` rerouted
+   from 0006's direct write through the engine as `removed=true` (honours
+   `If-Match`), `GET /v1/books/{id}/annotations`
    (order `total_progression NULLS LAST, created_at, id`;
    `?format=markdown`), `POST /v1/books/{id}/annotations`,
    `GET/PATCH/DELETE /v1/annotations/{id}`, `GET /v1/annotations?q=`
@@ -66,5 +69,7 @@ first edit of an OPF-extracted book title never conflicts; uppercase UUIDs
 in, lowercase out; **lossless round trip** of a highlight carrying a full
 Readium Locator with `text`, `partialCfi`, unknown extra keys and a nested
 `client_data` (pull returns JSON equal to what was pushed). REST tests incl.
-`If-Match` and that a 409 leaves the row unchanged. Lint, format and tests
+`If-Match` and that a 409 leaves the row unchanged; a REST remove followed
+by a push of `removed: false` with a `base_rev` older than the remove →
+`conflict`. Lint, format and tests
 pass against Postgres.
