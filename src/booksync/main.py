@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -11,9 +12,15 @@ from sqlalchemy.orm import Session
 from booksync.config import Settings
 from booksync.db import create_db_engine, get_session
 
+logger = logging.getLogger(__name__)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings if settings is not None else Settings()
+    # Uvicorn supports TRACE (5), below Python's built-in DEBUG level.
+    log_level = 5 if settings.log_level == "trace" else settings.log_level.upper()
+    logging.basicConfig(level=log_level)
+    logging.getLogger().setLevel(log_level)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -34,7 +41,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def readyz(session: Annotated[Session, Depends(get_session)]) -> JSONResponse:
         try:
             session.execute(text("SELECT 1"))
-        except SQLAlchemyError:
+        except SQLAlchemyError as exc:
+            logger.warning("Database readiness check failed: %s", exc)
             return JSONResponse(status_code=503, content={"status": "unavailable"})
         return JSONResponse(content={"status": "ready"})
 
