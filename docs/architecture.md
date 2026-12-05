@@ -36,16 +36,22 @@ to it.
 | `auth/` | Argon2id passwords, token minting and hashing, `current_principal` dependency (user, device, token kind, scopes; rejects disabled users), trusted-proxy-aware login rate limit | §3 |
 | `storage/` | Content-addressed blob store: streaming write + hash to temp, atomic rename, open for range reads, GC of unreferenced blobs, upload scratch files | §10 |
 | `epub/` | One safe zip reader (entry count, path checks, streaming decompressed-size cap) used by everything below; `defusedxml` OPF/container parsing, metadata, raster-only cover, spine text extraction | §10.1, §12 |
-| `library/` | Book creation from a stored blob, per-user dedup, metadata edits, removal and purge; `serialize_book()`, the one `book.data` shape used by REST, the feed and search | §4, §7.2, §11 |
-| `sync/` | `allocate_rev` (per-user counter lock), incremental and snapshot cursors, pull query, push engine (epoch check, lock, payload-hashed `applied_ops`), per-entity merge rules (`rules.py`, pure functions), tombstone pruning, epoch reset | §7–9 |
-| `search/` | Indexing worker (polls `book_files.index_state`, records `ts_config`), per-config FTS query and snippet-to-locator mapping | §12 |
+| `library/` | The shared household library: book creation from a stored blob, library-wide dedup, metadata edits, removal and purge; `serialize_book()`, the one `book.data` shape used by REST, the feed and search | §4, §7.2, §11 |
+| `sync/` | `allocate_rev` (the one server-wide counter lock), incremental and snapshot cursors, pull query (all books plus the caller's own rows), push engine (epoch check, lock, payload-hashed `applied_ops`), per-entity merge rules (`rules.py`, pure functions), tombstone pruning, epoch reset | §7–9 |
+| `search/` | Indexing worker (polls `book_files.index_state`), one `english`-config FTS query over the library and snippet-to-locator mapping | §12 |
 | `jobs.py` | Small registry of in-process periodic tasks (created in 0003; later tasks register into it): index sweep, tombstone/op pruning, expired uploads, blob GC | §9, §10.2 |
 | `cli.py` | `booksync user add/passwd/disable`, `token add`, `sync prune`, `sync reset-epoch`. The only user-management interface in v1. | §3, §9 |
 
 ## Rules that cut across modules
 
-- **Every user-data query filters on `user_id`** from the principal. Other
+- **One shared library, per-user reading state.** Library tables (`blobs`,
+  `books`, `book_files`, `book_text`) have no `user_id`; any authenticated
+  user reads them and any `write` token changes them. Every query on a
+  per-user table (devices, tokens, positions, device positions, annotations,
+  applied ops, uploads) filters on `user_id` from the principal; other
   users' ids return 404.
+- **One revision counter for the server**, not per user, so shared book
+  changes and each user's own changes share one ordered feed and cursor.
 - **Every feed mutation goes through `sync/`**: REST edits call the same push
   engine as `/v1/sync/push`, so revisions, `field_meta` and conflict rules have
   exactly one implementation.
@@ -54,8 +60,8 @@ to it.
 - **Merge rules are pure functions** of (current row, op, device) → (new row,
   status). They are unit-tested without a database; the push engine handles
   locking, revs and persistence.
-- **Blobs are immutable and shared;** ownership lives in `book_files`.
-  Downloads authorize through the user's book, never by hash.
+- **Blobs are immutable;** `book_files` maps them to library books.
+  Downloads go through a `book_id`, never by hash.
 - **Background work runs in-process** (asyncio tasks started in the lifespan)
   and is idempotent, so a restart just re-sweeps. Nothing requires a second
   container.

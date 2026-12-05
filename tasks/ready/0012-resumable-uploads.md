@@ -16,7 +16,8 @@ the client starts with single-shot uploads.
 
 1. **Migration + model** for `uploads` (§5).
 2. **Endpoints** per §10.2: `POST /v1/uploads` (returns `exists` with the
-   book when the user already has those bytes; checks `size` against
+   book when the shared library already has those bytes, whoever uploaded
+   them; checks `size` against
    `max_upload_mb`), `HEAD`, `PATCH` with `Upload-Offset` and
    `application/offset+octet-stream` (append to
    `<data_dir>/uploads/<id>`, fsync, update offset; `409
@@ -37,5 +38,6 @@ Parallel chunk uploads, the tus protocol's extensions.
 
 Tests: chunked upload in 3 parts, resume after a simulated interruption
 (HEAD then continue), offset mismatch, oversize, checksum mismatch, dedup
-short-circuit, cross-user isolation, expiry. Lint, format and tests pass
+short-circuit (including for bytes another user uploaded), another user's
+upload id → 404, expiry. Lint, format and tests pass
 against Postgres.

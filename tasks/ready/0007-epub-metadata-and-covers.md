@@ -31,7 +31,7 @@ branch:
 4. **`GET /v1/books/{id}/cover`** with `ETag`, `304`,
    `X-Content-Type-Options: nosniff`; `404 no_cover`. `serialize_book()`
    emits `cover_url` only when a cover exists.
-5. A one-off CLI `booksync books reextract [--user U]` that re-runs
+5. A one-off CLI `booksync books reextract` that re-runs
    extraction for books whose fields were never edited (`field_meta` empty).
 
 ## Out of scope

@@ -23,8 +23,9 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
    `s:<epoch>:<rev>`, opaque to clients (URL-safe base64 of that form).
    Every pull response also returns `epoch` explicitly.
 4. **`GET /v1/sync/changes`** (§7.2): `REPEATABLE READ` read-only
-   transaction; `UNION ALL` over `books` and `positions` by `(user_id, rev)`
-   ordered by rev; `limit` default 500 max `pull_max_limit`; book `data` via
+   transaction; `UNION ALL` over all `books` (shared library, by `rev`) and
+   the caller's `positions` (by `(user_id, rev)`), ordered by rev; other
+   users' positions never appear, and revs have gaps (server-wide counter); `limit` default 500 max `pull_max_limit`; book `data` via
    `serialize_book()`, position `data` per §7.2; `has_more`, `head_rev`.
    Cursor rules exactly as the §7.2 table: **the final page
    (`has_more=false`) always returns an incremental cursor at the snapshot's
@@ -36,7 +37,8 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
    `devices.last_pull_rev = GREATEST(COALESCE(last_pull_rev, 0), rev)`.
    Structure the union so adding `annotations` in 0009 is one more branch.
 5. **`POST /v1/sync/push`** (§7.3):
-   - take the user's lock first (`SELECT … FOR UPDATE` on `sync_state`);
+   - take the server-wide lock first (`SELECT … FOR UPDATE` on the one
+     `sync_state` row);
    - epoch check: `410` with `reason: "epoch_changed"` before applying
      anything if `epoch` mismatches or any `base_rev > head_rev`; missing `epoch` allowed only if every
      `base_rev` is 0 (else `400`);
@@ -46,8 +48,8 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
      `payload_hash` (SHA-256 of canonical JSON, sorted keys, without
      `op_id`); same hash → stored result + `"replayed": true`; different
      hash → `rejected` / `op_id_reused`; `retry` and `rejected` never stored;
-   - book resolution: unknown `book_id` → `gone`; unknown `{"sha256"}` →
-     `retry` / `book_not_found`;
+   - book resolution against the shared library: unknown `book_id` →
+     `gone`; unknown `{"sha256"}` → `retry` / `book_not_found`;
    - unknown `type` → `rejected`;
    - field-by-field application, status precedence
      `gone > conflict > merged > applied`, rev allocated only when a value
@@ -58,8 +60,9 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
      applies.
 6. **Merge rules as pure functions** in `sync/rules.py` with their own unit
    tests (no DB).
-7. **`GET /v1/books/{id}/positions`** (§11), `position` embedded in
-   `GET /v1/books/{id}`, and `sort=recent` (by position `updated_at`) on
+7. **`GET /v1/books/{id}/positions`** (§11; the caller's position and
+   devices only), the caller's `position` embedded in `GET /v1/books/{id}`,
+   and `sort=recent` (by the caller's position `updated_at`) on
    `GET /v1/books`.
 8. **`426 client_too_old`** on `/v1/sync/*` when `Booksync-Client` reports
    a protocol below `min_sync_protocol`.
@@ -73,8 +76,10 @@ Annotations, book metadata ops (0009). Tombstone pruning, purge (0010).
 Tests: paging across many revs with `has_more`; final page cursor equals
 `head_rev` even when the last returned row is older; snapshot paging with
 `min_valid_rev` set above the first page's last rev completes without `410`
-(set `min_valid_rev` directly); pull is ordered and gap-free under
-concurrent pushes (two threads); replay returns the stored result; same
+(set `min_valid_rev` directly); pull is ordered and never skips a
+committed row under concurrent pushes from two users (two threads); a
+user's pull includes books another user uploaded but none of that user's
+positions, and two users' positions on one book are independent; replay returns the stored result; same
 `op_id` with a different payload → `op_id_reused`; a `retry` op succeeds
 when re-sent after the upload; push with a stale epoch or a future
 `base_rev` → `410` `epoch_changed` and nothing applied; cursor rev above

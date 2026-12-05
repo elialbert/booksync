@@ -11,12 +11,12 @@ branch:
 
 ## Deliverables
 
-1. **Purge:** `DELETE /v1/books/{id}?purge=true` tombstones the book
-   (`purged_at`), its position and its annotations, each with its own
-   consecutive rev; removes `book_files` rows. Later ops on the book →
-   `gone`.
-2. **Pruning** (`sync/prune.py`): hard-delete tombstones older than
-   `tombstone_retention_days`, set `sync_state.min_valid_rev =
+1. **Purge:** `DELETE /v1/books/{id}?purge=true` (any user) tombstones the
+   book (`purged_at`) and **every user's** position and annotations on it,
+   each with its own consecutive rev; deletes their `device_positions` and
+   the `book_files` rows. Later ops on the book → `gone`.
+2. **Pruning** (`sync/prune.py`): hard-delete tombstones (of all users)
+   older than `tombstone_retention_days`, set `sync_state.min_valid_rev =
    GREATEST(min_valid_rev, highest pruned rev)`, delete `applied_ops` older
    than 30 days, and delete unreferenced blobs (no `book_files` or
    `books.cover_sha256` reference, older than 1 hour, to avoid racing an
@@ -24,8 +24,8 @@ branch:
    Registered as a daily job in the `jobs.py` registry, and available as
    `booksync sync prune`.
 3. **Cursor expiry:** incremental pulls below `min_valid_rev` →
-   `410` with `reason: "pruned"`. `booksync sync reset-epoch [--user U]`
-   regenerates epochs (`reason: "epoch_changed"` on pull and push).
+   `410` with `reason: "pruned"`. `booksync sync reset-epoch` regenerates
+   the one server-wide epoch (`reason: "epoch_changed"` on pull and push).
 4. **Convergence harness** in `tests/sync_sim.py`: a minimal in-memory
    client implementing §16 (outbox with op ids and never-modify-after-send,
    atomic page+cursor apply, server baselines with dirty-field
@@ -51,7 +51,10 @@ branch:
    - restore *without* `reset-epoch`: a client whose cursor is above
      `head_rev` gets `epoch_changed`, never `pruned`;
    - a background sync with a concurrent position from another device never
-     moves the local position (an offer is recorded instead).
+     moves the local position (an offer is recorded instead);
+   - two users: one removes a book and un-removes it, and the other's
+     annotations and position survive unchanged; one purges it, and the
+     other's client drops the book and its annotations via tombstones.
 
 ## Out of scope
 

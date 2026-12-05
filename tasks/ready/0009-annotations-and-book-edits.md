@@ -12,6 +12,8 @@ branch:
 ## Deliverables
 
 1. **Migration + model** for `annotations` (§5), PK `(user_id, id)`.
+   Annotations are per user; books are shared, so `book/update` and
+   `PATCH /v1/books/{id}` accept any user's write.
 2. **Push ops** `annotation/upsert` and `annotation/delete`, and
    `book/update`, implementing every annotation and book row of the §8
    table on 0008's engine:
@@ -29,7 +31,7 @@ branch:
    - book `tags` union; `removed` a normal field.
    - Per-kind field validation (§5 table); `color`/`style` open strings
      ≤ 32 chars; `client_data` ≤ 16 KiB, returned unchanged.
-3. Add `annotations` to the pull union with the §7.2 `data` shape;
+3. Add the caller's `annotations` to the pull union with the §7.2 `data` shape;
    tombstones as `"deleted": true` with only `book_id`.
 4. **REST** (§11): `PATCH /v1/books/{id}`, `GET /v1/books/{id}/annotations`
    (order `total_progression NULLS LAST, created_at, id`;
@@ -48,7 +50,10 @@ Purge and pruning (0010), collections, reading sessions.
 
 Pure-function tests for each §8 rule, including note merge edge cases
 (null, empty, containment, both non-empty). Integration tests: two
-simulated devices editing color/note/locator concurrently; a multi-field op
+simulated devices editing color/note/locator concurrently; two users
+editing one book's title concurrently → `conflict`, and tags → union;
+another user's annotations never appear in a pull or `GET
+/v1/annotations?q=` and their ids return 404; a multi-field op
 where one field conflicts and another applies; delete-vs-edit; tag union;
 first edit of an OPF-extracted book title never conflicts; uppercase UUIDs
 in, lowercase out; **lossless round trip** of a highlight carrying a full

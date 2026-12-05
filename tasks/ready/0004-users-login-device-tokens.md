@@ -12,8 +12,10 @@ branch:
 ## Deliverables
 
 1. **Migration + models** for `users`, `devices`, `tokens` and `sync_state`
-   as in §5 (create a `sync_state` row with `head_rev=0`, `min_valid_rev=0`
-   and a random `epoch` whenever a user is created). Usernames unique
+   as in §5. `sync_state` is one server-wide row (`id = 1`), not one per
+   user: the migration inserts it with `head_rev=0`, `min_valid_rev=0` and a
+   random `epoch`. Extend 0003's truncate-after-each-test fixture to re-seed
+   that row (fresh epoch), since truncation removes it. Usernames unique
    case-insensitively. No `is_admin` column; v1 has no user-management API.
    UUID inputs (e.g. `device.id`) are accepted in any case.
 2. **`auth/passwords.py`:** Argon2id via `argon2-cffi` (new dependency;
@@ -48,7 +50,8 @@ endpoints and an `admin` scope (§13, later). OIDC.
 
 ## Done when
 
-Tests: login success/failure, device reuse, logout revokes, `/v1/me`,
+Tests: the `sync_state` row exists after migration and after a test's
+truncation, login success/failure, device reuse, logout revokes, `/v1/me`,
 revoked and expired tokens rejected, disabled user rejected at login and on
 an existing token, scope enforcement, rate limit (incl. trusted-proxy and
 untrusted `X-Forwarded-For`), CLI user
