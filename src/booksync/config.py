@@ -1,3 +1,4 @@
+from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,7 @@ class Settings(BaseSettings):
     upload_chunk_size: int = Field(default=8388608, gt=0)
     tombstone_retention_days: int = Field(default=180, gt=0)
     jobs_enabled: bool = True
+    trusted_proxies: list[IPv4Network | IPv6Network] = Field(default_factory=list)
     log_level: Literal["critical", "error", "warning", "info", "debug", "trace"] = (
         "info"
     )
@@ -24,3 +26,10 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_log_level(cls, value: object) -> object:
         return value.lower() if isinstance(value, str) else value
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def parse_trusted_proxies(cls, value: object) -> object:
+        if isinstance(value, list):
+            return [ip_network(item, strict=False) for item in value]
+        return value

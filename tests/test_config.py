@@ -61,3 +61,21 @@ def test_jobs_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings().jobs_enabled is True
     monkeypatch.setenv("BOOKSYNC_JOBS_ENABLED", "false")
     assert Settings().jobs_enabled is False
+
+
+def test_trusted_proxies_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ipaddress import ip_address
+
+    monkeypatch.delenv("BOOKSYNC_TRUSTED_PROXIES", raising=False)
+    assert Settings().trusted_proxies == []
+    monkeypatch.setenv(
+        "BOOKSYNC_TRUSTED_PROXIES", '["10.0.0.1", "192.0.2.0/24", "2001:db8::/32"]'
+    )
+    networks = Settings().trusted_proxies
+    assert ip_address("10.0.0.1") in networks[0]
+    assert ip_address("10.0.0.2") not in networks[0]
+    assert ip_address("192.0.2.5") in networks[1]
+    assert ip_address("2001:db8::1") in networks[2]
+    monkeypatch.setenv("BOOKSYNC_TRUSTED_PROXIES", '["not-an-ip"]')
+    with pytest.raises(ValidationError):
+        Settings()

@@ -48,3 +48,15 @@ def test_upgrade_head_uses_supplied_database(
             )
     finally:
         engine.dispose()
+
+
+def test_auth_migration_matches_models(db_engine) -> None:
+    from alembic.autogenerate import compare_metadata
+
+    from booksync.db import Base
+
+    with db_engine.connect() as connection:
+        assert (
+            compare_metadata(MigrationContext.configure(connection), Base.metadata)
+            == []
+        )

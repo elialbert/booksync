@@ -3,6 +3,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from booksync import models  # noqa: F401 -- register ORM metadata
 from booksync.config import Settings
 from booksync.db import Base
 
