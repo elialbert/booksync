@@ -1,0 +1,38 @@
+---
+id: 0012
+title: Resumable book uploads
+owner: unassigned
+depends-on: 0006
+spec: docs/specs/sync-protocol.md §10.2
+branch:
+---
+
+# 0012 — Resumable uploads
+
+## Deliverables
+
+1. **Migration + model** for `uploads` (§5).
+2. **Endpoints** per §10.2: `POST /v1/uploads` (returns `exists` with the
+   book when the user already has those bytes; checks `size` against
+   `max_upload_mb`), `HEAD`, `PATCH` with `Upload-Offset` and
+   `application/offset+octet-stream` (append to
+   `<data_dir>/uploads/<id>`, fsync, update offset; `409
+   upload_offset_mismatch` with the current offset; reject bytes beyond
+   `size`), `DELETE`.
+3. On the final chunk, hash the assembled file and hand it to the same
+   book-creation path as `POST /v1/books` (refactor 0006's code so both
+   share it); `422 checksum_mismatch` discards the upload.
+4. Expiry: uploads idle > 24 h are deleted (row and file) by an in-process
+   job.
+5. Add `"resumable_uploads"` to `/v1/server` `features`.
+
+## Out of scope
+
+Parallel chunk uploads, the tus protocol's extensions.
+
+## Done when
+
+Tests: chunked upload in 3 parts, resume after a simulated interruption
+(HEAD then continue), offset mismatch, oversize, checksum mismatch, dedup
+short-circuit, cross-user isolation, expiry. Lint, format and tests pass
+against Postgres.

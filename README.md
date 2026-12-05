@@ -56,6 +56,9 @@ Docker Compose loads `.env` for interpolation; local Python commands use
 exported environment variables. Pass `--log-level` to uvicorn for local log
 verbosity.
 
+Design: [docs/architecture.md](docs/architecture.md) and the sync protocol
+spec, [docs/specs/sync-protocol.md](docs/specs/sync-protocol.md).
+
 Built largely by coding agents; see [AGENTS.md](AGENTS.md) for how.
 
 MIT licensed.
