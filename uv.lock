@@ -54,6 +54,7 @@ source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "fastapi" },
+    { name = "fastapi-swagger" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic-settings" },
     { name = "sqlalchemy" },
@@ -71,6 +72,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2" },
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "fastapi-swagger", specifier = ">=0.4,<0.5" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pydantic-settings", specifier = ">=2.7,<3" },
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
@@ -127,6 +129,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a4/c9/de721ad29209ed50c8a364d119462c02ff49e53c9116f31586f2b8443766/fastapi-0.165.2.tar.gz", hash = "sha256:ffafd88c235d7b710f37f4192ad1cb66ec893ca58dc4af7df7d40914ea703f16", size = 558982, upload-time = "2026-12-05T12:53:15.935Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/47/8b/384714796410f3b953ecd5487ba70d0df8ee5dd9021dd9165e598f962e16/fastapi-0.165.2-py3-none-any.whl", hash = "sha256:152bb705f68001b485d84082cd542b33629515ec6c17038e4bc868581de8a8c1", size = 160295, upload-time = "2026-12-05T12:53:14.663Z" },
+]
+
+[[package]]
+name = "fastapi-swagger"
+version = "0.4.68"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "fastapi" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/77/df/791a769a11220f5531fc5ec684e0d311ae75249156f0c3e10d1528764f11/fastapi_swagger-0.4.68.tar.gz", hash = "sha256:f9f170b5b6a1629687b53a1455c3f9c867b667f1173776a17ebc0e731669f417", size = 507618, upload-time = "2026-11-24T08:24:59.336Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c4/21/5c49e673f933e4180248dd968a5c1a12a36a5158cd01f92dfb3108908720/fastapi_swagger-0.4.68-py3-none-any.whl", hash = "sha256:4f4dcc189b98b85be9a44419028b8e7aae74980af3f2978250885167e62273e4", size = 511509, upload-time = "2026-11-24T08:24:57.89Z" },
 ]
 
 [[package]]

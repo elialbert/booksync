@@ -5,8 +5,22 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+from booksync import jobs
 from booksync.config import Settings
 from booksync.main import create_app
+
+
+def test_default_app_disables_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "_registry", {})
+
+    async def dummy() -> None:
+        pass
+
+    jobs.register("dummy", 1, dummy)
+    with patch.object(jobs, "_run") as run:
+        with TestClient(create_app()) as client:
+            assert client.get("/healthz").status_code == 200
+        run.assert_not_called()
 
 
 def test_healthz_does_not_connect_to_database() -> None:

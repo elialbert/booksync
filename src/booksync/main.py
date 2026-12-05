@@ -5,12 +5,16 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
+from fastapi_swagger import patch_fastapi
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from booksync import jobs
+from booksync.api import router
 from booksync.config import Settings
 from booksync.db import create_db_engine, get_session
+from booksync.errors import install_error_handlers
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +30,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.engine = create_db_engine(settings)
         try:
-            yield
+            async with jobs.lifespan(enabled=settings.jobs_enabled):
+                yield
         finally:
             app.state.engine.dispose()
 
-    app = FastAPI(title="booksync", lifespan=lifespan)
+    app = FastAPI(
+        title="booksync",
+        lifespan=lifespan,
+        openapi_url="/v1/openapi.json",
+        docs_url=None,
+        swagger_ui_oauth2_redirect_url=None,
+        redoc_url=None,
+    )
     app.state.settings = settings
+    install_error_handlers(app)
+    app.include_router(router)
+    patch_fastapi(
+        app,
+        docs_url="/v1/docs",
+        redirect_from_root_to_docs=False,
+        swagger_js_url="/v1/docs/swagger-ui-bundle.js",
+        swagger_css_url="/v1/docs/swagger-ui.css",
+        swagger_favicon_url="/v1/docs/favicon.png",
+        # Swagger's remote validator must also stay off for self-hosted use.
+        swagger_ui_parameters={"validatorUrl": None},
+    )
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

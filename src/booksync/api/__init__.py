@@ -1,0 +1,35 @@
+from fastapi import APIRouter
+
+from booksync.api.server import router as server_router
+from booksync.errors import PROBLEM_TYPE, Problem
+
+_problem_schema = Problem.model_json_schema()
+# Inline the field schema so refs resolve within the full OpenAPI document.
+_problem_schema["properties"]["errors"]["items"] = _problem_schema.pop("$defs")[
+    "FieldProblem"
+]
+
+router = APIRouter(
+    prefix="/v1",
+    responses={
+        422: {
+            "description": "Request validation failed",
+            "content": {
+                "application/problem+json": {
+                    "schema": _problem_schema,
+                    "example": {
+                        "type": PROBLEM_TYPE,
+                        "title": "Validation failed",
+                        "status": 422,
+                        "code": "validation_failed",
+                        "detail": "Request validation failed.",
+                        "errors": [
+                            {"path": "ops[2].fields.locator.href", "code": "required"}
+                        ],
+                    },
+                }
+            },
+        }
+    },
+)
+router.include_router(server_router)

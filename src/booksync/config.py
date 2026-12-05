@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +10,12 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://booksync:booksync@localhost:5432/booksync"
     data_dir: Path = Path("data")
+    max_upload_mb: int = Field(default=200, gt=0)
+    push_max_ops: int = Field(default=500, gt=0)
+    pull_max_limit: int = Field(default=1000, gt=0)
+    upload_chunk_size: int = Field(default=8388608, gt=0)
+    tombstone_retention_days: int = Field(default=180, gt=0)
+    jobs_enabled: bool = True
     log_level: Literal["critical", "error", "warning", "info", "debug", "trace"] = (
         "info"
     )
