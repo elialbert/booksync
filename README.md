@@ -16,11 +16,15 @@ curl http://localhost:8000/readyz
 ```
 
 The app runs migrations before starting on port 8000. PostgreSQL and app data
-use named volumes; `BOOKSYNC_DATA_DIR` defaults to `/data` in the container.
+use named volumes. Compose fixes the app's data directory and volume mount at
+`/data`; `BOOKSYNC_DATA_DIR` cannot override this under Compose.
 The example credentials are for development: change both
 `BOOKSYNC_POSTGRES_PASSWORD` and the password in `BOOKSYNC_DATABASE_URL` for
 your deployment. URL-encode special characters in the URL's password.
 `docker compose down` stops the services while keeping their data.
+The database binds to localhost port 5432. Set `BOOKSYNC_POSTGRES_PORT` in
+`.env` (for example, `55432`) if that host port is already in use; the database
+still listens on port 5432 inside Compose.
 
 ## Local development and tests
 
@@ -38,11 +42,14 @@ To include them, start the database and run:
 
 ```sh
 docker compose up -d db
-BOOKSYNC_TEST_DATABASE_URL=postgresql+psycopg://booksync:booksync@localhost:5432/booksync uv run pytest
+BOOKSYNC_TEST_DATABASE_URL=postgresql+psycopg://booksync:booksync@localhost:5432/booksync_test uv run pytest
 ```
 
-Adjust that URL if you changed the example database password. To run the app
-locally against this database:
+The Postgres init script creates a separate `booksync_test` database on the
+first start with an empty volume. For an existing volume, create it once with
+`docker compose exec db createdb -U booksync booksync_test`.
+Adjust local URLs if you changed the database password or
+`BOOKSYNC_POSTGRES_PORT`. To run the app locally against the application database:
 
 ```sh
 export BOOKSYNC_DATABASE_URL=postgresql+psycopg://booksync:booksync@localhost:5432/booksync
@@ -51,7 +58,8 @@ uv run uvicorn booksync.main:create_app --factory --reload
 ```
 
 The Python app reads `BOOKSYNC_DATABASE_URL`, `BOOKSYNC_DATA_DIR` (default
-`data` locally), and `BOOKSYNC_LOG_LEVEL` (default `info`) from the environment.
+`data` locally), and `BOOKSYNC_LOG_LEVEL` (default `info`, case-insensitive) from
+the environment. The app configures Python logging with this level.
 Docker Compose loads `.env` for interpolation; local Python commands use
 exported environment variables. Pass `--log-level` to uvicorn for local log
 verbosity.

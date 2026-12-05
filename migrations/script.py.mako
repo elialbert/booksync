@@ -7,9 +7,11 @@ Create Date: ${create_date}
 
 from collections.abc import Sequence
 
-from alembic import op
-import sqlalchemy as sa
-${imports if imports else ""}
+import sqlalchemy as sa  # noqa: F401
+from alembic import op  # noqa: F401
+% if imports:
+${imports}
+% endif
 
 revision: str = ${repr(up_revision)}
 down_revision: str | Sequence[str] | None = ${repr(down_revision)}

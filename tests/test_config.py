@@ -24,3 +24,11 @@ def test_settings_reject_invalid_log_level(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("BOOKSYNC_LOG_LEVEL", "invalid")
     with pytest.raises(ValidationError):
         Settings()
+
+
+@pytest.mark.parametrize("level", ["DEBUG", "Info", "WaRnInG", "TRACE"])
+def test_log_level_is_case_insensitive(
+    monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    monkeypatch.setenv("BOOKSYNC_LOG_LEVEL", level)
+    assert Settings().log_level == level.lower()
