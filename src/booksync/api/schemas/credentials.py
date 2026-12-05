@@ -17,13 +17,25 @@ class DeviceRename(BaseModel):
 
 class TokenCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    scopes: list[Literal["read", "write"]] = Field(default_factory=lambda: ["read"])
+    scopes: list[Literal["read", "write"]] = Field(
+        default_factory=lambda: ["read"], min_length=1
+    )
     expires_at: AwareDatetime | None = None
 
     @field_validator("expires_at")
     @classmethod
     def utc_expiry(cls, value: datetime | None) -> datetime | None:
-        return value.astimezone(UTC) if value is not None else None
+        if value is None:
+            return None
+        try:
+            value = value.astimezone(UTC)
+        except OverflowError as error:
+            raise ValueError(
+                "Expiry is outside the supported datetime range."
+            ) from error
+        if value <= datetime.now(UTC):
+            raise ValueError("Expiry must be in the future.")
+        return value
 
 
 class TokenCreated(BaseModel):

@@ -226,22 +226,30 @@ def test_other_users_and_missing_ids_return_404(
     assert client.get("/v1/me", headers=bearer(other["token"])).status_code == 200
 
 
-@pytest.mark.parametrize("days", [-1, 1])
-def test_token_expiry(client: TestClient, owner: dict, days: int) -> None:
+@pytest.mark.parametrize("days", [-1, 0, 1])
+def test_token_expiry(
+    client: TestClient, db_engine: Engine, owner: dict, days: int
+) -> None:
     expiry = datetime.now(UTC) + timedelta(days=days)
     response = client.post(
         "/v1/tokens",
         json={"name": "temporary", "expires_at": expiry.isoformat()},
         headers=bearer(owner["token"]),
     )
+    if days <= 0:
+        assert response.status_code == 422
+        assert response.json()["code"] == "validation_failed"
+        assert response.json()["errors"][0]["path"] == "expires_at"
+        with Session(db_engine) as session:
+            assert session.scalar(select(func.count()).select_from(Token)) == 1
+            assert session.scalar(select(func.count()).select_from(Device)) == 1
+        return
     assert response.status_code == 201
     created = response.json()
     assert created["expires_at"].endswith("Z")
     assert datetime.fromisoformat(created["expires_at"]) == expiry
     response = client.get("/v1/me", headers=bearer(created["token"]))
-    assert response.status_code == (401 if days < 0 else 200)
-    if days < 0:
-        assert response.json()["code"] == "token_expired"
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -251,7 +259,10 @@ def test_token_expiry(client: TestClient, owner: dict, days: int) -> None:
         {"name": ""},
         {"name": "x" * 256},
         {"name": "agent", "scopes": ["admin"]},
+        {"name": "agent", "scopes": []},
         {"name": "agent", "expires_at": "2027-01-01T00:00:00"},
+        {"name": "agent", "expires_at": "9999-12-31T23:59:59-23:00"},
+        {"name": "agent", "expires_at": "0001-01-01T00:00:00+23:00"},
     ],
 )
 def test_invalid_token_input_has_no_side_effects(
@@ -259,6 +270,7 @@ def test_invalid_token_input_has_no_side_effects(
 ) -> None:
     response = client.post("/v1/tokens", json=data, headers=bearer(owner["token"]))
     assert response.status_code == 422
+    assert response.json()["code"] == "validation_failed"
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(Token)) == 1
         assert session.scalar(select(func.count()).select_from(Device)) == 1
