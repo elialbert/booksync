@@ -123,6 +123,8 @@ def install_error_handlers(app: FastAPI) -> None:
                         code="required" if item["type"] == "missing" else item["type"],
                     )
                     for item in error.errors()
+                    # JSON decoder locations are character offsets, not fields.
+                    if item["type"] != "json_invalid"
                 ],
             )
         )

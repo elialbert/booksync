@@ -5,6 +5,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
+from fastapi_swagger import patch_fastapi
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -38,12 +39,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="booksync",
         lifespan=lifespan,
         openapi_url="/v1/openapi.json",
-        docs_url="/v1/docs",
+        docs_url=None,
+        swagger_ui_oauth2_redirect_url=None,
         redoc_url=None,
     )
     app.state.settings = settings
     install_error_handlers(app)
     app.include_router(router)
+    patch_fastapi(
+        app,
+        docs_url="/v1/docs",
+        redirect_from_root_to_docs=False,
+        swagger_js_url="/v1/docs/swagger-ui-bundle.js",
+        swagger_css_url="/v1/docs/swagger-ui.css",
+        swagger_favicon_url="/v1/docs/favicon.png",
+        # Swagger's remote validator must also stay off for self-hosted use.
+        swagger_ui_parameters={"validatorUrl": None},
+    )
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

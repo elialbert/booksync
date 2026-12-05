@@ -1,7 +1,9 @@
 import logging
+from html.parser import HTMLParser
 from importlib.metadata import version
 from typing import Annotated
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi import Depends, HTTPException
@@ -121,19 +123,22 @@ def test_validation_error(client: TestClient) -> None:
     assert "secret-value" not in response.text
 
 
-def test_malformed_json(client: TestClient) -> None:
+@pytest.mark.parametrize("body", ["{invalid", '{"ops": [', '{"ops": [{"fields": }]}'])
+def test_malformed_json(client: TestClient, body: str) -> None:
     @client.app.post("/validate")
     def validate(push: Push) -> None:
         pass
 
     response = client.post(
-        "/validate", content="{invalid", headers={"Content-Type": "application/json"}
+        "/validate", content=body, headers={"Content-Type": "application/json"}
     )
     assert response.status_code == 400
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "bad_request"
+    assert response.json()["errors"] == []
 
 
+@pytest.mark.parametrize("client", [{"raise_server_exceptions": False}], indirect=True)
 def test_unhandled_error(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
     @client.app.get("/crash")
     def crash() -> None:
@@ -209,6 +214,37 @@ def test_versioned_openapi_and_docs(client: TestClient) -> None:
     assert "/v1/openapi.json" in client.get("/v1/docs").text
     for path in ["/openapi.json", "/docs", "/v1/healthz", "/v1/readyz"]:
         assert client.get(path).status_code == 404
+
+
+def test_docs_use_local_assets(client: TestClient) -> None:
+    class AssetParser(HTMLParser):
+        urls: list[str]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.urls = []
+
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            if tag in {"script", "link"}:
+                self.urls.extend(
+                    value for key, value in attrs if key in {"src", "href"} and value
+                )
+
+    response = client.get("/v1/docs")
+    assert response.status_code == 200
+    parser = AssetParser()
+    parser.feed(response.text)
+    assert len(parser.urls) >= 3  # JavaScript, stylesheet, favicon.
+    origin = urlsplit(str(response.url))
+    for url in parser.urls:
+        asset_url = urlsplit(url)
+        assert (asset_url.scheme, asset_url.netloc) == (origin.scheme, origin.netloc)
+        asset = client.get(url)
+        assert asset.status_code == 200
+        assert asset.content
+    assert '"validatorUrl": null' in response.text
 
 
 @pytest.mark.parametrize(

@@ -62,3 +62,12 @@ def test_client_fixture_settings(client: TestClient) -> None:
     assert client.app.state.settings.jobs_enabled is False
     assert client.app.state.settings.data_dir.is_dir()
     assert client.get("/readyz").status_code == 200
+
+
+def test_client_raises_unhandled_errors(client: TestClient) -> None:
+    @client.app.get("/unexpected-error")
+    def unexpected_error() -> None:
+        raise RuntimeError("unexpected failure")
+
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        client.get("/unexpected-error")

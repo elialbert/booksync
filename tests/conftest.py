@@ -13,6 +13,12 @@ from booksync.db import create_db_engine
 from booksync.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def _disable_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Jobs tests opt in through explicit Settings or the registry lifespan.
+    monkeypatch.setenv("BOOKSYNC_JOBS_ENABLED", "false")
+
+
 @pytest.fixture(scope="session")
 def database_url() -> str:
     url = os.environ.get("BOOKSYNC_TEST_DATABASE_URL")
@@ -58,13 +64,16 @@ def _truncate_database(request: pytest.FixtureRequest) -> Iterator[None]:
 
 
 @pytest.fixture
-def client(db_engine: Engine, tmp_path: Path) -> Iterator[TestClient]:
+def client(
+    db_engine: Engine, tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[TestClient]:
     settings = Settings(
         database_url=db_engine.url.render_as_string(hide_password=False),
         data_dir=tmp_path,
         jobs_enabled=False,
     )
-    with TestClient(create_app(settings), raise_server_exceptions=False) as client:
+    options = getattr(request, "param", {})
+    with TestClient(create_app(settings), **options) as client:
         yield client
 
 
