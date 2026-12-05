@@ -1,10 +1,10 @@
 ---
 id: 0004
 title: Users, password login and device tokens
-owner: unassigned
+owner: codex
 depends-on: 0003
 spec: docs/specs/sync-protocol.md §3.1, §3.2, §5 (users, devices, tokens, sync_state)
-branch:
+branch: task/0004-users-login-device-tokens
 ---
 
 # 0004 — Users, login and device tokens
