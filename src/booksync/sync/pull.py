@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, selectinload
 from booksync.library.serialize import serialize_book
 from booksync.models import Book, BookFile, Device, Position, SyncState
 from booksync.sync.cursors import decode_cursor, encode_cursor, validate_cursor
-from booksync.sync.positions import position_entity
+from booksync.sync.positions import serialize_position
 
 
 def feed_branches(user_id: UUID) -> list:
@@ -52,6 +52,23 @@ def pull_changes(
                 .options(selectinload(Book.files).selectinload(BookFile.blob))
             )
         }
+        positions = {
+            position.book_id: serialize_position(position, device_name)
+            for position, device_name in session.execute(
+                select(Position, Device.name)
+                .outerjoin(
+                    Device,
+                    (Device.id == Position.device_id)
+                    & (Device.user_id == Position.user_id),
+                )
+                .where(
+                    Position.user_id == user_id,
+                    Position.book_id.in_(
+                        [row.id for row in rows[:limit] if row.type == "position"]
+                    ),
+                )
+            )
+        }
         for row in rows[:limit]:
             if row.type == "book":
                 book = books[row.id]
@@ -65,9 +82,7 @@ def pull_changes(
                     }
                 )
             else:
-                changes.append(
-                    position_entity(session, session.get(Position, (user_id, row.id)))
-                )
+                changes.append(positions[row.id])
         mode = incoming.kind if incoming else "s"
         next_rev = rows[limit - 1].rev if has_more else state.head_rev
         result = {

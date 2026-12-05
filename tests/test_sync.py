@@ -182,7 +182,12 @@ def test_idempotency_payload_reuse_retry_and_gone(
         stored = session.get(AppliedOp, (reader.user_id, UUID(op["op_id"])))
         assert stored.payload_hash == payload_hash(op)
         assert session.get(AppliedOp, (reader.user_id, UUID(unknown["op_id"]))) is None
-    upload(client, reader, epub_factory, "Upload later")
+    response = client.post(
+        "/v1/books",
+        headers=reader.headers,
+        files={"file": ("book.epub", data, "application/epub+zip")},
+    )
+    assert response.status_code == 201
     assert push(client, reader, retry).json()["results"][0]["status"] == "applied"
 
 
@@ -556,3 +561,120 @@ def test_incremental_paging_and_tombstone_data(
     assert seen[-1]["deleted"] is True
     assert seen[-1]["data"] == {"book_id": books[0]["id"]}
     assert "id" not in seen[0]["data"] and "rev" not in seen[0]["data"]
+
+
+def test_default_pull_limit_respects_configured_max(client, readers, epub_factory):
+    reader = readers[0]
+    for index in range(3):
+        upload(client, reader, epub_factory, f"Limit {index}")
+    client.app.state.settings.pull_max_limit = 2
+    page = pull(client, reader)
+    assert len(page["changes"]) == 2 and page["has_more"]
+    assert (
+        client.get("/v1/sync/changes?limit=3", headers=reader.headers).status_code
+        == 422
+    )
+
+
+def test_pull_releases_auth_connection_before_opening_snapshot(
+    client, readers, monkeypatch
+):
+    import booksync.api.sync as module
+
+    original = module.pull_changes
+    checked_out = []
+
+    def inspect_connections(engine, *args):
+        checked_out.append(engine.pool.checkedout())
+        return original(engine, *args)
+
+    monkeypatch.setattr(module, "pull_changes", inspect_connections)
+    # The second request exercises auth's throttled path, which leaves its
+    # read transaction open unless the endpoint explicitly ends it.
+    pull(client, readers[0])
+    pull(client, readers[0])
+    assert checked_out == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "op_id",
+    [
+        "AABBCCDD-1234-4567-890A-BBCCDDEEFF00",
+        "invalid",
+        12,
+        {"bad": "id"},
+        None,
+    ],
+)
+def test_rejected_op_echoes_normalized_uuid_or_original_value(client, readers, op_id):
+    # Missing required fields prevent the Operation model from being built,
+    # even when its op_id itself is a valid uppercase UUID.
+    result = push(client, readers[0], {"op_id": op_id, "base_rev": 0}).json()[
+        "results"
+    ][0]
+    expected = (
+        str(UUID(op_id))
+        if isinstance(op_id, str) and op_id.startswith("AABB")
+        else op_id
+    )
+    assert result["status"] == "rejected" and result["op_id"] == expected
+
+
+def test_position_page_query_count_is_constant(
+    client, db_engine, readers, epub_factory
+):
+    from sqlalchemy import event
+
+    reader = readers[0]
+    books = [
+        upload(client, reader, epub_factory, f"Batch {index}") for index in range(6)
+    ]
+    baseline = pull(client, reader)
+    for index, book in enumerate(books):
+        push(client, readers[index % 2], operation(book))
+    statements = []
+
+    def count_queries(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    counts = []
+    event.listen(db_engine, "before_cursor_execute", count_queries)
+    try:
+        for limit in (1, 6):
+            statements.clear()
+            page = pull_changes(
+                db_engine, reader.user_id, reader.device_id, baseline["cursor"], limit
+            )
+            counts.append(len(statements))
+            assert len(page["changes"]) == limit
+            assert all(
+                change["data"]["device_name"].startswith("Device 0-")
+                for change in page["changes"]
+            )
+    finally:
+        event.remove(db_engine, "before_cursor_execute", count_queries)
+    assert counts[0] == counts[1]
+    assert counts[1] <= 5
+
+
+def test_first_push_without_epoch_applies_zero_base_ops(
+    client, db_engine, readers, epub_factory
+):
+    reader = readers[0]
+    books = [
+        upload(client, reader, epub_factory, f"First {index}") for index in range(2)
+    ]
+    ops = [operation(book) for book in books]
+    # No preceding pull, and epoch is deliberately absent from the envelope.
+    response = client.post("/v1/sync/push", headers=reader.headers, json={"ops": ops})
+    assert response.status_code == 200
+    assert response.json() == {
+        "results": [
+            {"op_id": op["op_id"], "status": "applied", "rev": index + 3}
+            for index, op in enumerate(ops)
+        ],
+        "head_rev": 4,
+    }
+    with Session(db_engine) as session:
+        assert session.get(Device, reader.device_id).last_pull_rev == 0
+        assert session.scalar(select(func.count()).select_from(Position)) == 2

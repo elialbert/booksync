@@ -441,6 +441,11 @@ outcome, `gone` > `conflict` > `merged` > `applied`. A rev is allocated only if
 at least one stored value changes; otherwise the result carries the row's
 current `rev` (as op `c1a2` above shows).
 
+Rejected operations echo a valid `op_id` UUID in lowercase, even if another
+field failed validation. An invalid `op_id` is echoed as the original JSON
+value so the client can identify the rejected operation; a missing `op_id`
+is returned as `null`.
+
 **Idempotency.** Only decided outcomes (`applied`, `merged`, `conflict`,
 `gone`) are stored in `applied_ops`, together with `payload_hash` = SHA-256 of
 the op's canonical JSON (sorted keys, `op_id` excluded). `retry` and

@@ -10,10 +10,10 @@ from booksync.api.dependencies import ClientInfo, get_client_info
 from booksync.auth.dependencies import Principal, require_scope
 from booksync.db import get_session
 from booksync.errors import ApiError
+from booksync.sync import MIN_SYNC_PROTOCOL
 from booksync.sync.pull import pull_changes
 from booksync.sync.push import push_ops
 
-MIN_SYNC_PROTOCOL = 1
 MAX_PUSH_BYTES = 4 * 1024 * 1024
 
 
@@ -47,14 +47,18 @@ class PushBody(BaseModel):
 def changes_endpoint(
     request: Request,
     principal: Read,
+    session: Db,
     cursor: Annotated[str | None, Query(max_length=8192)] = None,
-    limit: Annotated[int, Query(ge=1)] = 500,
+    limit: Annotated[int | None, Query(ge=1)] = None,
 ) -> dict:
-    if limit > request.app.state.settings.pull_max_limit:
+    maximum = request.app.state.settings.pull_max_limit
+    limit = min(500, maximum) if limit is None else limit
+    if limit > maximum:
         raise ApiError(422, "validation_failed", "Invalid limit", "Pull limit exceeded")
-    return pull_changes(
-        request.app.state.engine, principal.user.id, principal.device.id, cursor, limit
-    )
+    user_id, device_id = principal.user.id, principal.device.id
+    # Release auth's connection before opening the feed's read-only snapshot.
+    session.close()
+    return pull_changes(request.app.state.engine, user_id, device_id, cursor, limit)
 
 
 @router.post(

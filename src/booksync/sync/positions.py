@@ -27,6 +27,11 @@ def position_entity(session: Session, row: Position) -> dict:
     device = session.scalar(
         select(Device).where(Device.id == row.device_id, Device.user_id == row.user_id)
     )
+    return serialize_position(row, device.name if device else None)
+
+
+def serialize_position(row: Position, device_name: str | None) -> dict:
+    """Build a feed entity from a position and its already-loaded device name."""
     return {
         "type": "position",
         "id": str(row.book_id),
@@ -34,7 +39,7 @@ def position_entity(session: Session, row: Position) -> dict:
         "deleted": row.deleted_at is not None,
         "data": {"book_id": str(row.book_id)}
         if row.deleted_at
-        else position_data(row, device.name if device else None),
+        else position_data(row, device_name),
     }
 
 

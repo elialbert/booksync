@@ -1,6 +1,6 @@
 """Add positions device positions and applied ops
 
-Revision ID: 0004
+Revision ID: 0004_positions
 Revises: 0003_library
 Create Date: 2026-12-05 17:43:18.557048
 """
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0004"
+revision: str = "0004_positions"
 down_revision: str | Sequence[str] | None = "0003_library"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

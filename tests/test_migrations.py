@@ -145,3 +145,10 @@ def test_auth_migration_check_constraints(
         with pytest.raises(IntegrityError) as error:
             session.flush()
         assert error.value.orig.diag.constraint_name == constraint
+
+
+def test_positions_migration_revision_name():
+    scripts = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
+    revision = scripts.get_revision("0004_positions")
+    assert revision.revision == "0004_positions"
+    assert revision.down_revision == "0003_library"

@@ -44,8 +44,15 @@ class PositionFields(BaseModel):
 
 
 def op_error(op_id: object, status: str, error: ApiError) -> dict:
+    # Normalize valid UUIDs even when another field prevented model validation.
+    # Preserve malformed JSON values as submitted so the client can identify
+    # the rejected op; missing op_id is represented as null.
+    try:
+        op_id = str(UUID(str(op_id)))
+    except ValueError:
+        pass
     return {
-        "op_id": str(op_id) if op_id is not None else None,
+        "op_id": op_id,
         "status": status,
         "error": Problem(
             title=error.title,
