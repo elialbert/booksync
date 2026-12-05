@@ -116,7 +116,7 @@ def test_trusted_proxy_separates_clients_and_still_limits_username(
         ("192.0.2.1, garbage", "10.0.0.5"),
         ("192.0.2.1, 10.0.0.6", "192.0.2.1"),
         ("192.0.2.99, 198.51.100.1", "198.51.100.1"),
-        ("2001:db8::1", "2001:db8::1"),
+        ("2001:db8::1", "2001:db8::/64"),
     ],
 )
 def test_forwarded_chain(
@@ -133,7 +133,7 @@ def test_default_does_not_trust_even_loopback(
 ) -> None:
     assert client.app.state.settings.trusted_proxies == []
     attempt(client, ip="192.0.2.1")
-    assert ("ip", "::1") in client.app.state.login_rate_limiter._failures
+    assert ("ip", "::/64") in client.app.state.login_rate_limiter._failures
 
 
 def test_parallel_login_failures_cannot_share_remaining_budget(
@@ -142,7 +142,7 @@ def test_parallel_login_failures_cannot_share_remaining_budget(
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    verifying, release, second_checked = Event(), Event(), Event()
+    verifying, release = Event(), Event()
 
     def verify(*_):
         verifying.set()
@@ -150,25 +150,120 @@ def test_parallel_login_failures_cannot_share_remaining_budget(
         return False
 
     monkeypatch.setattr("booksync.auth.login.verify_password", verify)
-    limiter = LoginRateLimiter(limit=1)
-    client.app.state.login_rate_limiter = limiter
-    check = limiter.check
-
-    def observe_check(username, ip):
-        check(username, ip)
-        if verifying.is_set():
-            second_checked.set()
-
-    monkeypatch.setattr(limiter, "check", observe_check)
+    client.app.state.login_rate_limiter = LoginRateLimiter(limit=1)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(attempt, client)
-        assert verifying.wait(timeout=5)
-        second = pool.submit(attempt, client)
         try:
-            # The first request is still verifying. A parallel request must wait
-            # for its outcome instead of passing the same remaining budget.
-            second_checked.wait(timeout=0.2)
+            assert verifying.wait(timeout=5)
+            # The pending attempt spends the budget immediately. The 429 must
+            # arrive while the first password verification is still blocked.
+            second = pool.submit(attempt, client)
+            assert second.result(timeout=2).status_code == 429
+            assert not first.done()
         finally:
             release.set()
         assert first.result(timeout=5).status_code == 401
-        assert second.result(timeout=5).status_code == 429
+
+
+@pytest.mark.parametrize("client", [{"client": ("10.0.0.5", 4000)}], indirect=True)
+def test_repeated_forwarded_headers_use_proxy_appended_line(
+    client: TestClient, cheap_verification: None
+) -> None:
+    client.app.state.settings.trusted_proxies = [ip_network("10.0.0.0/8")]
+    data = {
+        "username": "unknown",
+        "password": "incorrect",
+        "device": {"name": "Phone", "platform": "ios"},
+    }
+    response = client.post(
+        "/v1/auth/login",
+        json=data,
+        headers=[
+            ("X-Forwarded-For", "192.0.2.99"),
+            ("X-Forwarded-For", "198.51.100.1, 10.0.0.6"),
+        ],
+    )
+    assert response.status_code == 401
+    failures = client.app.state.login_rate_limiter._failures
+    assert ("ip", "198.51.100.1") in failures
+    assert ("ip", "192.0.2.99") not in failures
+
+
+def test_ipv6_clients_share_subnet_budget() -> None:
+    limiter = LoginRateLimiter(limit=2)
+    limiter.record_failure("one", "2001:db8:1:2::1")
+    limiter.record_failure("two", "2001:0db8:0001:0002::ffff")
+    with pytest.raises(ApiError) as error:
+        limiter.check("three", "2001:db8:1:2:abcd::1234")
+    assert error.value.status == 429
+    limiter.check("three", "2001:db8:1:3::1")
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "exception"])
+def test_pending_attempts_release_budget(outcome: str) -> None:
+    limiter = LoginRateLimiter(limit=1)
+    try:
+        with limiter.attempt("ELI", "192.0.2.1") as reservation:
+            with pytest.raises(ApiError):
+                limiter.check("eli", "192.0.2.2")
+            with pytest.raises(ApiError):
+                limiter.check("other", "192.0.2.1")
+            if outcome == "failure":
+                reservation.failed = True
+            elif outcome == "exception":
+                raise RuntimeError("database unavailable")
+    except RuntimeError:
+        assert outcome == "exception"
+    assert not limiter._pending
+    if outcome == "failure":
+        with pytest.raises(ApiError):
+            limiter.check("eli", "192.0.2.1")
+    else:
+        limiter.check("eli", "192.0.2.1")
+
+
+@pytest.mark.parametrize("client", [{"client": ("10.0.0.5", 4000)}], indirect=True)
+def test_unrelated_logins_verify_concurrently_and_capacity_rejects_promptly(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    client.app.state.settings.trusted_proxies = [ip_network("10.0.0.0/8")]
+    client.app.state.login_rate_limiter = LoginRateLimiter(max_verifications=2)
+    both_verifying, release, lock = Event(), Event(), Lock()
+    active, peak = 0, 0
+
+    def verify(*_):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                both_verifying.set()
+        try:
+            assert release.wait(timeout=5)
+            return False
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr("booksync.auth.login.verify_password", verify)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(attempt, client, "one", "192.0.2.1")
+        second = pool.submit(attempt, client, "two", "192.0.2.2")
+        try:
+            assert both_verifying.wait(timeout=3)
+            third = pool.submit(attempt, client, "three", "192.0.2.3")
+            response = third.result(timeout=2)
+            assert response.status_code == 429
+            assert response.headers["Retry-After"] == "1"
+            assert not first.done() and not second.done()
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 401
+        assert second.result(timeout=5).status_code == 401
+    assert peak == 2
+    # Both semaphore slots and the rejected request's reservation are released.
+    assert attempt(client, "three", "192.0.2.3").status_code == 401
+    assert not client.app.state.login_rate_limiter._pending

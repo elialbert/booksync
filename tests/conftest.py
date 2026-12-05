@@ -1,4 +1,5 @@
 import os
+import secrets
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -60,6 +61,14 @@ def _truncate_database(request: pytest.FixtureRequest) -> Iterator[None]:
             if tables:
                 connection.execute(
                     text(f"TRUNCATE TABLE {', '.join(tables)} RESTART IDENTITY CASCADE")
+                )
+            if "sync_state" in tables:
+                connection.execute(
+                    text(
+                        "INSERT INTO sync_state (id, head_rev, min_valid_rev, epoch) "
+                        "VALUES (1, 0, 0, :epoch)"
+                    ),
+                    {"epoch": secrets.token_hex(16)},
                 )
 
 

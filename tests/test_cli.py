@@ -31,7 +31,7 @@ def test_user_add_stdin(
         assert user.username == "Eli"
         assert user.disabled_at is None
         assert verify_password("stdin password", user.password_hash)
-        state = session.get(SyncState, user.id)
+        state = session.get(SyncState, 1)
         assert (state.head_rev, state.min_valid_rev) == (0, 0)
         assert state.epoch
     output = capsys.readouterr()
@@ -91,7 +91,7 @@ def test_invalid_stdin_password(
     assert main(["user", "add", "eli", "--password-stdin"]) == 1
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(User)) == 0
-        assert session.scalar(select(func.count()).select_from(SyncState)) == 0
+        assert session.scalar(select(func.count()).select_from(SyncState)) == 1
 
 
 def test_password_confirmation_mismatch(
@@ -104,8 +104,14 @@ def test_password_confirmation_mismatch(
         assert session.scalar(select(func.count()).select_from(User)) == 0
 
 
-def test_passwd_stdin(cli_database: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_passwd_stdin(
+    db_engine: Engine, cli_database: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("first\n"))
     assert main(["user", "add", "eli", "--password-stdin"]) == 0
     monkeypatch.setattr("sys.stdin", io.StringIO("second\n"))
     assert main(["user", "passwd", "eli", "--password-stdin"]) == 0
+    with Session(db_engine) as session:
+        user = session.scalar(select(User))
+        assert verify_password("second", user.password_hash)
+        assert not verify_password("first", user.password_hash)

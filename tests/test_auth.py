@@ -45,12 +45,19 @@ def bearer(secret: str) -> dict[str, str]:
 
 def test_user_sync_state_and_unique_username(db_engine: Engine, user_id: UUID) -> None:
     with Session(db_engine) as session:
-        state = session.get(SyncState, user_id)
+        state = session.get(SyncState, 1)
         assert state is not None
         assert (state.head_rev, state.min_valid_rev) == (0, 0)
         assert re.fullmatch(r"[0-9a-f]{32}", state.epoch)
-        other = create_user(session, "Other", PASSWORD)
-        assert other.sync_state.epoch != state.epoch
+        epoch = state.epoch
+        create_user(session, "Other", PASSWORD)
+        session.commit()
+        assert session.scalar(select(func.count()).select_from(SyncState)) == 1
+        assert session.get(SyncState, 1).epoch == epoch
+        session.delete(session.get(User, user_id))
+        session.commit()
+        assert session.get(SyncState, 1).epoch == epoch
+        create_user(session, "Eli", PASSWORD)
         session.commit()
         with pytest.raises(IntegrityError) as error:
             create_user(session, "ELI", PASSWORD)
@@ -58,6 +65,47 @@ def test_user_sync_state_and_unique_username(db_engine: Engine, user_id: UUID) -
         assert session.bind.hide_parameters
         session.rollback()
         assert "is_admin" not in User.__table__.columns
+
+
+@pytest.mark.parametrize("username", [" eli", "eli ", "\teli", "eli\n", " ", ""])
+def test_create_user_rejects_surrounding_whitespace(
+    db_engine: Engine, username: str
+) -> None:
+    with Session(db_engine) as session:
+        with pytest.raises(ValueError, match="Username"):
+            create_user(session, username, PASSWORD)
+        assert session.scalar(select(func.count()).select_from(User)) == 0
+
+
+@pytest.mark.parametrize("outcome", ["success", "wrong_password", "disabled"])
+def test_login_upgrades_password_hash_only_on_success(
+    client: TestClient, db_engine: Engine, user_id: UUID, outcome: str
+) -> None:
+    from argon2 import PasswordHasher
+
+    old_hash = PasswordHasher(time_cost=1).hash(PASSWORD)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        user.password_hash = old_hash
+        if outcome == "disabled":
+            user.disabled_at = datetime.now(UTC)
+        session.commit()
+    with patch.object(passwords, "_hasher", wraps=passwords._hasher) as hasher:
+        response = login(
+            client, password="wrong" if outcome == "wrong_password" else PASSWORD
+        )
+    with Session(db_engine) as session:
+        stored_hash = session.get(User, user_id).password_hash
+    if outcome == "success":
+        assert response.status_code == 200
+        hasher.check_needs_rehash.assert_called_once_with(old_hash)
+        assert stored_hash != old_hash
+        assert not passwords._hasher.check_needs_rehash(stored_hash)
+        assert passwords.verify_password(PASSWORD, stored_hash)
+    else:
+        assert response.status_code == 401
+        hasher.check_needs_rehash.assert_not_called()
+        assert stored_hash == old_hash
 
 
 def test_login_and_me(

@@ -4,25 +4,31 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from booksync.api.schemas.auth import LoginInput, LoginResult, UserInfo
-from booksync.auth.passwords import verify_password
+from booksync.auth.passwords import check_needs_rehash, hash_password, verify_password
 from booksync.auth.rate_limit import LoginRateLimiter
 from booksync.auth.tokens import auth_error, mint_token
 from booksync.auth.users import find_user
-from booksync.models import Device
+from booksync.models import Device, User
 
 
 def login(
     session: Session, data: LoginInput, limiter: LoginRateLimiter, ip: str
 ) -> LoginResult:
-    with limiter.attempt(data.username, ip):
+    with limiter.attempt(data.username, ip) as reservation:
         user = find_user(session, data.username)
         # Always verify, including unknown and disabled users.
-        valid = verify_password(
-            data.password.get_secret_value(), user.password_hash if user else None
-        )
+        password = data.password.get_secret_value()
+        valid = verify_password(password, user.password_hash if user else None)
         if not valid or user is None or user.disabled_at is not None:
-            limiter.record_failure(data.username, ip)
+            reservation.failed = True
             raise auth_error("invalid_credentials")
+        if check_needs_rehash(user.password_hash):
+            # Do not overwrite a password changed concurrently through the CLI.
+            session.execute(
+                update(User)
+                .where(User.id == user.id, User.password_hash == user.password_hash)
+                .values(password_hash=hash_password(password))
+            )
 
     device = None
     if data.device.id is not None:

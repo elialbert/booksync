@@ -10,6 +10,10 @@ def hash_password(password: str) -> str:
     return _hasher.hash(password)
 
 
+def check_needs_rehash(password_hash: str) -> bool:
+    return _hasher.check_needs_rehash(password_hash)
+
+
 def verify_password(password: str, password_hash: str | None) -> bool:
     """Missing users still perform a full Argon2 verification."""
     try:

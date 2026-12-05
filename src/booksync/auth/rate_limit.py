@@ -4,34 +4,82 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from ipaddress import ip_address
+from dataclasses import dataclass
+from ipaddress import ip_address, ip_network
 
 from fastapi import Request
 
 from booksync.errors import ApiError
 
 
+@dataclass
+class LoginAttempt:
+    failed: bool = False
+
+
 class LoginRateLimiter:
     """Per-process rolling failure windows; bounded keys and timestamps per key."""
 
     def __init__(
-        self, *, max_entries: int = 10_000, limit: int = 10, window: int = 600
+        self,
+        *,
+        max_entries: int = 10_000,
+        limit: int = 10,
+        window: int = 600,
+        max_verifications: int = 2,
     ) -> None:
         self.max_entries = max_entries
         self.limit = limit
         self.window = window
         self._failures: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+        self._pending: dict[tuple[str, str], int] = {}
         self._lock = threading.RLock()
+        self._verification_slots = threading.BoundedSemaphore(max_verifications)
 
     @contextmanager
-    def attempt(self, username: str, ip: str) -> Iterator[None]:
-        # Serialize password checks and failure accounting in this small, single
-        # process service. Parallel requests cannot spend the same failure budget.
+    def attempt(self, username: str, ip: str) -> Iterator[LoginAttempt]:
+        keys = self._keys(username, ip)
+        reservation = LoginAttempt()
+        # Reserve both budgets atomically, then let unrelated keys run in parallel.
+        # Pending attempts never expire or get evicted while verification is active.
         with self._lock:
             self.check(username, ip)
-            yield
+            for key in keys:
+                self._pending[key] = self._pending.get(key, 0) + 1
+        acquired = False
+        try:
+            # Do not tie up worker threads waiting for expensive Argon2 work.
+            acquired = self._verification_slots.acquire(blocking=False)
+            if not acquired:
+                raise ApiError(
+                    429,
+                    "rate_limited",
+                    "Too many requests",
+                    "Too many login attempts in progress. Try again later.",
+                    headers={"Retry-After": "1"},
+                )
+            yield reservation
+        finally:
+            with self._lock:
+                for key in keys:
+                    self._pending[key] -= 1
+                    if not self._pending[key]:
+                        del self._pending[key]
+                if reservation.failed:
+                    self.record_failure(username, ip)
+            if acquired:
+                self._verification_slots.release()
 
     def _keys(self, username: str, ip: str) -> tuple[tuple[str, str], tuple[str, str]]:
+        try:
+            address = ip_address(ip)
+            ip = (
+                str(ip_network(f"{address}/64", strict=False))
+                if address.version == 6
+                else str(address)
+            )
+        except ValueError:
+            pass  # Preserve synthetic/missing peer names such as "unknown".
         return ("username", username.casefold()), ("ip", ip)
 
     def _prune(self, key: tuple[str, str], now: float) -> deque[float]:
@@ -46,9 +94,10 @@ class LoginRateLimiter:
         now = time.monotonic()
         with self._lock:
             retries = [
-                self.window - (now - failures[0])
+                self.window - (now - failures[0]) if failures else self.window
                 for key in self._keys(username, ip)
-                if len(failures := self._prune(key, now)) >= self.limit
+                if len(failures := self._prune(key, now)) + self._pending.get(key, 0)
+                >= self.limit
             ]
         if retries:
             raise ApiError(
@@ -81,7 +130,7 @@ def client_ip(request: Request) -> str:
         address = ip_address(peer)
         if not any(address in network for network in trusted):
             return str(address)
-        forwarded = request.headers.get("X-Forwarded-For")
+        forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
         if not forwarded:
             return str(address)
         chain = [ip_address(part.strip()) for part in forwarded.split(",")]

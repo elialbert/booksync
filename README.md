@@ -42,7 +42,8 @@ docker compose exec app booksync user enable eli
 For automation, append `--password-stdin` and pipe one password line through
 `docker compose exec -T app booksync user add eli --password-stdin`.
 Passwords must be nonempty and at most 4096 characters; usernames are
-case-insensitive and at most 255 characters. Keep passwords out of shell
+case-insensitive, at most 255 characters, and cannot start or end with whitespace.
+Keep passwords out of shell
 arguments and history. Disabling a user blocks login and existing tokens;
 enabling restores access to tokens that remain valid. Changing a password
 does not revoke existing tokens.
@@ -54,8 +55,12 @@ with `POST /v1/auth/logout`. See the protocol spec for request/response shapes.
 ## Reverse proxies
 
 Use HTTPS for deployments outside a trusted LAN. Login permits 10 failed
-attempts per rolling 10 minutes, independently per username and per client IP.
+attempts per rolling 10 minutes, independently per username and per client IP
+(IPv6 clients share a budget per /64 subnet). In-flight attempts reserve that
+budget until verification finishes; successful logins release their reservation.
 Further attempts receive `429 rate_limited` with a `Retry-After` in seconds.
+At most two password checks run concurrently; requests arriving when both slots
+are busy receive `429` with `Retry-After: 1` without waiting for a password check.
 The bounded limiter is in memory in one app process; restarting clears it.
 
 `BOOKSYNC_TRUSTED_PROXIES` defaults to `[]`: forwarded headers are ignored.

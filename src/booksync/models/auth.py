@@ -1,4 +1,3 @@
-import secrets
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -10,13 +9,14 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     LargeBinary,
+    SmallInteger,
     Text,
     UniqueConstraint,
     func,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 
 from booksync.db import Base
 
@@ -31,26 +31,21 @@ class User(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    sync_state: Mapped["SyncState"] = relationship(cascade="all, delete-orphan")
 
     __table_args__ = (
         Index("uq_users_username_lower", func.lower(username), unique=True),
     )
 
-    def __init__(self, **kwargs: object) -> None:
-        super().__init__(**kwargs)
-        # Keep this invariant for every ORM user creation, including CLI callers.
-        if "sync_state" not in kwargs:
-            self.sync_state = SyncState()
-
 
 class SyncState(Base):
     __tablename__ = "sync_state"
 
-    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
     head_rev: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     min_valid_rev: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
-    epoch: Mapped[str] = mapped_column(Text, default=lambda: secrets.token_hex(16))
+    epoch: Mapped[str] = mapped_column(Text)
+
+    __table_args__ = (CheckConstraint("id = 1", name="singleton"),)
 
 
 class Device(Base):
