@@ -33,9 +33,14 @@ Put the shared plumbing in place so every later task only adds endpoints.
    base64 of JSON) and a `Page[T]` response schema with `next_page_token`.
 6. **OpenAPI** served at `/v1/openapi.json` (and docs at `/v1/docs`).
 7. **Test fixtures:** a `db_engine` fixture that runs `alembic upgrade head`
-   once per session against `BOOKSYNC_TEST_DATABASE_URL`, a per-test
-   transaction-or-truncate strategy so tests are isolated, and a `client`
-   fixture using the app factory. Skip cleanly when the URL is unset.
+   once per session against `BOOKSYNC_TEST_DATABASE_URL`, per-test isolation
+   by **truncating all tables** after each test (not a wrapping transaction:
+   later tasks test concurrency across connections), and a `client` fixture
+   using the app factory. Skip cleanly when the URL is unset.
+8. **Job registry** (`src/booksync/jobs.py`): `register(name, interval,
+   func)` plus lifespan start/stop of one asyncio task per job, with
+   exceptions logged and the loop continuing. A setting disables jobs in
+   tests. No jobs registered yet; 0010–0012 add theirs.
 
 ## Out of scope
 
@@ -43,7 +48,7 @@ Auth, any domain tables or endpoints.
 
 ## Done when
 
-Tests cover: problem+json shape for a raised `ApiError`, a validation error
+Tests cover: the job registry runs and stops a dummy job; problem+json shape for a raised `ApiError`, a validation error
 and an unhandled exception; `/v1/server` contents; page-token round trip.
 `uv run ruff check . && uv run ruff format --check . && uv run pytest` pass,
 database tests run against Postgres and reported as passing.

@@ -9,6 +9,9 @@ branch:
 
 # 0012 — Resumable uploads
 
+Independent of the rest of the sync work; can be deferred past the MVP if
+the client starts with single-shot uploads.
+
 ## Deliverables
 
 1. **Migration + model** for `uploads` (§5).
@@ -22,8 +25,8 @@ branch:
 3. On the final chunk, hash the assembled file and hand it to the same
    book-creation path as `POST /v1/books` (refactor 0006's code so both
    share it); `422 checksum_mismatch` discards the upload.
-4. Expiry: uploads idle > 24 h are deleted (row and file) by an in-process
-   job.
+4. Expiry: uploads idle > 24 h are deleted (row and file) by a job in the
+   `jobs.py` registry.
 5. Add `"resumable_uploads"` to `/v1/server` `features`.
 
 ## Out of scope
