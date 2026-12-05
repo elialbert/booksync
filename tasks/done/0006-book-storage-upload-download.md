@@ -1,10 +1,10 @@
 ---
 id: 0006
 title: Blob store, single-shot book upload, dedup and ranged download
-owner: unassigned
+owner: codex
 depends-on: 0004
 spec: docs/specs/sync-protocol.md §4, §5 (blobs, books, book_files), §7.1, §10.1, §10.3, §11 (GET/DELETE books)
-branch:
+branch: task/0006-book-storage-upload-download
 ---
 
 # 0006 — Book storage
