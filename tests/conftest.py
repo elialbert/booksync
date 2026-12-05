@@ -1,7 +1,10 @@
 import os
 import secrets
 from collections.abc import Iterator
+from io import BytesIO
 from pathlib import Path
+from xml.sax.saxutils import escape
+from zipfile import ZIP_STORED, ZipFile
 
 import pytest
 from alembic import command
@@ -89,3 +92,52 @@ def client(
 @pytest.fixture
 def database_client(client: TestClient) -> TestClient:
     return client
+
+
+@pytest.fixture
+def epub_factory():
+    """Original tiny EPUBs generated in memory; never external book artifacts."""
+
+    def make(
+        title="A tiny book",
+        *,
+        overrides=None,
+        extra=None,
+        mimetype_first=True,
+        compression=ZIP_STORED,
+    ):
+        entries = {
+            "mimetype": b"application/epub+zip",
+            "META-INF/container.xml": (
+                b'<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                b'<rootfiles><rootfile full-path="OEBPS/book.opf" '
+                b'media-type="application/oebps-package+xml"/></rootfiles></container>'
+            ),
+            "OEBPS/book.opf": (
+                '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                + (f"<dc:title>{escape(title)}</dc:title>" if title else "")
+                + '</metadata><manifest><item id="c" href="chapter.xhtml" '
+                'media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="c"/></spine></package>'
+            ).encode(),
+            "OEBPS/chapter.xhtml": (
+                b'<html xmlns="http://www.w3.org/1999/xhtml">'
+                b"<body><p>A tiny original story.</p></body></html>"
+            ),
+        }
+        for name, value in (overrides or {}).items():
+            if value is None:
+                entries.pop(name, None)
+            else:
+                entries[name] = value
+        entries.update(extra or {})
+        if not mimetype_first and "mimetype" in entries:
+            entries["mimetype"] = entries.pop("mimetype")
+        output = BytesIO()
+        with ZipFile(output, "w", compression=compression) as archive:
+            for name, value in entries.items():
+                archive.writestr(name, value)
+        return output.getvalue()
+
+    return make

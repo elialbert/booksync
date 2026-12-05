@@ -43,7 +43,9 @@ def bearer(secret: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {secret}"}
 
 
-def test_user_sync_state_and_unique_username(db_engine: Engine, user_id: UUID) -> None:
+def test_shared_sync_state_and_unique_username(
+    db_engine: Engine, user_id: UUID
+) -> None:
     with Session(db_engine) as session:
         state = session.get(SyncState, 1)
         assert state is not None
@@ -59,6 +61,7 @@ def test_user_sync_state_and_unique_username(db_engine: Engine, user_id: UUID) -
         assert session.get(SyncState, 1).epoch == epoch
         create_user(session, "Eli", PASSWORD)
         session.commit()
+        assert session.scalar(select(func.count()).select_from(SyncState)) == 1
         with pytest.raises(IntegrityError) as error:
             create_user(session, "ELI", PASSWORD)
         assert PASSWORD not in str(error.value)

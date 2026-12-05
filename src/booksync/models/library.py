@@ -1,0 +1,88 @@
+from datetime import datetime
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+from sqlalchemy import (
+    CHAR,
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Numeric,
+    Text,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from booksync.db import Base
+
+
+class Blob(Base):
+    __tablename__ = "blobs"
+
+    sha256: Mapped[str] = mapped_column(CHAR(64), primary_key=True)
+    size: Mapped[int] = mapped_column(BigInteger)
+    media_type: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="sha256"),
+        CheckConstraint("size >= 0", name="size"),
+    )
+
+
+class Book(Base):
+    __tablename__ = "books"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    rev: Mapped[int] = mapped_column(BigInteger, index=True)
+    title: Mapped[str] = mapped_column(Text)
+    sort_title: Mapped[str] = mapped_column(Text)
+    authors: Mapped[list[dict]] = mapped_column(JSONB, server_default=text("'[]'"))
+    language: Mapped[str | None] = mapped_column(Text)
+    publisher: Mapped[str | None] = mapped_column(Text)
+    published: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    series: Mapped[str | None] = mapped_column(Text)
+    series_index: Mapped[Decimal | None] = mapped_column(Numeric)
+    identifiers: Mapped[list[dict]] = mapped_column(JSONB, server_default=text("'[]'"))
+    tags: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cover_sha256: Mapped[str | None] = mapped_column(ForeignKey("blobs.sha256"))
+    field_meta: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    files: Mapped[list["BookFile"]] = relationship(back_populates="book")
+
+
+class BookFile(Base):
+    __tablename__ = "book_files"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    book_id: Mapped[UUID] = mapped_column(ForeignKey("books.id"), index=True)
+    role: Mapped[str] = mapped_column(Text)
+    blob_sha256: Mapped[str] = mapped_column(ForeignKey("blobs.sha256"), unique=True)
+    filename: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    index_state: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
+    book: Mapped[Book] = relationship(back_populates="files")
+    blob: Mapped[Blob] = relationship()
+
+    __table_args__ = (
+        CheckConstraint("role = 'epub'", name="role"),
+        CheckConstraint(
+            "index_state IN ('pending', 'ready', 'failed', 'skipped')",
+            name="index_state",
+        ),
+    )
