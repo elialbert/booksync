@@ -199,6 +199,19 @@ def test_ipv6_clients_share_subnet_budget() -> None:
     limiter.check("three", "2001:db8:1:3::1")
 
 
+def test_ipv4_mapped_ipv6_uses_ipv4_budget() -> None:
+    limiter = LoginRateLimiter(limit=2)
+    limiter.record_failure("one", "::ffff:192.0.2.1")
+    limiter.record_failure("two", "192.0.2.1")
+    for address in ("192.0.2.1", "::ffff:c000:201"):
+        with pytest.raises(ApiError) as error:
+            limiter.check("three", address)
+        assert error.value.status == 429
+    # Separate IPv4 clients must not share the IPv6 ::/64 budget.
+    limiter.check("three", "::ffff:192.0.2.2")
+    limiter.check("three", "::1")
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "exception"])
 def test_pending_attempts_release_budget(outcome: str) -> None:
     limiter = LoginRateLimiter(limit=1)

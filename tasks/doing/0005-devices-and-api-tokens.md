@@ -1,10 +1,10 @@
 ---
 id: 0005
 title: Device and API-token management
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: 0004
 spec: docs/specs/sync-protocol.md §3.3, §3.4
-branch:
+branch: task/0005-devices-and-api-tokens
 ---
 
 # 0005 — Devices and API tokens

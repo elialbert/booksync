@@ -33,6 +33,8 @@ def mint_token(
     device_id: UUID,
     kind: str = "device",
     scopes: list[str] | None = None,
+    name: str | None = None,
+    expires_at: datetime | None = None,
 ) -> tuple[str, Token]:
     """Return the secret once; only its digest and display prefix are persisted."""
     secret = "bks_" + base64.b32encode(secrets.token_bytes(32)).decode("ascii").rstrip(
@@ -42,6 +44,8 @@ def mint_token(
         user_id=user_id,
         device_id=device_id,
         kind=kind,
+        name=name,
+        expires_at=expires_at,
         scopes=scopes if scopes is not None else ["read", "write"],
         token_hash=hash_token(secret),
         prefix=secret[:8],

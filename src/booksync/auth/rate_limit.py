@@ -73,6 +73,8 @@ class LoginRateLimiter:
     def _keys(self, username: str, ip: str) -> tuple[tuple[str, str], tuple[str, str]]:
         try:
             address = ip_address(ip)
+            if address.version == 6 and address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
             ip = (
                 str(ip_network(f"{address}/64", strict=False))
                 if address.version == 6
