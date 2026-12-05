@@ -3,8 +3,8 @@ import struct
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
-from tempfile import SpooledTemporaryFile
 from typing import BinaryIO
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
@@ -12,6 +12,7 @@ CHUNK_SIZE = 64 * 1024
 MAX_ENTRIES = 10_000
 MAX_EXPANDED = 2 * 1024**3
 MAX_RATIO = 20
+MAX_XML_SIZE = 1024**2
 
 
 class UnsafeZip(ValueError):
@@ -205,10 +206,12 @@ class SafeZip:
 
     @contextmanager
     def open(self, name: str) -> Iterator[BinaryIO]:
-        # XML parsers need a file-like object; spill to disk after one chunk.
-        # Callers never need to hold a whole decompressed member in memory.
-        with SpooledTemporaryFile(max_size=CHUNK_SIZE) as result:
+        # XML parsers need a file-like object. Keep small members in bounded
+        # memory; readers of larger members must stream through chunks().
+        with BytesIO() as result:
             for chunk in self.chunks(name):
+                if result.tell() + len(chunk) > MAX_XML_SIZE:
+                    raise UnsafeZip("XML member size limit exceeded")
                 result.write(chunk)
             result.seek(0)
             yield result

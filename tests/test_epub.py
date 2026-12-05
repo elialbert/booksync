@@ -1,6 +1,7 @@
 import struct
+from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -8,6 +9,30 @@ from booksync.epub import safezip
 from booksync.epub.safezip import SafeZip, UnsafeZip
 from booksync.epub.validate import validate_epub
 from booksync.errors import ApiError
+
+
+@pytest.mark.parametrize("member", ["META-INF/container.xml", "OEBPS/book.opf"])
+@pytest.mark.parametrize("excess", [0, 1])
+def test_xml_member_size_limit_without_system_temp(
+    tmp_path, epub_factory, monkeypatch, member, excess
+):
+    limit = 1024**2
+    with ZipFile(BytesIO(epub_factory())) as archive:
+        xml = archive.read(member)
+    xml += b" " * (limit + excess - len(xml))
+    path = tmp_path / "large-xml.epub"
+    path.write_bytes(epub_factory(overrides={member: xml}))
+
+    def forbid_system_temp(*args, **kwargs):
+        raise AssertionError("XML must not spill into the system temporary directory")
+
+    monkeypatch.setattr("tempfile.TemporaryFile", forbid_system_temp)
+    if excess:
+        with pytest.raises(ApiError) as error:
+            validate_epub(path, "large-xml.epub")
+        assert (error.value.status, error.value.code) == (422, "invalid_epub")
+    else:
+        assert validate_epub(path, "large-xml.epub") == "A tiny book"
 
 
 def test_valid_title_fallback_and_mimetype_warning(tmp_path, epub_factory, caplog):

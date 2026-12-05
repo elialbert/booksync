@@ -92,6 +92,7 @@ def list_endpoint(
 
 @router.get("/{book_id}")
 def get_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
+    # TODO(0008/0009): Embed the caller's stored position and favorite state.
     return {
         **rest_book(get_book(session, book_id)),
         "position": None,

@@ -53,7 +53,13 @@ def download_book(
         return Response(status_code=304, headers=headers)
     start, end = 0, size - 1
     status = 200
-    if range_header is not None and (if_range is None or if_range == etag):
+    # Unsupported units and multiple ranges fall back to the full response.
+    if (
+        range_header is not None
+        and range_header.startswith("bytes=")
+        and "," not in range_header
+        and (if_range is None or if_range == etag)
+    ):
         try:
             start, end = _range(range_header, size)
         except ValueError as exc:

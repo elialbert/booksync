@@ -489,13 +489,17 @@ def test_download_headers_ranges_and_conditionals(client, library_users, epub_fa
         "bytes=10-2",
         "bytes=-0",
         "bytes=-",
-        "bytes=0-1,3-4",
-        "items=0-9",
     ]:
         response = client.get(url, headers={**user.headers, "Range": range_value})
         assert response.status_code == 416
         assert response.headers["content-range"] == f"bytes */{len(data)}"
         assert response.json()["code"] == "range_not_satisfiable"
+    for range_value in ["items=0-9", "bytes=0-1,3-4", "bytes=999999-,0-1"]:
+        response = client.get(url, headers={**user.headers, "Range": range_value})
+        assert response.status_code == 200
+        assert response.content == data
+        assert response.headers["content-length"] == str(len(data))
+        assert "content-range" not in response.headers
 
 
 def test_content_disposition_sanitizes_untrusted_filename(
