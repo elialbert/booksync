@@ -11,6 +11,7 @@ permissions:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17
@@ -35,4 +36,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
+      - run: uv run alembic upgrade head
+        env:
+          BOOKSYNC_DATABASE_URL: ${{ env.BOOKSYNC_TEST_DATABASE_URL }}
       - run: uv run pytest
