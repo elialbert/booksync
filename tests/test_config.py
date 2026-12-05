@@ -32,3 +32,32 @@ def test_log_level_is_case_insensitive(
 ) -> None:
     monkeypatch.setenv("BOOKSYNC_LOG_LEVEL", level)
     assert Settings().log_level == level.lower()
+
+
+@pytest.mark.parametrize(
+    "name,default",
+    [
+        ("max_upload_mb", 200),
+        ("push_max_ops", 500),
+        ("pull_max_limit", 1000),
+        ("upload_chunk_size", 8388608),
+        ("tombstone_retention_days", 180),
+    ],
+)
+def test_limit_settings(
+    monkeypatch: pytest.MonkeyPatch, name: str, default: int
+) -> None:
+    monkeypatch.delenv(f"BOOKSYNC_{name.upper()}", raising=False)
+    assert getattr(Settings(), name) == default
+    monkeypatch.setenv(f"BOOKSYNC_{name.upper()}", "123")
+    assert getattr(Settings(), name) == 123
+    monkeypatch.setenv(f"BOOKSYNC_{name.upper()}", "0")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_jobs_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BOOKSYNC_JOBS_ENABLED", raising=False)
+    assert Settings().jobs_enabled is True
+    monkeypatch.setenv("BOOKSYNC_JOBS_ENABLED", "false")
+    assert Settings().jobs_enabled is False
