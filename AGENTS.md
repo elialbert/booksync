@@ -36,8 +36,12 @@ Principles:
   Each file has a header (id, owner, depends-on, spec link, and once claimed
   the branch) and a body. The *why* lives in `docs/`; task files link to
   specs and don't copy them.
-- **Claim a task** with `git mv tasks/ready/X tasks/doing/X`, a commit, and a
-  push. If the push is rejected, someone else claimed it first.
+- **Only the coordinator assigns tasks,** so two agents never claim the same
+  one. Task files move **on the task's own branch**, because `main` takes
+  nothing but PRs. The branch's first commit is
+  `git mv tasks/ready/X tasks/doing/X`, with the header's owner and branch
+  filled in. Its last commit before review moves the file to `tasks/done/`.
+  When the PR merges, `main` shows the task as done.
 - **One task = one branch (`task/<id>-<slug>`) = one worktree = one PR.**
   Never commit to `main` directly.
 - **Stay in scope.** Do what the task says. If you find something else that
