@@ -1,10 +1,10 @@
 ---
 id: 0001
 title: Server skeleton
-owner: unassigned
+owner: codex (implementer), coordinator: claude
 depends-on: none
 spec: AGENTS.md (Stack, Tests)
-branch:
+branch: task/0001-server-skeleton
 ---
 
 # 0001 — Server skeleton

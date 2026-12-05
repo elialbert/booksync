@@ -1,0 +1,33 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: booksync
+      POSTGRES_PASSWORD: ${BOOKSYNC_POSTGRES_PASSWORD:-booksync}
+      POSTGRES_DB: booksync
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booksync -d booksync"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  app:
+    build: .
+    environment:
+      BOOKSYNC_DATABASE_URL: ${BOOKSYNC_DATABASE_URL:-postgresql+psycopg://booksync:booksync@db:5432/booksync}
+      BOOKSYNC_DATA_DIR: ${BOOKSYNC_DATA_DIR:-/data}
+      BOOKSYNC_LOG_LEVEL: ${BOOKSYNC_LOG_LEVEL:-info}
+    ports:
+      - "8000:8000"
+    volumes:
+      - app_data:${BOOKSYNC_DATA_DIR:-/data}
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  app_data:
