@@ -74,3 +74,11 @@ def require_scope(scope: str) -> Callable[..., Principal]:
         return principal
 
     return dependency
+
+
+def require_device_token(
+    principal: Annotated[Principal, Depends(require_scope("write"))],
+) -> Principal:
+    if principal.token_kind != "device":
+        raise ApiError(403, "forbidden", "Forbidden", "A device token is required.")
+    return principal

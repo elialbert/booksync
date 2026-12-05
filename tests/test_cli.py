@@ -1,5 +1,6 @@
 import io
-from datetime import UTC, datetime
+import re
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,8 +8,10 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from booksync.auth.passwords import verify_password
+from booksync.auth.tokens import hash_token
+from booksync.auth.users import create_user
 from booksync.cli import main
-from booksync.models import SyncState, User
+from booksync.models import Device, SyncState, Token, User
 
 
 @pytest.fixture
@@ -115,3 +118,86 @@ def test_passwd_stdin(
         user = session.scalar(select(User))
         assert verify_password("second", user.password_hash)
         assert not verify_password("first", user.password_hash)
+
+
+@pytest.mark.parametrize(
+    "options", [[], ["--scope", "read", "--scope", "write", "--expires-days", "7"]]
+)
+def test_token_add(
+    client: TestClient,
+    db_engine: Engine,
+    cli_database: None,
+    capsys: pytest.CaptureFixture[str],
+    options: list[str],
+) -> None:
+    with Session(db_engine) as session:
+        user = create_user(session, "Eli", "password")
+        session.commit()
+        user_id = user.id
+    before = datetime.now(UTC)
+    assert main(["token", "add", "ELI", "notes agent", *options]) == 0
+    output = capsys.readouterr()
+    secret = output.out.strip()
+    assert re.fullmatch(r"bks_[A-Z2-7]{52}", secret)
+    assert not output.err
+    with Session(db_engine) as session:
+        token = session.scalar(select(Token))
+        assert token.user_id == user_id
+        assert token.token_hash == hash_token(secret)
+        assert token.prefix == secret[:8]
+        assert token.name == "notes agent"
+        assert token.kind == "api"
+        assert token.scopes == (["read", "write"] if options else ["read"])
+        if options:
+            assert before + timedelta(days=7) <= token.expires_at
+            assert token.expires_at <= datetime.now(UTC) + timedelta(days=7)
+        else:
+            assert token.expires_at is None
+        device = session.get(Device, token.device_id)
+        assert device.user_id == user_id
+        assert device.name == "notes agent"
+        assert device.platform == "agent"
+    response = client.get("/v1/me", headers={"Authorization": f"Bearer {secret}"})
+    assert response.status_code == 200
+    assert response.json()["device"]["name"] == "notes agent"
+
+
+@pytest.mark.parametrize(
+    "name,options",
+    [
+        ("", []),
+        ("x" * 256, []),
+        ("agent", ["--expires-days", "0"]),
+        ("agent", ["--expires-days", "-1"]),
+        ("agent", ["--expires-days", "999999999999999999999"]),
+    ],
+)
+def test_token_add_invalid_input(
+    db_engine: Engine,
+    cli_database: None,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    options: list[str],
+) -> None:
+    with Session(db_engine) as session:
+        create_user(session, "eli", "password")
+        session.commit()
+    assert main(["token", "add", "eli", name, *options]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Error:" in output.err
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Token)) == 0
+        assert session.scalar(select(func.count()).select_from(Device)) == 0
+
+
+def test_token_add_missing_user(
+    db_engine: Engine, cli_database: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["token", "add", "missing", "agent"]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "User not found" in output.err
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Token)) == 0
+        assert session.scalar(select(func.count()).select_from(Device)) == 0

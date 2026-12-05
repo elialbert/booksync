@@ -1,14 +1,17 @@
-"""Local-only user administration. Passwords never appear in command arguments."""
+"""Local-only user and token administration."""
 
 import argparse
 import getpass
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from booksync.api.schemas.credentials import TokenCreate
+from booksync.auth.management import create_api_token
 from booksync.auth.passwords import hash_password
 from booksync.auth.users import create_user, find_user
 from booksync.config import Settings
@@ -38,12 +41,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         action.add_argument("name")
         if name in {"add", "passwd"}:
             action.add_argument("--password-stdin", action="store_true")
+    token = commands.add_parser("token")
+    token_actions = token.add_subparsers(dest="action", required=True)
+    token_add = token_actions.add_parser("add")
+    token_add.add_argument("user")
+    token_add.add_argument("name")
+    token_add.add_argument("--scope", choices=("read", "write"), action="append")
+    token_add.add_argument("--expires-days", type=int)
     args = parser.parse_args(argv)
     engine = create_db_engine(Settings())
+    secret = None
     try:
         with Session(engine) as session:
-            existing = find_user(session, args.name)
-            if args.action == "add":
+            existing = find_user(
+                session, args.user if args.command == "token" else args.name
+            )
+            if args.command == "token":
+                if existing is None:
+                    raise ValueError("User not found.")
+                if args.expires_days is not None and args.expires_days <= 0:
+                    raise ValueError("Expiry days must be positive.")
+                try:
+                    expires_at = (
+                        datetime.now(UTC) + timedelta(days=args.expires_days)
+                        if args.expires_days is not None
+                        else None
+                    )
+                    data = TokenCreate(
+                        name=args.name,
+                        scopes=args.scope if args.scope is not None else ["read"],
+                        expires_at=expires_at,
+                    )
+                except (ValidationError, OverflowError) as error:
+                    raise ValueError("Invalid token name or expiry.") from error
+                secret, _ = create_api_token(session, existing.id, data)
+            elif args.action == "add":
                 if existing is not None:
                     raise ValueError("Username already exists.")
                 create_user(session, args.name, _password(args.password_stdin))
@@ -68,5 +100,5 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     finally:
         engine.dispose()
-    print(f"User {args.action} completed.")
+    print(secret if secret is not None else f"User {args.action} completed.")
     return 0
