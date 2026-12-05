@@ -2,8 +2,9 @@
 
 The self-hosted server for a free, open-source alternative to the Kindle
 ecosystem: book storage, plus sync of reading positions, highlights, notes and
-bookmarks for a native iOS reader. The server skeleton currently provides
-health and database readiness endpoints; reader features will follow.
+bookmarks for a native iOS reader. The server currently provides health,
+database readiness, password login and device-token authentication; library
+and sync features will follow.
 
 ## Run with Docker Compose
 
@@ -25,6 +26,56 @@ your deployment. URL-encode special characters in the URL's password.
 The database binds to localhost port 5432. Set `BOOKSYNC_POSTGRES_PORT` in
 `.env` (for example, `55432`) if that host port is already in use; the database
 still listens on port 5432 inside Compose.
+
+## Users and login
+
+Create users with the local CLI; there is no user-management HTTP API:
+
+```sh
+docker compose exec app booksync user add eli
+docker compose exec app booksync user passwd eli
+docker compose exec app booksync user disable eli
+docker compose exec app booksync user enable eli
+```
+
+`add` and `passwd` prompt for the password and confirmation without echoing.
+For automation, append `--password-stdin` and pipe one password line through
+`docker compose exec -T app booksync user add eli --password-stdin`.
+Passwords must be nonempty and at most 4096 characters; usernames are
+case-insensitive, at most 255 characters, and cannot start or end with whitespace.
+Keep passwords out of shell
+arguments and history. Disabling a user blocks login and existing tokens;
+enabling restores access to tokens that remain valid. Changing a password
+does not revoke existing tokens.
+
+Clients log in with `POST /v1/auth/login` (username, password and device info),
+use the returned bearer token with `GET /v1/me`, and revoke the calling token
+with `POST /v1/auth/logout`. See the protocol spec for request/response shapes.
+
+## Reverse proxies
+
+Use HTTPS for deployments outside a trusted LAN. Login permits 10 failed
+attempts per rolling 10 minutes, independently per username and per client IP
+(IPv6 clients share a budget per /64 subnet). In-flight attempts reserve that
+budget until verification finishes; successful logins release their reservation.
+Further attempts receive `429 rate_limited` with a `Retry-After` in seconds.
+At most two password checks run concurrently; requests arriving when both slots
+are busy receive `429` with `Retry-After: 1` without waiting for a password check.
+The bounded limiter is in memory in one app process; restarting clears it.
+
+`BOOKSYNC_TRUSTED_PROXIES` defaults to `[]`: forwarded headers are ignored.
+Behind a reverse proxy, set it to a JSON array of that proxy's IPs or CIDRs,
+for example `BOOKSYNC_TRUSTED_PROXIES=["172.20.0.2", "2001:db8::2/128"]` in
+`.env`. Trust only your proxy addresses. Configure the proxy to replace or
+append the actual client IP to `X-Forwarded-For`. The app walks the chain
+from the peer right to left, skipping trusted proxies and choosing the first
+untrusted address; malformed chains fall back to the peer. This lets clients
+behind the proxy have separate IP budgets without trusting client-supplied
+addresses.
+
+The container disables Uvicorn's proxy-header rewriting so the app can check
+the actual peer. When running Uvicorn directly behind a proxy, also pass
+`--no-proxy-headers` and set `BOOKSYNC_TRUSTED_PROXIES` in the app environment.
 
 ## Local development and tests
 

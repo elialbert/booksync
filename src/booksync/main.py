@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from booksync import jobs
 from booksync.api import router
+from booksync.auth.rate_limit import LoginRateLimiter
 from booksync.config import Settings
 from booksync.db import create_db_engine, get_session
 from booksync.errors import install_error_handlers
@@ -44,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
     )
     app.state.settings = settings
+    app.state.login_rate_limiter = LoginRateLimiter()
     install_error_handlers(app)
     app.include_router(router)
     patch_fastapi(

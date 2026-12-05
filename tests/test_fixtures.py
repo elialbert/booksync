@@ -11,6 +11,26 @@ from sqlalchemy import Engine, inspect, text
 
 
 @pytest.fixture(scope="module")
+def sync_epochs() -> list[str]:
+    return []
+
+
+@pytest.mark.parametrize("iteration", [1, 2])
+def test_truncation_reseeds_sync_state(
+    db_engine: Engine, sync_epochs: list[str], iteration: int
+) -> None:
+    with db_engine.begin() as connection:
+        state = connection.execute(text("SELECT * FROM sync_state")).mappings().one()
+        assert state["id"] == 1
+        assert (state["head_rev"], state["min_valid_rev"]) == (0, 0)
+        assert state["epoch"] and state["epoch"] not in sync_epochs
+        sync_epochs.append(state["epoch"])
+        connection.execute(
+            text("UPDATE sync_state SET head_rev = 100, min_valid_rev = 50")
+        )
+
+
+@pytest.fixture(scope="module")
 def isolation_tables(db_engine: Engine) -> Iterator[None]:
     with db_engine.begin() as connection:
         connection.execute(
