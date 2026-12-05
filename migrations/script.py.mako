@@ -1,3 +1,10 @@
+<%!
+import json
+
+
+def python_literal(value):
+    return "None" if value is None else json.dumps(value)
+%>\
 """${message}
 
 Revision ID: ${up_revision}
@@ -13,10 +20,10 @@ from alembic import op  # noqa: F401
 ${imports}
 % endif
 
-revision: str = ${repr(up_revision)}
-down_revision: str | Sequence[str] | None = ${repr(down_revision)}
-branch_labels: str | Sequence[str] | None = ${repr(branch_labels)}
-depends_on: str | Sequence[str] | None = ${repr(depends_on)}
+revision: str = ${python_literal(up_revision)}
+down_revision: str | Sequence[str] | None = ${python_literal(down_revision)}
+branch_labels: str | Sequence[str] | None = ${python_literal(branch_labels)}
+depends_on: str | Sequence[str] | None = ${python_literal(depends_on)}
 
 
 def upgrade() -> None:

@@ -48,6 +48,7 @@ BOOKSYNC_TEST_DATABASE_URL=postgresql+psycopg://booksync:booksync@localhost:5432
 The Postgres init script creates a separate `booksync_test` database on the
 first start with an empty volume. For an existing volume, create it once with
 `docker compose exec db createdb -U booksync booksync_test`.
+The `booksync_test` database is for development and is harmless in deployments.
 Adjust local URLs if you changed the database password or
 `BOOKSYNC_POSTGRES_PORT`. To run the app locally against the application database:
 
