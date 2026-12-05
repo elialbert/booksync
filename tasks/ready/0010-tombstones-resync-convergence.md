@@ -30,7 +30,9 @@ branch:
    client implementing §16 (outbox with op ids and never-modify-after-send,
    atomic page+cursor apply, server baselines with dirty-field
    preservation, position offers, full-resync reconciliation for both 410
-   reasons, rebasing to `base_rev` 0 after an epoch change) driving the
+   reasons: `pruned` deletes unseen synced rows and keeps the outbox;
+   `epoch_changed` deletes nothing and rebuilds the outbox from local state
+   with fresh op ids, uploads first, `base_rev` 0) driving the
    real app via the test client. Scenario tests:
    - two and three devices with random interleavings of offline edits,
      deletes, positions and pulls (seeded, ~200 steps) end with identical
@@ -43,7 +45,11 @@ branch:
      unpushed local creations;
    - simulated restore (`reset-epoch` plus deleting post-"backup" rows):
      a client on the old epoch gets `410` on push before anything is
-     applied, then re-creates its unseen rows instead of deleting them;
+     applied, then re-creates its unseen rows and books instead of deleting
+     them, with no `op_id_reused` rejections, including when its last push
+     before the restore was in flight;
+   - restore *without* `reset-epoch`: a client whose cursor is above
+     `head_rev` gets `epoch_changed`, never `pruned`;
    - a background sync with a concurrent position from another device never
      moves the local position (an offer is recorded instead).
 

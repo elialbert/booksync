@@ -294,7 +294,8 @@ snapshot for rows and `head_rev`. Returns rows from `books`, `positions` and
               "created_at": "2026-12-04T22:41:05Z", "updated_at": "2026-12-04T22:41:05Z"}},
     {"type": "annotation", "id": "e01a…", "rev": 1044, "deleted": true, "data": {"book_id": "8c1d…"}}
   ],
-  "cursor": "i:k3J9:1044",
+  "cursor": "aTprM0o5OjEwNDQ",
+  "epoch": "k3J9",
   "has_more": false,
   "head_rev": 1044
 }
@@ -305,8 +306,11 @@ snapshot for rows and `head_rev`. Returns rows from `books`, `positions` and
   `publisher`, `published`, `description`, `identifiers`, `series`,
   `series_index`, `tags`, `favorite`, `removed`, `file`, `cover_url` (`null`
   when there is no cover), `search_index`, `created_at`, `updated_at`.
-- **Two cursor kinds**, both opaque to clients and both embedding
-  `sync_state.epoch`:
+- `epoch` is returned in every pull response. The client stores it **with
+  the cursor, in the same local transaction**, and sends that stored value
+  on push (§7.3). It never takes the epoch from anywhere else.
+- **Two cursor kinds**, both opaque to clients (URL-safe base64 of the
+  internal form) and both embedding `sync_state.epoch`:
 
 | Kind | Form (internal) | Issued when | Validated against |
 | --- | --- | --- | --- |
@@ -315,8 +319,17 @@ snapshot for rows and `head_rev`. Returns rows from `books`, `positions` and
 
 - So the final page of every pull ends at `head_rev`, never behind
   `min_valid_rev`, and a full resync cannot loop on `410`.
-- `410 cursor_expired` if the check above fails (wrong epoch, pruned past it,
-  or ahead of a server restored from an older backup). See section 9.
+- `410 cursor_expired` if the check above fails, with a `reason` that tells
+  the client how to reconcile (§9):
+
+| Failed check | `reason` |
+| --- | --- |
+| cursor epoch ≠ `sync_state.epoch` | `epoch_changed` |
+| cursor rev > `head_rev` (restored without `reset-epoch`) | `epoch_changed` |
+| incremental cursor rev < `min_valid_rev` | `pruned` |
+
+  `pruned` is used for that one case only, because it is the one reason that
+  makes a client delete local rows.
 - After the read transaction, a separate short transaction sets
   `devices.last_pull_rev = GREATEST(COALESCE(last_pull_rev, 0), <cursor rev>)`
   (incremental cursors with a matching epoch only) and bumps `last_seen_at`.
@@ -329,15 +342,16 @@ snapshot for rows and `head_rev`. Returns rows from `books`, `positions` and
 **in order**, in one transaction holding the user's counter lock. A failing op
 does not abort the others (each runs in a savepoint).
 
-**Epoch check first.** The body carries the `epoch` of the client's latest
-cursor (the server returns it in every pull as part of the cursor, and in
-`GET /v1/sync/state` as `{"epoch", "head_rev"}`). Before applying anything,
-the server answers `410 cursor_expired` if `epoch` differs from
-`sync_state.epoch`, or if any op's `base_rev` exceeds `head_rev`. This stops
-a client from the pre-restore timeline from overwriting post-restore writes
-with `base_rev`s that look newer than they are. `epoch` may be omitted only
-by a client that has never completed a pull, in which case every `base_rev`
-must be 0 (else `400 bad_request`).
+**Epoch check first.** The body carries the `epoch` the client stored with
+its cursor at its last pull (§7.2). Before applying anything, the server
+answers `410 cursor_expired` with `reason: "epoch_changed"` if `epoch`
+differs from `sync_state.epoch` or if any op's `base_rev` exceeds `head_rev`.
+This stops a client from the pre-restore timeline from overwriting
+post-restore writes with `base_rev`s that look newer than they are. `epoch`
+may be omitted only by a client that has never completed a pull, in which
+case every `base_rev` must be 0 (else `400 bad_request`). There is no
+endpoint for fetching the current epoch: a client that could refresh it
+before pushing would defeat the check.
 
 ```json
 {
@@ -464,10 +478,10 @@ server row. Devices never merge independently, so they cannot disagree.
 | --- | --- |
 | Tombstones | Annotation rows with `deleted_at`, book rows with `purged_at`, position rows with `deleted_at` (purge only). Payload nulled except ids and `book_id`. They appear in the feed as `"deleted": true`. |
 | Retention | `BOOKSYNC_TOMBSTONE_RETENTION_DAYS` (default 180). A daily in-process job (and CLI `booksync sync prune`) hard-deletes older tombstones and sets `sync_state.min_valid_rev = GREATEST(min_valid_rev, <highest pruned rev>)`. |
-| Stale cursor | `410 cursor_expired` per the cursor checks in §7.2, or on push per the epoch check in §7.3. |
-| Full resync | Client pulls with no cursor (snapshot mode, §7.2) until `has_more=false`, staging the ids it sees. Snapshot pages are not checked against `min_valid_rev`, and the last page returns an incremental cursor at `head_rev`, so this always terminates. Then, in one local transaction: upsert all seen rows as server baselines (rows with pending outbox ops keep their local values, §16.4); delete local synced rows (ones that have a server rev) that were not seen and have no pending ops; keep rows that exist only in the outbox (never pushed). Then store the new cursor and push the outbox. |
+| Stale cursor | `410 cursor_expired` per the checks in §7.2 (pull) and §7.3 (push). The `reason` selects one of the two reconciliations below. |
+| Full resync, `reason: "pruned"` | The server deleted data the client missed. Client pulls with no cursor (snapshot mode, §7.2) until `has_more=false`, staging the ids it sees. Snapshot pages are not checked against `min_valid_rev`, and the last page returns an incremental cursor at `head_rev`, so this always terminates. Then, in one local transaction: upsert all seen rows as server baselines (rows with pending outbox ops keep their local values, §16.4); delete local synced rows (ones that have a server rev) that were not seen and have no pending ops; keep rows that exist only in the outbox (never pushed). Then store the new cursor and epoch, and push the outbox unchanged. The epoch is the same, so existing ops stay valid. |
 | Device staleness | `GET /v1/devices` shows `last_pull_rev` and `last_seen_at`, so a user can see which device would need a full resync. Pruning does not wait for stale devices. |
-| Epoch | After restoring the database from backup, the operator runs `booksync sync reset-epoch`. Every client then gets `410` on its next pull **or push** and full-resyncs, instead of silently missing revs or overwriting post-restore writes. The `410` body carries `"reason": "epoch_changed"` (vs `"pruned"`), and the full resync then differs in two ways, because the server *lost* data rather than deleted it: (1) local synced rows not in the snapshot (and with no tombstone there) are **re-created** (pushed as creates with `base_rev` 0) instead of deleted; local books not in the snapshot are re-uploaded and ops that referenced their old `book_id` are re-pointed via `book: {sha256}`; (2) pending ops are rebased to `base_rev` 0, which is conservative: they only win over fields nobody else has written. Their `op_id`s may be unknown to the restored server, which is safe because ops are state-based. |
+| Full resync, `reason: "epoch_changed"` | The server was restored from a backup and *lost* data that the clients still hold, so nothing is deleted locally. After restoring, the operator runs `booksync sync reset-epoch` (the `rev > head_rev` checks are only a backstop for a forgotten reset; they can't catch it once new writes push `head_rev` past old revs). The client: (1) pulls a snapshot as above, without deleting anything; (2) **discards its whole outbox and rebuilds it from local state**, never editing an old op. It enqueues, with fresh `op_id`s and `base_rev` 0: an upload for each local book not in the snapshot; one upsert per local row not in the snapshot (and with no tombstone there) carrying all its fields, with the book given as `book: {sha256}`; one upsert per seen row that had pending changes, carrying only the changed fields; one delete per pending local delete; and the local position of each book it had changed. Uploads go first, then one op per row, so there is never an update ahead of its create. (3) Stores the new cursor and epoch and pushes. `base_rev` 0 is conservative: these writes win only over fields nobody else has written since the restore (notes still merge). Restores are rare in a personal server, so this path favours being simple and lossless over being clever. |
 | Local book files | A full resync never deletes a local book file the user hasn't removed on this device. A book whose server tombstone is in the snapshot is removed from the library; its file may be kept as an orphan import at the client's discretion. |
 
 ## 10. Book upload and download
@@ -658,7 +672,7 @@ RFC 9457 `application/problem+json`, with a stable machine-readable `code`:
 | 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management with a non-device token |
 | 404 | `not_found`, `no_cover` | Also for other users' resources (never 403, so ids don't leak) |
 | 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken` | |
-| 410 | `cursor_expired` (`reason`: `pruned` or `epoch_changed`), `gone` | |
+| 410 | `cursor_expired` (`reason`: `pruned` or `epoch_changed`, per the §7.2 table), `gone` | |
 | 413 | `payload_too_large` | |
 | 415 | `unsupported_media_type` | |
 | 416 | `range_not_satisfiable` | |
@@ -698,12 +712,13 @@ client:
    - bypass any local dedup. VReader's highlight insert dedups by
      `profileKey` + anchor hash; sync apply must upsert by `highlightId` so
      a second device's highlight of the same passage isn't dropped.
-5. **Sync loop.** Push outbox (in enqueue order, with the current `epoch`) →
-   pull until `has_more=false` → repeat if the outbox grew. Triggers: launch,
-   foreground, background refresh, after a debounced position change (≥ 5 s
-   idle or on leaving the book), and after any annotation edit. On `410`,
-   full-resync per §9 (the `reason` decides between deleting and re-creating
-   unseen rows), then push.
+5. **Sync loop.** Push outbox (in enqueue order, with the `epoch` stored
+   alongside the cursor) → pull until `has_more=false` → repeat if the
+   outbox grew. Triggers: launch, foreground, background refresh, after a
+   debounced position change (≥ 5 s idle or on leaving the book), and after
+   any annotation edit. On `410`, full-resync per §9: `pruned` deletes unseen
+   synced rows and keeps the outbox; `epoch_changed` deletes nothing and
+   rebuilds the outbox with fresh op ids. Then push.
 6. **Position offers.** The client keeps its local position whenever the
    server holds a different one from another device that it cannot simply
    adopt: a push returned `conflict`, or a pulled position arrived while the
@@ -810,3 +825,14 @@ job registry (0003), shared `serialize_book()` (0006), `sort=recent` (0008),
 Not adopted: splitting 0006 (it's heavy but cohesive; the coordinator can
 split it if the PR grows). 0012 stays in Phase 2 but is last and
 independent, so it can be deferred.
+
+### Second round
+
+Re-review of the revision: findings 1, 2 and 4–7 resolved; 3 partial, with
+three new defects, all in the epoch/restore path.
+
+| # | Finding | Change |
+| --- | --- | --- |
+| R1 | Push needs `epoch`, but pulls didn't return it and cursors are opaque; fetching it from `GET /v1/sync/state` before pushing would defeat the check | Every pull returns `epoch`; the client stores it with its cursor and pushes that stored value. `GET /v1/sync/state` is removed (§7.2, §7.3). |
+| R2 | The `epoch_changed` rebase edited already-sent ops in place (breaking `payload_hash`/`op_id_reused`) and could push an update before its create | Simplified rather than patched: on `epoch_changed` the client discards its outbox and rebuilds it from local state with fresh op ids. Uploads go first, then one op per row (full fields for rows the server lost, changed fields for the rest). No old op is ever edited (§9, §16.5). My first-round addition (re-creating rows the server lost) caused this complexity. I kept the behaviour, because otherwise a restore deletes the only remaining copy of post-backup highlights on every device, but it is now one rule. |
+| R3 | `410` reason unspecified for `rev`/`base_rev` > `head_rev` | `epoch_changed` for an epoch mismatch and for any rev above `head_rev`; `pruned` only for `rev < min_valid_rev` (§7.2 table, §7.3). |

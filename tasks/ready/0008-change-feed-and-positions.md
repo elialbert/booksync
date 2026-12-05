@@ -20,8 +20,8 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
    (`422 invalid_locator` / per-op `rejected`), extract `total_progression`.
    `type` is optional.
 3. **Cursors** (§7.2): incremental `i:<epoch>:<rev>` and snapshot
-   `s:<epoch>:<rev>`, opaque to clients (encode so they don't look parseable,
-   e.g. URL-safe base64).
+   `s:<epoch>:<rev>`, opaque to clients (URL-safe base64 of that form).
+   Every pull response also returns `epoch` explicitly.
 4. **`GET /v1/sync/changes`** (§7.2): `REPEATABLE READ` read-only
    transaction; `UNION ALL` over `books` and `positions` by `(user_id, rev)`
    ordered by rev; `limit` default 500 max `pull_max_limit`; book `data` via
@@ -29,15 +29,16 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
    Cursor rules exactly as the §7.2 table: **the final page
    (`has_more=false`) always returns an incremental cursor at the snapshot's
    `head_rev`**; snapshot cursors skip the `min_valid_rev` check.
-   `410 cursor_expired` with `reason` (`pruned` / `epoch_changed`).
+   `410 cursor_expired` with `reason` exactly per the §7.2 table
+   (`epoch_changed` for epoch mismatch or rev > `head_rev`; `pruned` only
+   for rev < `min_valid_rev`).
    Afterwards, in a separate short transaction, set
    `devices.last_pull_rev = GREATEST(COALESCE(last_pull_rev, 0), rev)`.
    Structure the union so adding `annotations` in 0009 is one more branch.
-5. **`GET /v1/sync/state`** → `{"epoch", "head_rev"}`.
-6. **`POST /v1/sync/push`** (§7.3):
+5. **`POST /v1/sync/push`** (§7.3):
    - take the user's lock first (`SELECT … FOR UPDATE` on `sync_state`);
-   - epoch check: `410` before applying anything if `epoch` mismatches or
-     any `base_rev > head_rev`; missing `epoch` allowed only if every
+   - epoch check: `410` with `reason: "epoch_changed"` before applying
+     anything if `epoch` mismatches or any `base_rev > head_rev`; missing `epoch` allowed only if every
      `base_rev` is 0 (else `400`);
    - `push_max_ops` and 4 MiB limits, per-op savepoints, results in order,
      `head_rev`;
@@ -55,12 +56,12 @@ books in the pull; 0009 adds annotations and book edits to the same engine.
      on every op; insert when no row; apply when `rev == base_rev` or last
      writer is this device; else `conflict` with `entity`; removed book
      applies.
-7. **Merge rules as pure functions** in `sync/rules.py` with their own unit
+6. **Merge rules as pure functions** in `sync/rules.py` with their own unit
    tests (no DB).
-8. **`GET /v1/books/{id}/positions`** (§11), `position` embedded in
+7. **`GET /v1/books/{id}/positions`** (§11), `position` embedded in
    `GET /v1/books/{id}`, and `sort=recent` (by position `updated_at`) on
    `GET /v1/books`.
-9. **`426 client_too_old`** on `/v1/sync/*` when `Booksync-Client` reports
+8. **`426 client_too_old`** on `/v1/sync/*` when `Booksync-Client` reports
    a protocol below `min_sync_protocol`.
 
 ## Out of scope
@@ -76,7 +77,8 @@ Tests: paging across many revs with `has_more`; final page cursor equals
 concurrent pushes (two threads); replay returns the stored result; same
 `op_id` with a different payload → `op_id_reused`; a `retry` op succeeds
 when re-sent after the upload; push with a stale epoch or a future
-`base_rev` → `410` and nothing applied; unknown `book_id` → `gone`;
+`base_rev` → `410` `epoch_changed` and nothing applied; cursor rev above
+`head_rev` → `epoch_changed`, below `min_valid_rev` → `pruned`; unknown `book_id` → `gone`;
 two-device position scenarios (first position inserts, sequential apply,
 concurrent conflict with `device_positions` recorded, same-device batch of
 two positions both applied); no-op push allocates no rev; bad locator
