@@ -1,9 +1,9 @@
 ---
 id: 0009
-title: Annotations (highlights, notes, bookmarks) and book metadata edits
+title: Annotations (highlights, notes, bookmarks), book metadata edits and per-user book state
 owner: unassigned
 depends-on: 0008
-spec: docs/specs/sync-protocol.md §5 (annotations, field_meta), §7.3, §8, §11
+spec: docs/specs/sync-protocol.md §5 (annotations, book_states, field_meta), §7.3, §8, §11
 branch:
 ---
 
@@ -14,6 +14,8 @@ branch:
 1. **Migration + model** for `annotations` (§5), PK `(user_id, id)`.
    Annotations are per user; books are shared, so `book/update` and
    `PATCH /v1/books/{id}` accept any user's write.
+   Also `book_states` (§5), PK `(user_id, book_id)`, holding the per-user
+   `favorite` (`books` has no `favorite` column).
 2. **Push ops** `annotation/upsert` and `annotation/delete`, and
    `book/update`, implementing every annotation and book row of the §8
    table on 0008's engine:
@@ -28,12 +30,16 @@ branch:
    - delete wins; delete of an unknown id → `applied` no-op without a
      tombstone; update to a tombstone → `gone`;
    - `kind` and `book_id` immutable → `rejected` / `immutable_field`;
-   - book `tags` union; `removed` a normal field.
+   - book `tags` union; `removed` a normal field;
+   - `book_state/update` (`favorite`): inserts the row if missing, else the
+     scalar rule; feed type `book_state` with `id` = `book_id`.
    - Per-kind field validation (§5 table); `color`/`style` open strings
      ≤ 32 chars; `client_data` ≤ 16 KiB, returned unchanged.
-3. Add the caller's `annotations` to the pull union with the §7.2 `data` shape;
+3. Add the caller's `annotations` and `book_states` to the pull union with the §7.2 `data` shapes;
    tombstones as `"deleted": true` with only `book_id`.
-4. **REST** (§11): `PATCH /v1/books/{id}`, `GET /v1/books/{id}/annotations`
+4. **REST** (§11): `PATCH /v1/books/{id}` (a `favorite` in the body writes
+   the caller's book state, last-writer-wins; the caller's `favorite` is
+   embedded in `GET /v1/books/{id}`), `GET /v1/books/{id}/annotations`
    (order `total_progression NULLS LAST, created_at, id`;
    `?format=markdown`), `POST /v1/books/{id}/annotations`,
    `GET/PATCH/DELETE /v1/annotations/{id}`, `GET /v1/annotations?q=`
@@ -52,7 +58,8 @@ Pure-function tests for each §8 rule, including note merge edge cases
 (null, empty, containment, both non-empty). Integration tests: two
 simulated devices editing color/note/locator concurrently; two users
 editing one book's title concurrently → `conflict`, and tags → union;
-another user's annotations never appear in a pull or `GET
+one user's `favorite` is invisible to another user's pull and
+`GET /v1/books/{id}`; another user's annotations never appear in a pull or `GET
 /v1/annotations?q=` and their ids return 404; a multi-field op
 where one field conflicts and another applies; delete-vs-edit; tag union;
 first edit of an OPF-extracted book title never conflicts; uppercase UUIDs

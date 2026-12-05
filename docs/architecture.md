@@ -47,7 +47,7 @@ to it.
 - **One shared library, per-user reading state.** Library tables (`blobs`,
   `books`, `book_files`, `book_text`) have no `user_id`; any authenticated
   user reads them and any `write` token changes them. Every query on a
-  per-user table (devices, tokens, positions, device positions, annotations,
+  per-user table (devices, tokens, positions, device positions, book states, annotations,
   applied ops, uploads) filters on `user_id` from the principal; other
   users' ids return 404.
 - **One revision counter for the server**, not per user, so shared book

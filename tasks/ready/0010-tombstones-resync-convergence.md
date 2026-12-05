@@ -11,8 +11,10 @@ branch:
 
 ## Deliverables
 
-1. **Purge:** `DELETE /v1/books/{id}?purge=true` (any user) tombstones the
-   book (`purged_at`) and **every user's** position and annotations on it,
+1. **Purge:** `DELETE /v1/books/{id}?purge=true` (any user, but only with a
+   `device`-kind token: `api` tokens get `403 forbidden`, §3.1) tombstones the
+   book (`purged_at`) and **every user's** position, book state and
+   annotations on it,
    each with its own consecutive rev; deletes their `device_positions` and
    the `book_files` rows. Later ops on the book → `gone`.
 2. **Pruning** (`sync/prune.py`): hard-delete tombstones (of all users)
@@ -54,7 +56,9 @@ branch:
      moves the local position (an offer is recorded instead);
    - two users: one removes a book and un-removes it, and the other's
      annotations and position survive unchanged; one purges it, and the
-     other's client drops the book and its annotations via tombstones.
+     other's client drops the book and its annotations via tombstones;
+   - an `api` token with `write` can remove a book but gets `403 forbidden`
+     on purge.
 
 ## Out of scope
 
