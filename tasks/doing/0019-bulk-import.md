@@ -1,10 +1,10 @@
 ---
 id: 0019
 title: Bulk import a folder of books, with dedupe and metadata cleanup
-owner: unassigned
+owner: agy (coordinator t1b)
 depends-on: 0018
 spec: §4 (book identity), §10.1–§10.3 (upload) — read only these
-branch: unassigned
+branch: task/0019-bulk-import
 ---
 
 # 0019 — `booksync books import <dir>`
