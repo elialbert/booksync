@@ -227,7 +227,7 @@ revisions are unique and totally ordered across tables, users and tenants.
 | `positions` | PK `(user_id, book_id)`, `rev`, `locator jsonb`, `total_progression double`, `file_sha256`, `device_id`, `client_time`, `updated_at`, `deleted_at` | The current position. **Keyed by book, never by locator.** `deleted_at` set = payload-free tombstone (purge or team leave; `locator`, `total_progression`, `file_sha256`, `device_id`, `client_time` nulled). Index `(user_id, rev)`, `(book_id)`. |
 | `device_positions` | PK `(user_id, book_id, device_id)`, `locator jsonb`, `total_progression`, `file_sha256`, `client_time`, `received_at` | Last position each device reported, applied or not. Feeds the caller's "furthest read / other device" UI. Not in any feed and never exposed to teammates. |
 | `book_states` | PK `(user_id, book_id)`, `rev`, `favorite bool`, `field_meta jsonb`, `updated_at`, `deleted_at` | The user's own flags on a book; v1 has only `favorite`. Created on first write; no row = defaults. Never exposed to teammates (Q16, §18). `deleted_at` set = payload-free tombstone (purge or team leave; `favorite` and `field_meta` cleared). Index `(user_id, rev)`. |
-| `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all three kinds. PK `(user_id, id)` isolates each user's UUID namespace: a caller-owned annotation may share a UUID with a teammate's and never modifies that teammate's row. `deleted_at` set = payload-free tombstone (delete, purge, or team leave; payload columns nulled). Index `(user_id, rev)`, `(user_id, book_id)`, `(book_id)` (purge and teammate queries). |
+| `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`, `ink`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `strokes jsonb`, `opacity double`, `width double`, `layout jsonb`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all four kinds. PK `(user_id, id)` isolates each user's UUID namespace: a caller-owned annotation may share a UUID with a teammate's and never modifies that teammate's row. `deleted_at` set = payload-free tombstone (delete, purge, or team leave; payload columns — including `strokes`, `opacity`, `width`, `layout` — nulled). Index `(user_id, rev)`, `(user_id, book_id)`, `(book_id)` (purge and teammate queries). |
 | `applied_ops` | PK `(user_id, op_id)`, `tenant_id uuid NOT NULL → tenants`, `payload_hash bytea`, `rev`, `result jsonb`, `created_at` | Push idempotency; decided outcomes only, bound to originating `tenant_id` (§7.3). Lookup stays `(user_id, op_id)` to preserve duplicate-write protection across tenant moves; replay re-checks tenant and target authorization before returning stored payloads. Pruned after 30 days. |
 | `book_text` | PK `(blob_sha256, seq)`, FK `blob_sha256 → blobs ON DELETE CASCADE`, `spine_index`, `href`, `char_start`, `text`, `tsv tsvector` | Global search chunks, per blob (no `tenant_id`, no duplicate chunks). `tsv` is `to_tsvector('english', text)` (a stored generated column is fine). GIN index on `tsv`. Queried only via tenant-scoped joins (§12). |
 | `uploads` | `id uuid PK`, `user_id`, `tenant_id uuid NOT NULL → tenants`, `sha256`, `size`, `offset`, `filename`, `expires_at`, `created_at` | Resumable uploads in progress; partial bytes in `<data_dir>/uploads/<id>`. Scoped to `(user_id, tenant_id)`; abandoned if the user switches tenants. |
@@ -245,13 +245,52 @@ revisions are unique and totally ordered across tables, users and tenants.
 
 Mutable kinds per annotation field:
 
-| Field | highlight | note | bookmark |
-| --- | --- | --- | --- |
-| `locator` | required (selection, with `text.highlight`) | required | required (position) |
-| `color`, `style` | open strings ≤ 32 chars: named (`yellow`) or legacy hex (`#f0d25a`); `style` optional (e.g. `underline`) | – | – |
-| `note` | optional attached note, ≤ 64 KiB | required text, ≤ 64 KiB | – |
-| `title` | – | – | optional |
-| `client_data` | opaque, ≤ 16 KiB | same | same |
+| Field | highlight | note | bookmark | ink |
+| --- | --- | --- | --- | --- |
+| `locator` | required (selection, with `text.highlight`) | required | required (position) | required (page-start anchor locator with `href` and `locations.progression`, §6) |
+| `color` | open string ≤ 32 chars: named (`yellow`) or legacy hex (`#f0d25a`) | – | – | required on create; open string ≤ 32 chars reusing highlight palette names (`yellow`, etc.) or legacy hex |
+| `style` | optional open string ≤ 32 chars (e.g. `underline`) | – | – | – |
+| `note` | optional attached note, ≤ 64 KiB | required text, ≤ 64 KiB | – | – |
+| `title` | – | – | optional | – |
+| `strokes` | – | – | – | required; non-empty list of strokes (see below), ≤ 4000 points and ≤ 64 KiB compact JSON |
+| `opacity` | – | – | – | optional on create (default `0.35`); finite number in `(0, 1]` |
+| `width` | – | – | – | required on create; stroke width normalized to authored page content box width, finite number in `(0, 0.25]` |
+| `layout` | – | – | – | required; layout fingerprint `{aspect_ratio, font_size, layout_id}`, ≤ 1 KiB |
+| `client_data` | opaque, ≤ 16 KiB | same | same | same |
+
+**Ink annotation payload (`kind = "ink"`):** one record represents a drawing
+session on a page (a set of translucent highlighter strokes), not an individual
+stroke (Q22, §18). Multiple `ink` records may exist on the same page.
+
+- **`strokes`**: non-empty JSON array of strokes. Each stroke is a flat array
+  of fixed-precision integers `[x0, y0, x1, y1, …]` of even length ≥ 2 (at
+  least one `(x, y)` point), where each integer is in `[0, 10000]` representing
+  a coordinate normalized `0..1` to the authored page **content box** (the
+  reader's page content area excluding margins; `0` = top/left edge, `10000` =
+  bottom/right edge; booleans and floats are rejected). Total points across all
+  strokes (`sum(len(s) // 2)`) MUST be in `1..4000`, and the compact UTF-8 JSON
+  encoding of `strokes` MUST be ≤ 64 KiB (`65536` bytes) as a defensive cap
+  (the largest valid 4000-point compact encoding is 56,001 bytes: 4000
+  singleton strokes of `[10000,10000]`) (Q23, §18). Empty `strokes` (`[]`) is
+  rejected: erasing the last stroke deletes the record (tombstone) instead.
+- **`opacity`**: translucent ink alpha in `(0, 1]` (booleans and non-finite
+  numbers rejected). Omitted on create defaults to `0.35`.
+- **`width`**: normalized stroke width relative to the authored page content
+  box width in `(0, 0.25]` (e.g. `0.03` ≈ 3% of page content box width).
+- **`layout`**: layout fingerprint object recording the authored page geometry
+  so clients can detect reflow and preserve aspect ratio (Q24, §18). Exact
+  allowed keys (unknown keys rejected with `unknown_field`; compact JSON ≤ 1 KiB):
+  - `aspect_ratio`: finite number in `(0.1, 10.0)` — authored page content box
+    `width / height` (excluding margins).
+  - `font_size`: finite number in `(0, 1000]` — reader base font size (points
+    or scale percentage, consistent per `layout_id`).
+  - `layout_id`: non-empty string ≤ 128 chars identifying the reader layout
+    engine/mode (e.g. `"readium-epub-paginated-v1"`).
+- **Validation errors:** oversize point counts, oversize byte payloads,
+  out-of-range coordinates/numbers, disallowed fields for the kind, or empty
+  `strokes` are rejected with the standard error model (`422 validation_failed`
+  on REST; `status: "rejected"` with a `validation_failed` problem object on
+  push). Extra keys in `fields` or `layout` return `unknown_field`.
 
 `kind`, `book_id` and `client_created_at` are immutable after creation
 (`rejected`, `immutable_field`); resubmitting the same value is allowed.
@@ -337,6 +376,45 @@ and "furthest read". It does not interpret CFI or `domRange`; those are
 platform-local hints. **Cross-device resume and re-anchoring use `href` +
 `progression` + `text`** (VReader's own decision for CFI). Highlights MUST
 carry `text.highlight` and SHOULD carry `text.before`/`text.after`.
+
+**Ink anchor locators and reflow:** an `ink` annotation's `locator` is the
+Readium Locator of the **start of the page** on which the strokes were drawn.
+It MUST carry `href` **and** `locations.progression` (finite number in `[0, 1]`;
+the server rejects `ink` locators missing `locations.progression` with
+`422 invalid_locator`). `locations.position` (when known) and
+`locations.totalProgression` SHOULD be populated; `text.highlight` is not
+required, though clients MAY include opening page text in `text.after` as an
+extra hint.
+
+- **Page resolution and fallback:** clients resolve the page in `href` whose
+  progression range contains `locations.progression` (using `locations.position`
+  to disambiguate when known). If `locations.progression` cannot be resolved to
+  an exact page (e.g. after reflow), fall back to `locations.position` within
+  `href` when present and resolvable, or else clamp/snap to the nearest valid
+  page in `href` (page 0 if out of range). If `href` does not exist in the
+  current rendition, clients MUST NOT drop the annotation; retain it in local
+  storage and surface it outside the page overlay (e.g. annotations list).
+- **Content box and reflow transform:** the **content box** is the reader's
+  page content area excluding page margins, with origin `(0, 0)` at top-left,
+  width `W_c > 0`, height `H_c > 0`, and aspect ratio `A_c = W_c / H_c`. Clients
+  render `ink` with an **aspect-preserving uniform scale centered in the current
+  content box** (Q24, §18):
+  - With authored aspect ratio `A_s = layout.aspect_ratio`, compute rendered
+    box dimensions `W_r = min(W_c, H_c * A_s)` and `H_r = W_r / A_s`, and
+    centering offsets `dx = (W_c - W_r) / 2`, `dy = (H_c - H_r) / 2`.
+  - Map each integer point `(x, y)` in `[0, 10000]` to
+    `px = dx + (x / 10000) * W_r`, `py = dy + (y / 10000) * H_r`, and scale the
+    stroke width by the same uniform factor: `stroke_px = width * W_r`.
+  - When `A_c == A_s`, this reduces directly to `W_r = W_c`, `H_r = H_c`,
+    `dx = dy = 0`, `stroke_px = width * W_c`. The `layout` fingerprint
+    (`layout_id`, `aspect_ratio`, `font_size`) serves as a reflow indicator
+    (note that equal `aspect_ratio` and `font_size` on different absolute
+    viewport sizes can still repaginate, so page resolution still relies on
+    `locator` and rendering always uses the transform above).
+  - **Eraser hit-testing:** evaluate hit-testing in the rendered content-box
+    coordinate space under the same `(dx, dy, W_r, H_r)` transform and rendered
+    stroke width `stroke_px` (or via its inverse transform), so erasing stays
+    accurate after rotation or reflow.
 
 Client-only envelope data (for example VReader's `VReaderLocator` fields or a
 DOM-range `anchorData`) goes in the entity's `client_data`, which the server
@@ -425,17 +503,28 @@ ordered by `rev`, up to `limit` (max 1000).
               "client_time": "2026-12-04T22:41:03Z", "updated_at": "2026-12-04T22:41:05Z"}},
     {"type": "annotation", "id": "3b2f6c8e-…", "rev": 1043, "deleted": false,
      "data": {"book_id": "8c1d…", "kind": "highlight", "locator": {"…": "…"}, "color": "yellow",
-              "note": "Compare with Estraven's speech in ch. 6", "file_sha256": "9f86d0…",
-              "client_data": {"vreader": {"anchor": {"…": "…"}}},
+              "style": null, "note": "Compare with Estraven's speech in ch. 6", "title": null,
+              "strokes": null, "opacity": null, "width": null, "layout": null,
+              "file_sha256": "9f86d0…", "client_data": {"vreader": {"anchor": {"…": "…"}}},
               "created_device_id": "5f0c…", "client_created_at": "2026-12-04T22:40:51Z",
               "created_at": "2026-12-04T22:41:05Z", "updated_at": "2026-12-04T22:41:05Z"}},
-    {"type": "annotation", "id": "e01a…", "rev": 1044, "deleted": true, "data": {"book_id": "8c1d…"}}
+    {"type": "annotation", "id": "4c9a1e2b-…", "rev": 1044, "deleted": false,
+     "data": {"book_id": "8c1d…", "kind": "ink",
+              "locator": {"href": "OEBPS/chapter09.xhtml", "type": "application/xhtml+xml",
+                          "locations": {"progression": 0.42, "totalProgression": 0.513, "position": 212}},
+              "color": "yellow", "style": null, "note": null, "title": null,
+              "strokes": [[1200, 3400, 1280, 3415, 2400, 3420]], "opacity": 0.35, "width": 0.032,
+              "layout": {"aspect_ratio": 0.65, "font_size": 18.0, "layout_id": "readium-epub-paginated-v1"},
+              "file_sha256": "9f86d0…", "client_data": null,
+              "created_device_id": "5f0c…", "client_created_at": "2026-12-06T18:10:00Z",
+              "created_at": "2026-12-06T18:10:02Z", "updated_at": "2026-12-06T18:10:02Z"}},
+    {"type": "annotation", "id": "e01a…", "rev": 1045, "deleted": true, "data": {"book_id": "8c1d…"}}
   ],
-  "cursor": "aTprM0o5OjlmMWEyYjNjLTRkNWUtNmY3MC04MTkyLWEzYjRjNWQ2ZTdmODoxMDQ0",
+  "cursor": "aTprM0o5OjlmMWEyYjNjLTRkNWUtNmY3MC04MTkyLWEzYjRjNWQ2ZTdmODoxMDQ1",
   "epoch": "k3J9",
   "tenant_id": "9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8",
   "has_more": false,
-  "head_rev": 1044
+  "head_rev": 1045
 }
 ```
 
@@ -534,14 +623,15 @@ Op reference:
 | type | action | target | `fields` |
 | --- | --- | --- | --- |
 | `position` | `set` | `book_id` or `book` | `locator`, `file_sha256`, `client_time` |
-| `annotation` | `upsert` | `id` (client UUID); `book_id`/`book` required when creating | create: `kind` + kind's fields; update: any subset of mutable fields |
+| `annotation` | `upsert` | `id` (client UUID); `book_id`/`book` required when creating | create: `kind` + kind's fields; update: any subset of mutable fields (for `ink`, edits are decided atomically for the whole record, §8; erasing strokes rewrites `strokes` or uses `delete` when empty) |
 | `annotation` | `delete` | `id` | – |
 | `book` | `update` | `id` | any of `title`, `authors`, `series`, `series_index`, `tags`, `removed`, `language`, `description` |
 | `book_state` | `update` | `book_id` or `book` | `favorite` |
 
-Unknown keys in an operation envelope, its `fields`, book reference or author
-objects are rejected with `unknown_field`, as are library/annotation REST write
-bodies (HTTP 422), while opaque Locator and `client_data` members remain lossless.
+Unknown keys in an operation envelope, its `fields`, book reference, `layout`
+or author objects are rejected with `unknown_field`, as are library/annotation
+REST write bodies (HTTP 422), while opaque Locator and `client_data` members
+remain lossless.
 
 Books are created only by upload (section 10). Any member of a tenant may
 `book/update` any book in that tenant's library; a `book_id` not belonging to
@@ -576,16 +666,29 @@ Response, one result per op, in order:
 | --- | --- | --- |
 | `applied` | Every field was written (or already had that value). | Record `rev`; clear the op. |
 | `merged` | Written, but the server combined at least one field with a concurrent change (section 8). `entity` is the result. | Replace local row with `entity`; clear op. |
-| `conflict` | Fields listed in `conflicts` were not written because another device changed them after `base_rev`; the op's other fields were written. `entity` is the current server row. | Annotations, books and book states: adopt `entity`, clear op; may surface it, and re-push with the new `base_rev` if the user insists. Positions: keep the local position and record an offer (§16.6). |
+| `conflict` | For books, book states, and `highlight`/`note`/`bookmark` annotations: fields listed in `conflicts` were not written because another device changed them after `base_rev`, while the op's other fields were written. **Exception — `ink` annotations (§8):** conflicts are whole-record; nothing in the op is written (no `rev` allocated), `entity` is the unchanged server record, and `conflicts` reports the differing incoming fields of the record. | Annotations, books and book states: adopt `entity`, clear op; may surface it, and re-push with the new `base_rev` if the user insists. Positions: keep the local position and record an offer (§16.6). |
 | `gone` | Target is tombstoned. | Delete locally; clear op. |
 | `rejected` | Invalid (`error` has a problem object). | Clear op; log. Never retry unchanged. |
 | `retry` | Temporarily impossible, e.g. `book_not_found` before upload. | Keep op; retry later. |
 
-**Multi-field ops** are decided field by field: non-conflicting fields are
-written even when others conflict. The op's status is its most severe
-outcome, `gone` > `conflict` > `merged` > `applied`. A rev is allocated only if
-at least one stored value changes; otherwise the result carries the row's
-current `rev` (as op `c1a2` above shows).
+**Multi-field ops** on books, book states, and `highlight`/`note`/`bookmark`
+annotations are decided field by field: non-conflicting fields are written even
+when others conflict. **Exception for `ink` annotations (§8):** updates are
+decided atomically for the whole record — if any field on the row was modified
+by another device after `base_rev` and any incoming field differs from the
+stored row, **no field is written** (even incoming fields untouched by the
+other device or already equal to the server), no `rev` is allocated, `entity`
+is the unchanged server record, and `conflicts` lists every differing incoming
+field. For example, if device A updated `strokes` on `ink` annotation `4c9a…`
+at rev `1050` (leaving `color: "yellow"`, `opacity: 0.35`) and device B pushes
+`base_rev: 1044` with `fields: {"color": "green", "opacity": 0.35}`, the server
+writes nothing and returns `status: "conflict"`, `rev: 1050`,
+`conflicts: [{"field": "color", "server": "yellow", "yours": "green"}]`, and
+the unchanged `entity` (unchanged `opacity` is omitted from `conflicts` and
+unwritten). Across all kinds, an op's status is its most severe outcome,
+`gone` > `conflict` > `merged` > `applied`, and a rev is allocated only if at
+least one stored value changes; otherwise the result carries the row's current
+`rev` (as op `c1a2` above shows).
 
 Rejected operations echo a valid `op_id` UUID in lowercase, even if another
 field failed validation. An invalid `op_id` is echoed as the original JSON
@@ -672,7 +775,7 @@ Entity types in `/v1/team/changes`:
 | `type` | `id` | `user_id` | Local cache key | Meaning |
 | --- | --- | --- | --- | --- |
 | `team_position` | `book_id` | teammate's `user_id` | `(user_id, book_id)` | Teammate's current position (`deleted: true` on book purge). Live `data`: `book_id`, `user_id`, `locator`, `total_progression`, `file_sha256`, `updated_at`. Deleted `data`: `{"book_id": "…", "user_id": "…"}`. |
-| `team_annotation` | annotation `id` | teammate's `user_id` | `(user_id, id)` | Teammate's highlight/note/bookmark (`deleted: true` on delete or book purge). Live `data`: `book_id`, `user_id`, `kind`, `locator`, `total_progression`, `file_sha256`, `color`, `style`, `note`, `title`, `client_created_at`, `created_at`, `updated_at` (omits `created_device_id` and `client_data`). Deleted `data`: `{"book_id": "…", "user_id": "…"}`. |
+| `team_annotation` | annotation `id` | teammate's `user_id` | `(user_id, id)` | Teammate's highlight/note/bookmark/ink (`deleted: true` on delete or book purge). Live `data`: `book_id`, `user_id`, `kind`, `locator`, `total_progression`, `file_sha256`, `color`, `style`, `note`, `title`, `strokes`, `opacity`, `width`, `layout`, `client_created_at`, `created_at`, `updated_at` (omits `created_device_id` and `client_data`). Deleted `data`: `{"book_id": "…", "user_id": "…"}`. |
 | `team_member` | teammate's `user_id` | teammate's `user_id` | `user_id` | Visibility tombstone (`deleted: true`, `data: {"user_id": "…"}`). Client MUST evict all locally cached `team_position` and `team_annotation` rows authored by `user_id`. |
 
 Keying cached `team_annotation` rows by `(user_id, id)` guarantees that two
@@ -692,6 +795,7 @@ overwrite one another in the client's local store.
      "data": {"book_id": "8c1d…", "user_id": "b4e8…", "kind": "highlight",
               "locator": {"…": "…"}, "total_progression": 0.271, "file_sha256": "9f86d0…",
               "color": "yellow", "style": null, "note": "Great parallel to ch. 2", "title": null,
+              "strokes": null, "opacity": null, "width": null, "layout": null,
               "client_created_at": "2026-12-05T19:09:10Z",
               "created_at": "2026-12-05T19:09:12Z", "updated_at": "2026-12-05T19:09:12Z"}},
     {"type": "team_member", "id": "c7f2…", "user_id": "c7f2…", "rev": 1090, "deleted": true,
@@ -785,11 +889,12 @@ no teammate write rule because teammate rows are read-only.
 | **Position**, another device moved it after `base_rev` | Keep current position. Return it as `entity`. The client keeps its own position and offers the other one to the user (§16.6). | `conflict` |
 | Position for a removed book | Apply normally (removal is reversible). | per rules above |
 | Position for a purged or cross-tenant book | Ignored. | `gone` |
-| **Annotation create** (`(caller.user_id, id)` unknown, `base_rev` 0) | Insert for `caller.user_id`; `field_meta` set for every provided field. Two devices highlighting the same passage create two highlights; the server does not dedupe by locator. A teammate's annotation with the same `id` is in a separate `(user_id, id)` namespace and is never touched. | `applied` |
+| **Annotation create** (`(caller.user_id, id)` unknown, `base_rev` 0) | Insert for `caller.user_id`; `field_meta` set for every provided field (plus defaulted `opacity` on `ink`). Two devices highlighting the same passage or drawing on the same page create two annotations; the server does not dedupe by locator. A teammate's annotation with the same `id` is in a separate `(user_id, id)` namespace and is never touched. | `applied` |
 | Annotation `upsert`, `(caller.user_id, id)` unknown, `base_rev` > 0 | The client saw this row once, so its tombstone was pruned (or `id` belongs only to a teammate). Never re-insert or modify another user's row. | `gone` |
-| Annotation create whose `(caller.user_id, id)` exists | Treated as an update with `base_rev` as given. | per field |
+| Annotation create whose `(caller.user_id, id)` exists | Treated as an update with `base_rev` as given. | per field (whole-record for `ink`) |
 | Change to `kind`, `book_id` or `client_created_at` | Immutable. | `rejected` (`immutable_field`) |
-| **Annotation `locator`, `color`, `style`, `title`, `client_data`**, concurrent | Server value kept. | `conflict` |
+| **Annotation `locator`, `color`, `style`, `title`, `client_data`** (`highlight`/`note`/`bookmark`), concurrent | Server value kept. | `conflict` |
+| **Annotation `ink` update** (`locator`, `file_sha256`, `color`, `strokes`, `opacity`, `width`, `layout`, `client_data`) | **Whole-record atomic replacement — no stroke-level merge** (Q25, §18). Concurrency is evaluated across the whole record (concurrent if any `field_meta` entry on the row has `rev > base_rev` and `device != d`; same-device writes remain exempt, including REST `PATCH` with `If-Match`, §11). Non-concurrent updates (including same-device writes and REST `PATCH` without `If-Match`) replace the supplied fields together and stamp all modified fields with the new `(rev, device)` (`applied`). If concurrent and any incoming field differs from the stored row, **no field is written**: the server keeps its whole record (no `rev` allocated) and returns `conflict` with the unchanged `entity` and every differing incoming field in `conflicts` (preventing partial merges of strokes with another device's color/layout; §7.3). Erasing strokes rewrites `strokes`; erasing the last stroke uses `annotation/delete` (tombstone). | `applied` / `conflict` |
 | **Annotation `note`**, concurrent, values differ | Never lose text. If either side is null or empty, keep the non-empty one (a concurrent clear never deletes text). Else if one contains the other, keep the longer. Else `server + "\n\n" + incoming`. Inputs are capped at 64 KiB, so a merged note is at most 128 KiB (Q1, §18). | `merged` |
 | **Annotation delete** | Scoped to `(caller.user_id, id)`. Always wins over concurrent edits. Tombstone gets a new `rev`. Deleting a tombstone: no-op. | `applied` |
 | Annotation delete, `(caller.user_id, id)` unknown | No-op, no tombstone (created and deleted locally before ever syncing, or ID belongs only to a teammate). | `applied` |
@@ -811,7 +916,7 @@ server row. Devices never merge independently, so they cannot disagree.
 
 | Item | Rule |
 | --- | --- |
-| Tombstones | Annotation rows with `deleted_at`, book rows with `purged_at`, position and book state rows with `deleted_at` (purge or team leave), and `team_visibility_tombstones` (`rev`, `updated_at`) for teammate visibility eviction (§7.4). Payload nulled except ids and `book_id`. They appear in the feed as `"deleted": true`. |
+| Tombstones | Annotation rows with `deleted_at` (including `ink` — `strokes`, `opacity`, `width`, `layout` and all other payload columns nulled), book rows with `purged_at`, position and book state rows with `deleted_at` (purge or team leave), and `team_visibility_tombstones` (`rev`, `updated_at`) for teammate visibility eviction (§7.4). Payload nulled except ids and `book_id`. They appear in the feed as `"deleted": true`. |
 | Retention | `BOOKSYNC_TOMBSTONE_RETENTION_DAYS` (default 180). A daily in-process job (and CLI `booksync sync prune`) hard-deletes older tombstones of every user and tenant (using `deleted_at` / `purged_at`, and `updated_at` on `team_visibility_tombstones`) and sets the server-wide `sync_state.min_valid_rev = GREATEST(min_valid_rev, <highest pruned rev>)`. In one transaction it deletes child tombstones (`annotations`, `book_states`, `positions`) before `books` tombstones, deletes old `team_visibility_tombstones`, and takes the highest pruned rev across all five tables, so a foreign key never blocks the delete, cascades never hide a higher-rev child, and paused `ts:` snapshots or stale `ti:` cursors always detect pruned visibility markers (§7.4). |
 | Stale cursor | `410 cursor_expired` per the checks in §7.2 (pull) and §7.3 (push). The `reason` selects one of the four reconciliations below. |
 | Full resync, `reason: "pruned"` | The server deleted data the client missed. Client pulls with no cursor (snapshot mode, §7.2) until `has_more=false`, staging the ids it sees. Snapshot pages are not checked against `min_valid_rev`, and the last page returns an incremental cursor at `head_rev`, so this always terminates. Then, in one local transaction: upsert all seen rows as server baselines (rows with pending outbox ops keep their local values, §16.4); delete local synced rows (ones that have a server rev) that were not seen and have no pending ops; keep rows that exist only in the outbox (never pushed). Then store the new cursor, `epoch` and `tenant_id`, and push the outbox unchanged. The epoch is the same, so existing ops stay valid. |
@@ -972,11 +1077,11 @@ where noted in §3.1).
 | `DELETE /v1/books/{id}` | Soft remove for the caller's tenant: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed. `?purge=true` purges within the caller's tenant, tombstoning every live position, book state and annotation on it in that tenant (with global blob GC across all tenants); requires a `device`-kind token (`403 forbidden`). |
 | `GET /v1/books/{id}/positions` | The caller's current position plus each of the caller's devices' last reported position (for "furthest read"). Caller-only. |
 | `GET /v1/books/{id}/team/positions` | Read-only current positions of eligible teammates (`user_id != caller.id`, `share_with_team = true`, `disabled_at IS NULL`) on this book (scope `read`). |
-| `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `?format=markdown` exports. Caller-only. |
-| `GET /v1/books/{id}/team/annotations?kind=&limit=&page_token=` | Read-only live annotations of eligible teammates on this book, tagged with `user_id`, in reading order `total_progression NULLS LAST, created_at, user_id, id`, using §11 pagination (scope `read`). Omits users with `share_with_team = false` or `disabled_at` set. Incremental changes use `GET /v1/team/changes` (§7.4). |
-| `POST /v1/books/{id}/annotations` | Create a caller-owned annotation; `id` optional (server generates). |
-| `GET/PATCH/DELETE /v1/annotations/{id}` | Read, edit, delete the caller's own annotation `(caller.user_id, id)`; returns `404 not_found` for a teammate-only ID. |
-| `GET /v1/annotations?q=&limit=` | Search the caller's own highlight text and notes across books in their tenant. |
+| `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `kind` accepts `highlight`, `note`, `bookmark`, `ink`. `?format=markdown` exports (for `ink`, emits a brief summary with color, stroke count and location). Caller-only. |
+| `GET /v1/books/{id}/team/annotations?kind=&limit=&page_token=` | Read-only live annotations of eligible teammates on this book, tagged with `user_id`, in reading order `total_progression NULLS LAST, created_at, user_id, id`, using §11 pagination (scope `read`). `kind` accepts `highlight`, `note`, `bookmark`, `ink`. Omits users with `share_with_team = false` or `disabled_at` set. Incremental changes use `GET /v1/team/changes` (§7.4). |
+| `POST /v1/books/{id}/annotations` | Create a caller-owned annotation (`highlight`, `note`, `bookmark`, or `ink`); `id` optional (server generates). |
+| `GET/PATCH/DELETE /v1/annotations/{id}` | Read, edit, delete the caller's own annotation `(caller.user_id, id)` (including `ink`, where `PATCH` runs through §8's whole-record concurrency rule via `If-Match` as `base_rev`: LWW without `If-Match`, `409 precondition_failed` writing nothing when another device edited any field after `base_rev` and any incoming field differs, and same-device writes exempt per §8); returns `404 not_found` for a teammate-only ID. |
+| `GET /v1/annotations?q=&limit=` | List or search the caller's own annotations across books in their tenant; when `q` is set, matches highlight text and notes. |
 
 **Account and team shapes:**
 
@@ -1084,6 +1189,10 @@ GET /v1/books/8c1d…/team/annotations?limit=50
       "style": null,
       "note": "Great parallel to ch. 2",
       "title": null,
+      "strokes": null,
+      "opacity": null,
+      "width": null,
+      "layout": null,
       "client_created_at": "2026-12-05T19:09:10Z",
       "created_at": "2026-12-05T19:09:12Z",
       "updated_at": "2026-12-05T19:09:12Z"
@@ -1355,6 +1464,11 @@ in.
 | Q19 | What happens when `booksync team add` targets a user whose prior solo tenant already has books? | **Reject with a clear CLI error** (default, **owner-may-flip**; 2026-12-06). No implicit book transfer or library merge (§3.1). |
 | Q20 | Are teammate display initials and avatar colors stored on `users` or derived? | **Derived deterministically without stored display fields** (default, **owner-may-flip**; 2026-12-06): initial from `username`, stable 8-slot `color_slot` from `sha256(user.id)` (§11). |
 | Q21 | How does the web UI authenticate, and what may it do? | **A cookie-held `device` token, CSRF-protected, thin over the service layer (owner-may-flip).** See §20. |
+| Q22 | Granularity of `ink` annotations: one record per stroke, or one record per drawing session on a page? | **One record per drawing session on a page (a set of strokes)** (default, **owner-may-flip**; 2026-12-06). Keeps revision and tombstone volume small and matches page-level drawing/erasing; multiple `ink` records may exist on the same page (§5). |
+| Q23 | Ink stroke encoding, point/byte budgets, and default highlighter appearance? | **Flat arrays of fixed-precision integers `0..10000` (normalized `0..1` to the page content box), capped at 4000 points and 64 KiB compact JSON per record; `color` reuses highlight palette names, `opacity` defaults to `0.35`, `width` is normalized to page width in `(0, 0.25]`** (default, **owner-may-flip**; 2026-12-06; §5). |
+| Q24 | How do clients handle page reflow or viewport/font changes when rendering `ink`? | **Store a `layout` fingerprint (`aspect_ratio`, `font_size`, `layout_id`) alongside a page-start anchor `locator` requiring `href` + `locations.progression` (plus `position` when known); render with an exact aspect-preserving uniform scale centered in the content box (excluding margins), scaling stroke width by the same factor, with documented fallback resolution** (default, **owner-may-flip**; 2026-12-06; §5, §6). |
+| Q25 | Conflict resolution for concurrent edits to an `ink` annotation? | **Whole-record atomic replacement — no stroke-level merge; concurrent push writes nothing (`conflict` with unchanged `entity` and differing fields in `conflicts`, §7.3), REST `PATCH` follows §8's `If-Match`/`base_rev` rule including the same-device exemption (LWW without `If-Match`), and erasing strokes rewrites `strokes` or deletes the record (tombstone) when empty** (default, **owner-may-flip**; 2026-12-06; §7.3, §8, §11). |
+| Q26 | Web UI support for `ink` annotations? | **Out of scope for v1** (default, **owner-may-flip**; 2026-12-06). Web UI may render or list ink annotations in a later phase. |
 
 ## 19. Changes after review
 
@@ -1441,6 +1555,36 @@ Cross-vendor review of PR #15 (task 0014). Blocking P2 findings fixed:
 | F2 | Re-enabling a disabled user with `share_with_team = false` deleted their visibility tombstone without bumping `team_reseed_epoch`, erasing undelivered evictions | Updated §7.4 transition table (and §3.1) so re-enabling deletes `team_visibility_tombstones` and increments `team_reseed_epoch` only when `share_with_team = true`; when `share_with_team = false`, the marker stays intact so teammates that have not polled still evict cached rows. |
 | F3 | Idempotency replay from `applied_ops` could return old-tenant `conflict`/`merged` payloads after `booksync team remove` | Added `tenant_id NOT NULL → tenants` to `applied_ops` (§5, §5.1) while keeping PK `(user_id, op_id)` for cross-tenant duplicate-write protection and `op_id_reused` checks; replay in §7.3 re-checks `applied_ops.tenant_id == caller.tenant_id` and current target authorization before returning stored payloads, returning `{"op_id": …, "status": "gone", "replayed": true}` without re-executing when unauthorized. |
 | F4 | When `epoch_changed` and `tenant_changed` coincided, `epoch_changed` won and its recovery copied old-team books into the new tenant | Added `tenant_id` to every `GET /v1/sync/changes` response (stored atomically with cursor and `epoch`), added `tenant_and_epoch_changed` before `epoch_changed` in §7.2 validation, and specified combined recovery in §9 (and §7.3, §15, §16.5) that reconciles membership and evicts old-tenant synced books/rows before rebuilding the outbox only for never-synced local books and seen rows—including when `epoch_changed` arrives from `POST /v1/sync/push`. |
+
+### Fifth round — ink annotations
+
+Added the `"ink"` annotation kind for translucent finger-drawn highlighter
+strokes anchored to a page (owner feature request, 2026-12-06):
+
+- **§5 Data model:** added `kind = "ink"` and nullable columns `strokes`,
+  `opacity` (default `0.35`), `width`, and `layout` (`aspect_ratio`,
+  `font_size`, `layout_id`) to `annotations`, reusing `color` and existing
+  revisions, tombstones, and tenant/team scoping; added point budget (4000
+  points, flat integer arrays `0..10000`) and 64 KiB byte cap validation.
+- **§6 Locators:** defined `ink` anchor locators (start of the drawn page,
+  `text.highlight` not required) and best-effort scale-to-fit rendering on
+  `layout` mismatch.
+- **§7.2, §7.3, §7.4, §11:** included `ink` in pull/push change feeds, the
+  read-only teammate feed (`team_annotation`), and the annotation REST API
+  (list/get/create/patch/delete, `?kind=ink`, markdown summary).
+- **§8, §9:** specified whole-record atomic conflict resolution (no stroke
+  merge; eraser rewrites `strokes` or tombstones when empty) and payload-free
+  ink tombstoning on delete, purge, and team leave.
+- **§18 Decisions:** recorded ink defaults (Q22–Q26) as `owner-may-flip`,
+  including Web UI out of scope for v1.
+- **Review fixes (PR #24):** required `href` + `locations.progression` on `ink`
+  locators with fallback resolution (§5, §6); defined exact centered
+  aspect-preserving uniform reflow scaling, content box (excluding margins),
+  stroke-width scaling, and rendered-space eraser hit-testing (§5, §6); added
+  explicit §7.3 whole-record `ink` push conflict exception and mixed-field
+  example; aligned REST `If-Match` for `ink` with §8's same-device exemption
+  (§8, §11); noted 56,001-byte max valid 4000-point encoding under the 64 KiB
+  defensive cap (§5) and added iOS privacy-eviction/tenant-reconciliation tests.
 
 ## 20. Web UI
 
