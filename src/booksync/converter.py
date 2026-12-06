@@ -4,6 +4,7 @@ The app never executes a parser or trusts a pathname returned by the worker.
 Only a bounded copy from an opened regular-file fd crosses into private storage.
 """
 
+import fcntl
 import json
 import logging
 import os
@@ -15,6 +16,8 @@ import stat
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -101,11 +104,58 @@ def _copy_output(spool_fd: int, job: str, output: IncomingBlob) -> None:
         os.close(job_fd)
 
 
+def _converter_busy() -> ApiError:
+    return ApiError(
+        503,
+        "unavailable",
+        "Converter busy",
+        "Conversion queue is full. Retry shortly.",
+        headers={"Retry-After": "1"},
+    )
+
+
+def _remove_job(spool_fd: int, job: str) -> None:
+    try:
+        # fd-relative rmtree does not follow symlinks. A parser may
+        # have replaced the top-level job directory with a symlink.
+        shutil.rmtree(job, dir_fd=spool_fd)
+    except OSError:
+        try:
+            os.unlink(job, dir_fd=spool_fd)
+        except OSError:
+            logger.exception("Could not clean converter job %s", job)
+
+
+def _remove_leftover_jobs(spool_fd: int) -> None:
+    """Delete inputs of clients that died. Call only while holding the lock."""
+    for name in os.listdir(spool_fd):
+        try:
+            if str(UUID(name)) != name:
+                continue
+        except ValueError:
+            continue
+        _remove_job(spool_fd, name)
+
+
 class SocketConverter:
-    def __init__(self, settings: Settings):
+    """Client of the worker. Only one job at a time may be in the spool.
+
+    The parser can read the whole spool, so every client (the app and any CLI
+    import) takes a flock in the data directory, which the converter container
+    does not mount, from staging its input until it has removed it.
+
+    The kernel drops the lock if a client dies, and a client may give up on a
+    reply, while the worker is still parsing. So the lock file also records the
+    deadline of a job that has been sent and not answered; nothing is staged
+    before it passes.
+    """
+
+    def __init__(self, settings: Settings, *, wait_for_turn: bool = False):
         self.spool = settings.convert_spool_dir
+        self.lock_path = settings.data_dir / "converter.lock"
         self.timeout = settings.convert_timeout_s + 15
-        self.queue_timeout = 1.0
+        # Uploads fail fast; a bulk import can sit out other clients' jobs.
+        self.queue_timeout = 2.0 * self.timeout if wait_for_turn else 1.0
         self.slots = threading.BoundedSemaphore(settings.convert_concurrency)
 
     def convert(self, source: Path, output: IncomingBlob) -> None:
@@ -115,28 +165,54 @@ class SocketConverter:
         self._run(source, output, "epub")
 
     def _run(self, source: Path, output: IncomingBlob, ext: str) -> None:
-        if not self.slots.acquire(timeout=self.queue_timeout):
-            raise ApiError(
-                503,
-                "unavailable",
-                "Converter busy",
-                "Conversion queue is full. Retry shortly.",
-                headers={"Retry-After": "1"},
-            )
         try:
+            with self._turn() as lock_fd:
+                self._convert(source, output, ext, lock_fd)
+        except ApiError:
+            raise
+        except (OSError, ValueError) as exc:
+            logger.error("Converter unavailable or unsafe output: %s", exc)
+            raise conversion_failed("Converter unavailable or unsafe output.") from exc
+
+    @contextmanager
+    def _turn(self) -> Iterator[int]:
+        """Hold the cross-process conversion lock, waiting a bounded time."""
+        deadline = time.monotonic() + self.queue_timeout
+        if not self.slots.acquire(timeout=self.queue_timeout):
+            raise _converter_busy()
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                self._convert(source, output, ext)
-            except ApiError:
-                raise
-            except (OSError, ValueError) as exc:
-                logger.error("Converter unavailable or unsafe output: %s", exc)
-                raise conversion_failed(
-                    "Converter unavailable or unsafe output."
-                ) from exc
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        if not self._job_in_flight(fd):
+                            break
+                    if time.monotonic() >= deadline:
+                        raise _converter_busy()
+                    time.sleep(0.05)
+                yield fd
+            finally:
+                os.close(fd)  # also releases the lock
         finally:
             self.slots.release()
 
-    def _convert(self, source: Path, output: IncomingBlob, ext: str) -> None:
+    def _job_in_flight(self, lock_fd: int) -> bool:
+        try:
+            until = float(os.pread(lock_fd, 64, 0))
+        except ValueError:
+            return False
+        # The upper bound keeps a clock step from blocking conversions for long.
+        now = time.time()
+        return now < until <= now + self.timeout
+
+    def _convert(
+        self, source: Path, output: IncomingBlob, ext: str, lock_fd: int
+    ) -> None:
         try:
             spool_fd = os.open(self.spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError as exc:
@@ -145,6 +221,7 @@ class SocketConverter:
         job = str(uuid4())
         created = False
         try:
+            _remove_leftover_jobs(spool_fd)
             space = os.fstatvfs(spool_fd)
             if space.f_bavail * space.f_frsize < 3 * source.stat().st_size:
                 raise ApiError(
@@ -173,10 +250,14 @@ class SocketConverter:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                     connection.settimeout(self.timeout)
                     connection.connect(str(self.spool / "converter.sock"))
+                    os.ftruncate(lock_fd, 0)
+                    os.pwrite(lock_fd, str(time.time() + self.timeout).encode(), 0)
                     connection.sendall(
                         json.dumps({"job": job, "ext": ext}).encode() + b"\n"
                     )
                     reply = _read_line(connection, self.timeout)
+                    # The worker replies only after killing the job's processes.
+                    os.ftruncate(lock_fd, 0)
             except (OSError, ValueError) as exc:
                 logger.error("Converter unavailable: %s", exc)
                 raise ConverterUnavailable() from exc
@@ -191,15 +272,7 @@ class SocketConverter:
             _copy_output(spool_fd, job, output)
         finally:
             if created:
-                try:
-                    # fd-relative rmtree does not follow symlinks. A parser may
-                    # have replaced the top-level job directory with a symlink.
-                    shutil.rmtree(job, dir_fd=spool_fd)
-                except OSError:
-                    try:
-                        os.unlink(job, dir_fd=spool_fd)
-                    except OSError:
-                        logger.exception("Could not clean converter job %s", job)
+                _remove_job(spool_fd, job)
             os.close(spool_fd)
 
 
@@ -300,7 +373,9 @@ def _process_uid(pid: int) -> int | None:
         status = (PROC / str(pid) / "status").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return None
-    for line in status.splitlines():
+    # Only "\n" ends a line. The process chooses its Name, in which the kernel
+    # escapes newlines but not "\r" and friends that splitlines() would honour.
+    for line in status.split(b"\n"):
         if line.startswith(b"Uid:"):
             return int(line.split()[1])
     raise ValueError(f"No Uid in status of process {pid}")

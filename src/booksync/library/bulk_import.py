@@ -750,7 +750,9 @@ def bulk_import(
         max_upload_bytes = settings.max_upload_mb * 1024**2
         store = BlobStore(settings.data_dir)
         active_converter = _StopWhenUnavailable(
-            converter if converter is not None else SocketConverter(settings)
+            converter
+            if converter is not None
+            else SocketConverter(settings, wait_for_turn=True)
         )
 
         scratch = store.data_dir / "tmp"

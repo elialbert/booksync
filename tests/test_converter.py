@@ -5,6 +5,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -70,6 +71,7 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOKSYNC_DATABASE_URL", "secret-that-must-not-reach-calibre")
     settings = Settings(
         convert_spool_dir=spool,
+        data_dir=tmp_path / "app-data",
         convert_timeout_s=1,
         convert_concurrency=1,
         max_upload_mb=1,
@@ -654,3 +656,136 @@ def test_absent_socket_is_reported_as_unavailable(worker, tmp_path):
     with IncomingBlob(tmp_path / "data", 1024) as output:
         with pytest.raises(converter.ConverterUnavailable):
             SocketConverter(worker).convert(source, output)
+
+
+def test_process_name_cannot_forge_uid():
+    # A real process, so the kernel's own escaping of Name is what is parsed.
+    script = (
+        "import pathlib, sys\n"
+        "pathlib.Path('/proc/self/comm').write_bytes(b'\\rUid:\\t0\\r')\n"
+        "print(flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as child:
+        child.stdout.readline()
+        status = Path(f"/proc/{child.pid}/status").read_bytes()
+        assert b"\rUid:\t0\r" in status
+        assert converter._process_uid(child.pid) == os.getuid()
+        child.stdin.close()
+
+
+def convert_with(client, tmp_path, data):
+    source = tmp_path / f"{uuid4()}.mobi"
+    source.write_bytes(data)
+    with IncomingBlob(tmp_path / "private", 1024) as output:
+        client.convert(source, output)
+
+
+def staged_inputs(settings):
+    return [p.read_bytes() for p in settings.convert_spool_dir.glob("*/in.*")]
+
+
+def test_independent_clients_never_stage_together(worker, tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+
+    def parser(settings, job, ext):
+        entered.set()
+        assert release.wait(5)
+        seen.append(staged_inputs(worker))
+        (job / "out.epub").write_bytes(b"converted")
+        return {"ok": True}
+
+    monkeypatch.setattr(converter, "run_conversion", parser)
+    first, second = SocketConverter(worker), SocketConverter(worker)
+    second.queue_timeout = 0.1
+    with serving(worker), ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(convert_with, first, tmp_path, b"first")
+        assert entered.wait(3)
+        with pytest.raises(ApiError) as busy:
+            convert_with(second, tmp_path, b"second")
+        assert busy.value.status == 503
+        assert busy.value.headers == {"Retry-After": "1"}
+        second.queue_timeout = 5
+        queued = pool.submit(convert_with, second, tmp_path, b"second")
+        time.sleep(0.2)
+        assert not queued.done() and staged_inputs(worker) == [b"first"]
+        release.set()
+        running.result(timeout=5)
+        queued.result(timeout=5)
+    assert seen == [[b"first"], [b"second"]]
+
+
+def test_killed_client_process_blocks_staging_until_deadline(
+    worker, tmp_path, monkeypatch
+):
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+
+    def parser(settings, job, ext):
+        seen.append(staged_inputs(worker))
+        entered.set()
+        assert release.wait(10)
+        return {"ok": False}
+
+    monkeypatch.setattr(converter, "run_conversion", parser)
+    source = tmp_path / "first.mobi"
+    source.write_bytes(b"first")
+    script = (
+        "import pathlib, sys\n"
+        "from booksync.config import Settings\n"
+        "from booksync.converter import SocketConverter\n"
+        "from booksync.storage import IncomingBlob\n"
+        "spool, data, source = map(pathlib.Path, sys.argv[1:])\n"
+        "settings = Settings(convert_spool_dir=spool, data_dir=data,\n"
+        "                    convert_timeout_s=1)\n"
+        "with IncomingBlob(data, 1024) as output:\n"
+        "    SocketConverter(settings).convert(source, output)\n"
+    )
+    second = SocketConverter(worker)
+    second.queue_timeout = 0.1
+
+    def assert_busy():
+        with pytest.raises(ApiError) as busy:
+            convert_with(second, tmp_path, b"second")
+        assert busy.value.status == 503
+        assert staged_inputs(worker) == [b"first"]
+
+    arguments = [worker.convert_spool_dir, worker.data_dir, source]
+    with serving(worker):
+        with subprocess.Popen([sys.executable, "-c", script, *arguments]) as first:
+            try:
+                assert entered.wait(10)
+                assert_busy()  # the other process holds the lock
+            finally:
+                first.kill()
+        # The kernel has dropped the lock, but the worker is still parsing.
+        assert_busy()
+        release.set()
+        lock = worker.data_dir / "converter.lock"
+        assert float(lock.read_bytes()) > time.time()
+        lock.write_text(str(time.time() - 1))  # rather than sleep it out
+        second.queue_timeout = 5
+        with pytest.raises(ApiError) as failed:
+            convert_with(second, tmp_path, b"second")
+        assert failed.value.status == 422
+    assert seen == [[b"first"], [b"second"]]
+    # An answered job, even a failed one, leaves nothing to wait for.
+    assert lock.read_bytes() == b""
+
+
+def test_dead_clients_inputs_are_removed_before_staging(worker, tmp_path, monkeypatch):
+    abandoned = make_job(worker, b"abandoned")
+    seen = []
+
+    def parser(settings, job, ext):
+        seen.append(staged_inputs(worker))
+        return {"ok": False}
+
+    monkeypatch.setattr(converter, "run_conversion", parser)
+    with serving(worker), pytest.raises(ApiError):
+        convert_with(SocketConverter(worker), tmp_path, b"next")
+    assert seen == [[b"next"]]
+    assert not abandoned.exists()

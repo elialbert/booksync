@@ -629,7 +629,9 @@ def test_cli_bulk_import_dry_run_import_and_idempotent_rerun(
         }
     )
     stub = _StubConverter(converted_underworld)
-    monkeypatch.setattr(bulk_import_module, "SocketConverter", lambda _settings: stub)
+    monkeypatch.setattr(
+        bulk_import_module, "SocketConverter", lambda _settings, **_: stub
+    )
 
     # 4. Junk files (plain text + non-EPUB zip) -> skipped.
     (import_dir / "readme.txt").write_text("not a book", encoding="utf-8")
@@ -1390,7 +1392,9 @@ def test_bulk_import_repairs_invalid_epubs(
             b"marker-untitled": epub_factory("Unknown"),
         }
     )
-    monkeypatch.setattr(bulk_import_module, "SocketConverter", lambda _settings: stub)
+    monkeypatch.setattr(
+        bulk_import_module, "SocketConverter", lambda _settings, **_: stub
+    )
     report = tmp_path / "report.json"
     args = ["books", "import", str(import_dir), "--user", "eli@example.com"]
 
@@ -1450,7 +1454,9 @@ def test_bulk_import_stops_converting_when_converter_unavailable(
 
         repair = convert
 
-    monkeypatch.setattr(bulk_import_module, "SocketConverter", lambda _settings: Down())
+    monkeypatch.setattr(
+        bulk_import_module, "SocketConverter", lambda _settings, **_: Down()
+    )
     report = tmp_path / "report.json"
     args = ["books", "import", str(import_dir), "--user", "eli@example.com"]
     assert main([*args, "--report", str(report)]) == 1
