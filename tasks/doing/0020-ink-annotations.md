@@ -1,10 +1,10 @@
 ---
 id: 0020
 title: Ink annotations (translucent page drawings)
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: none
 spec: docs/specs/sync-protocol.md §5 (annotations, ink payload), §6 (ink anchor locators), §7.2, §7.3, §7.4, §8, §9, §11, §18 (Q22–Q26)
-branch:
+branch: task/0020-ink-annotations
 ---
 
 # 0020 — Ink annotations
