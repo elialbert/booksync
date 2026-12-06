@@ -1,0 +1,777 @@
+"""Bulk import a local directory of ebooks with dedupe, cleanup, and reporting."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import struct
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal, TextIO
+from uuid import NAMESPACE_DNS, UUID, uuid5
+
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from booksync.auth.users import find_user
+from booksync.config import Settings
+from booksync.converter import Converter, SocketConverter
+from booksync.epub.metadata import MAX_TEXT, EpubMetadata, extract_metadata
+from booksync.epub.safezip import ZIP_ERRORS, SafeZip
+from booksync.epub.validate import validate_epub
+from booksync.errors import ApiError
+from booksync.library.cleanup import clean_metadata, clean_title, dedupe_key
+from booksync.library.upload import detect_book_format, import_local_file
+from booksync.models import Book, BookFile
+from booksync.storage import CHUNK_SIZE, BlobStore
+
+logger = logging.getLogger(__name__)
+
+# Deterministic synthetic device id for CLI imports (only recorded in field_meta
+# if an import un-removes a previously removed book; never inserts a Device row).
+CLI_IMPORT_DEVICE_ID = uuid5(NAMESPACE_DNS, "booksync.cli.import")
+
+MAX_MOBI_RECORD0 = 1024 * 1024
+MAX_EXTH_RECORDS = 256
+
+
+@dataclass(frozen=True)
+class Candidate:
+    path: Path
+    rel_path: str
+    format: Literal["epub", "kindle"]
+    size: int
+    sha256: str
+    title: str | None
+    authors: list[dict]
+    has_isbn: bool
+    key: tuple[str, str] | None
+
+
+@dataclass
+class DuplicateGroup:
+    kind: Literal["sha256", "metadata"]
+    key: str
+    winner: Candidate
+    losers: list[Candidate]
+    in_library: bool = False
+
+
+@dataclass
+class DedupePlan:
+    to_import: list[Candidate]
+    duplicates: dict[str, str]  # rel_path -> reason
+    groups: list[DuplicateGroup]
+
+
+@dataclass
+class FileOutcome:
+    rel_path: str
+    status: Literal[
+        "imported",
+        "converted",
+        "would_import",
+        "would_convert",
+        "duplicate",
+        "skipped",
+        "failed",
+    ]
+    reason: str | None = None
+    format: Literal["epub", "kindle"] | None = None
+    title: str | None = None
+    authors: list[dict] = field(default_factory=list)
+    sha256: str | None = None
+    book_id: str | None = None
+
+
+@dataclass
+class BulkImportSummary:
+    directory: str
+    user: str
+    dry_run: bool
+    imported: int = 0
+    converted: int = 0
+    duplicate: int = 0
+    skipped: int = 0
+    failed: int = 0
+    groups: list[DuplicateGroup] = field(default_factory=list)
+    outcomes: list[FileOutcome] = field(default_factory=list)
+
+
+def extract_mobi_metadata(path: Path) -> EpubMetadata:
+    """Best-effort bounded PalmDB/MOBI/EXTH metadata reader for pre-scan grouping.
+
+    Never executes external tools or decompresses book content. Any malformed or
+    minimal MOBI header simply yields an empty `EpubMetadata` so filename
+    parsing can take over.
+    """
+    result = EpubMetadata()
+    try:
+        file_size = path.stat().st_size
+        if file_size < 86:
+            return result
+        with path.open("rb") as source:
+            header = source.read(78)
+            if len(header) < 78 or header[60:68] != b"BOOKMOBI":
+                return result
+            (num_records,) = struct.unpack_from(">H", header, 76)
+            if num_records < 1:
+                return result
+            table = source.read(16 if num_records > 1 else 8)
+            if len(table) < 8:
+                return result
+            (rec0_offset,) = struct.unpack_from(">I", table, 0)
+            if num_records > 1 and len(table) >= 16:
+                (rec1_offset,) = struct.unpack_from(">I", table, 8)
+                rec0_end = rec1_offset if rec1_offset > rec0_offset else file_size
+            else:
+                rec0_end = file_size
+            if rec0_offset >= file_size or rec0_end > file_size:
+                return result
+            rec0_len = min(rec0_end - rec0_offset, MAX_MOBI_RECORD0)
+            if rec0_len < 32:
+                return result
+            source.seek(rec0_offset)
+            rec0 = source.read(rec0_len)
+    except OSError:
+        return result
+
+    if len(rec0) < 32 or rec0[16:20] != b"MOBI":
+        return result
+    (mobi_len,) = struct.unpack_from(">I", rec0, 20)
+    (encoding_code,) = struct.unpack_from(">I", rec0, 28)
+    encoding = "cp1252" if encoding_code == 1252 else "utf-8"
+
+    title: str | None = None
+    if len(rec0) >= 92:
+        full_name_offset, full_name_length = struct.unpack_from(">II", rec0, 84)
+        if (
+            0 < full_name_offset
+            and 0 < full_name_length <= 4096
+            and full_name_offset + full_name_length <= len(rec0)
+        ):
+            raw = rec0[full_name_offset : full_name_offset + full_name_length]
+            decoded = raw.decode(encoding, "replace").replace("\x00", "").strip()
+            if decoded:
+                title = decoded[:MAX_TEXT]
+
+    authors: list[dict] = []
+    identifiers: list[dict] = []
+    if mobi_len >= 116 and len(rec0) >= 132:
+        (exth_flags,) = struct.unpack_from(">I", rec0, 128)
+        exth_offset = 16 + mobi_len
+        if (
+            (exth_flags & 0x40)
+            and exth_offset + 12 <= len(rec0)
+            and rec0[exth_offset : exth_offset + 4] == b"EXTH"
+        ):
+            _exth_len, exth_count = struct.unpack_from(">II", rec0, exth_offset + 4)
+            pos = exth_offset + 12
+            for _ in range(min(exth_count, MAX_EXTH_RECORDS)):
+                if pos + 8 > len(rec0):
+                    break
+                rec_type, rec_len = struct.unpack_from(">II", rec0, pos)
+                if rec_len < 8 or pos + rec_len > len(rec0):
+                    break
+                payload = rec0[pos + 8 : pos + rec_len]
+                pos += rec_len
+                text = payload.decode(encoding, "replace").replace("\x00", "").strip()
+                if not text:
+                    continue
+                if rec_type == 503:
+                    title = text[:MAX_TEXT]
+                elif rec_type == 100 and len(authors) < 100:
+                    authors.append({"name": text[:MAX_TEXT]})
+                elif rec_type == 104 and len(identifiers) < 100:
+                    identifiers.append({"scheme": "isbn", "value": text[:MAX_TEXT]})
+
+    result.title = title
+    result.authors = authors
+    result.identifiers = identifiers
+    return result
+
+
+def select_winner(candidates: Sequence[Candidate]) -> Candidate:
+    """Pick the best copy in a duplicate group.
+
+    Priority: native EPUB > Kindle, then has ISBN, then larger file size,
+    then lexicographically first relative path for determinism.
+    """
+    return min(
+        candidates,
+        key=lambda c: (
+            0 if c.format == "epub" else 1,
+            0 if c.has_isbn else 1,
+            -c.size,
+            c.rel_path,
+        ),
+    )
+
+
+def _format_group_key(key: tuple[str, str]) -> str:
+    title, surname = key
+    return f"{title} | {surname}" if surname else title
+
+
+def plan_dedupe(
+    candidates: Sequence[Candidate],
+    existing_sha256s: set[str],
+    existing_keys: set[tuple[str, str]],
+) -> DedupePlan:
+    """Dedupe candidates by sha256, then normalized (title, first-author surname),
+    then against the user's existing library.
+    """
+    duplicates: dict[str, str] = {}
+    groups: list[DuplicateGroup] = []
+
+    # 1. Byte-identical duplicates within the batch.
+    by_sha: dict[str, list[Candidate]] = {}
+    for candidate in candidates:
+        by_sha.setdefault(candidate.sha256, []).append(candidate)
+
+    unique_bytes: list[Candidate] = []
+    sha_group_by_winner: dict[str, DuplicateGroup] = {}
+    for sha256, members in by_sha.items():
+        if len(members) == 1:
+            unique_bytes.append(members[0])
+            continue
+        winner = select_winner(members)
+        losers = [m for m in members if m.rel_path != winner.rel_path]
+        group = DuplicateGroup(
+            kind="sha256",
+            key=f"sha256:{sha256[:12]}",
+            winner=winner,
+            losers=losers,
+        )
+        groups.append(group)
+        sha_group_by_winner[winner.rel_path] = group
+        for loser in losers:
+            duplicates[loser.rel_path] = (
+                f"byte-identical duplicate of {winner.rel_path}"
+            )
+        unique_bytes.append(winner)
+
+    # 2. Normalized (title, first-author surname) duplicates within the batch.
+    by_key: dict[tuple[str, str], list[Candidate]] = {}
+    unkeyed: list[Candidate] = []
+    for candidate in unique_bytes:
+        if candidate.key is None:
+            unkeyed.append(candidate)
+        else:
+            by_key.setdefault(candidate.key, []).append(candidate)
+
+    survivors: list[Candidate] = list(unkeyed)
+    meta_group_by_winner: dict[str, DuplicateGroup] = {}
+    for key, members in by_key.items():
+        if len(members) == 1:
+            survivors.append(members[0])
+            continue
+        winner = select_winner(members)
+        losers = [m for m in members if m.rel_path != winner.rel_path]
+        group = DuplicateGroup(
+            kind="metadata",
+            key=_format_group_key(key),
+            winner=winner,
+            losers=losers,
+        )
+        groups.append(group)
+        meta_group_by_winner[winner.rel_path] = group
+        for loser in losers:
+            duplicates[loser.rel_path] = f"duplicate of {winner.rel_path}"
+        survivors.append(winner)
+
+    # 3. Skip books already present in the user's library.
+    to_import: list[Candidate] = []
+    for candidate in sorted(survivors, key=lambda c: c.rel_path):
+        if candidate.sha256 in existing_sha256s:
+            duplicates[candidate.rel_path] = "already in library (sha256)"
+            if candidate.rel_path in sha_group_by_winner:
+                sha_group_by_winner[candidate.rel_path].in_library = True
+            if candidate.rel_path in meta_group_by_winner:
+                meta_group_by_winner[candidate.rel_path].in_library = True
+        elif candidate.key is not None and candidate.key in existing_keys:
+            duplicates[candidate.rel_path] = "already in library"
+            if candidate.rel_path in sha_group_by_winner:
+                sha_group_by_winner[candidate.rel_path].in_library = True
+            if candidate.rel_path in meta_group_by_winner:
+                meta_group_by_winner[candidate.rel_path].in_library = True
+        else:
+            to_import.append(candidate)
+
+    groups.sort(key=lambda g: (g.kind, g.key, g.winner.rel_path))
+    return DedupePlan(to_import=to_import, duplicates=duplicates, groups=groups)
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_epub_mimetype(path: Path) -> bool:
+    try:
+        with SafeZip(path) as archive:
+            if "mimetype" not in archive.entries:
+                return False
+            with archive.open("mimetype") as source:
+                return source.read(21) == b"application/epub+zip"
+    except (*ZIP_ERRORS, OSError, ValueError):
+        return False
+
+
+def _walk_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        for name in filenames:
+            files.append(base / name)
+    return files
+
+
+def _load_existing_library(
+    session: Session, tenant_id: UUID
+) -> tuple[set[str], set[tuple[str, str]]]:
+    sha256s = set(
+        session.scalars(
+            select(BookFile.blob_sha256)
+            .join(Book, Book.id == BookFile.book_id)
+            .where(
+                BookFile.tenant_id == tenant_id,
+                Book.purged_at.is_(None),
+                Book.removed_at.is_(None),
+            )
+        ).all()
+    )
+    rows = session.execute(
+        select(Book.title, Book.authors).where(
+            Book.tenant_id == tenant_id,
+            Book.purged_at.is_(None),
+            Book.removed_at.is_(None),
+        )
+    ).all()
+    keys: set[tuple[str, str]] = set()
+    for title, authors in rows:
+        key = dedupe_key(title, authors or [])
+        if key is not None:
+            keys.add(key)
+    return sha256s, keys
+
+
+def _format_candidate_info(candidate: Candidate) -> str:
+    isbn_label = "isbn" if candidate.has_isbn else "no-isbn"
+    return f"[{candidate.format}, {isbn_label}, {candidate.size} bytes]"
+
+
+def _format_authors(authors: Sequence[dict]) -> str:
+    names = [
+        a.get("name", "") for a in authors if isinstance(a, dict) and a.get("name")
+    ]
+    return ", ".join(names)
+
+
+def _format_progress(index: int, total: int, outcome: FileOutcome) -> str:
+    label = {
+        "imported": "IMPORTED",
+        "converted": "CONVERTED",
+        "would_import": "WOULD IMPORT",
+        "would_convert": "WOULD CONVERT",
+        "duplicate": "DUPLICATE",
+        "skipped": "SKIPPED",
+        "failed": "FAILED",
+    }[outcome.status]
+    detail = ""
+    if outcome.status in {"imported", "converted", "would_import", "would_convert"}:
+        title = outcome.title or "(untitled)"
+        authors = _format_authors(outcome.authors)
+        detail = f' -> "{title}"' + (f" by {authors}" if authors else "")
+    elif outcome.reason:
+        detail = f" ({outcome.reason})"
+    return f"[{index}/{total}] {label:<13} {outcome.rel_path}{detail}"
+
+
+def _format_groups(groups: Sequence[DuplicateGroup]) -> list[str]:
+    if not groups:
+        return ["Duplicate groups: none."]
+    lines = [f"Duplicate groups ({len(groups)}):"]
+    for group in groups:
+        suffix = " [already in library]" if group.in_library else ""
+        lines.append(f"  Group ({group.kind}): {group.key}{suffix}")
+        winner_info = _format_candidate_info(group.winner)
+        lines.append(f"    WINNER: {group.winner.rel_path} {winner_info}")
+        for loser in group.losers:
+            lines.append(
+                f"    LOSER:  {loser.rel_path} {_format_candidate_info(loser)}"
+            )
+    return lines
+
+
+def _format_summary_line(summary: BulkImportSummary) -> str:
+    prefix = "Dry run summary" if summary.dry_run else "Summary"
+    return (
+        f"{prefix}: {summary.imported} imported ({summary.converted} converted), "
+        f"{summary.duplicate} duplicate, {summary.skipped} skipped, "
+        f"{summary.failed} failed."
+    )
+
+
+def _report_dict(summary: BulkImportSummary) -> dict:
+    return {
+        "directory": summary.directory,
+        "user": summary.user,
+        "dry_run": summary.dry_run,
+        "summary": {
+            "total": len(summary.outcomes),
+            "imported": summary.imported,
+            "converted": summary.converted,
+            "duplicate": summary.duplicate,
+            "skipped": summary.skipped,
+            "failed": summary.failed,
+        },
+        "groups": [
+            {
+                "kind": group.kind,
+                "key": group.key,
+                "in_library": group.in_library,
+                "winner": {
+                    "path": group.winner.rel_path,
+                    "format": group.winner.format,
+                    "has_isbn": group.winner.has_isbn,
+                    "size": group.winner.size,
+                    "sha256": group.winner.sha256,
+                    "title": group.winner.title,
+                    "authors": group.winner.authors,
+                },
+                "losers": [
+                    {
+                        "path": loser.rel_path,
+                        "format": loser.format,
+                        "has_isbn": loser.has_isbn,
+                        "size": loser.size,
+                        "sha256": loser.sha256,
+                        "title": loser.title,
+                        "authors": loser.authors,
+                    }
+                    for loser in group.losers
+                ],
+            }
+            for group in summary.groups
+        ],
+        "failures": [
+            {"path": outcome.rel_path, "reason": outcome.reason}
+            for outcome in summary.outcomes
+            if outcome.status == "failed"
+        ],
+        "files": [
+            {
+                "path": outcome.rel_path,
+                "status": outcome.status,
+                "reason": outcome.reason,
+                "format": outcome.format,
+                "title": outcome.title,
+                "authors": outcome.authors,
+                "sha256": outcome.sha256,
+                "book_id": outcome.book_id,
+            }
+            for outcome in summary.outcomes
+        ],
+    }
+
+
+def write_report(summary: BulkImportSummary, report_path: Path) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    if report_path.suffix.lower() == ".json":
+        report_path.write_text(
+            json.dumps(_report_dict(summary), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return
+    lines = [
+        "# Booksync Bulk Import Report",
+        "",
+        f"- Directory: `{summary.directory}`",
+        f"- User: `{summary.user}`",
+        f"- Dry run: `{summary.dry_run}`",
+        f"- {_format_summary_line(summary)}",
+        "",
+        "## Duplicate Groups",
+        "",
+        *_format_groups(summary.groups),
+        "",
+    ]
+    failures = [o for o in summary.outcomes if o.status == "failed"]
+    if failures:
+        lines.extend(["## Failures", ""])
+        for outcome in failures:
+            lines.append(f"- `{outcome.rel_path}`: {outcome.reason}")
+        lines.append("")
+    lines.extend(["## Files", ""])
+    total = len(summary.outcomes)
+    for index, outcome in enumerate(summary.outcomes, start=1):
+        lines.append(f"- {_format_progress(index, total, outcome)}")
+    lines.append("")
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def bulk_import(
+    engine: Engine,
+    settings: Settings,
+    *,
+    directory: Path,
+    username: str,
+    dry_run: bool = False,
+    report_path: Path | None = None,
+    converter: Converter | None = None,
+    out: TextIO | None = None,
+) -> BulkImportSummary:
+    """Walk `directory`, dedupe against batch + library, and import via upload path."""
+    stream = out if out is not None else sys.stdout
+    if not directory.exists() or not directory.is_dir():
+        raise ValueError(f"Directory not found: {directory}")
+
+    with Session(engine) as session:
+        user = find_user(session, username)
+        if user is None:
+            raise ValueError("User not found.")
+        user_id = user.id
+        tenant_id = user.tenant_id
+        resolved_username = user.username
+        existing_sha256s, existing_keys = _load_existing_library(session, tenant_id)
+
+    max_upload_bytes = settings.max_upload_mb * 1024**2
+    store = BlobStore(settings.data_dir)
+    active_converter = converter if converter is not None else SocketConverter(settings)
+
+    files = _walk_files(directory)
+    candidates: list[Candidate] = []
+    pre_outcomes: dict[str, FileOutcome] = {}
+
+    for path in files:
+        rel_path = path.relative_to(directory).as_posix()
+        try:
+            if not path.is_file():
+                pre_outcomes[rel_path] = FileOutcome(
+                    rel_path=rel_path, status="skipped", reason="not a regular file"
+                )
+                continue
+            size = path.stat().st_size
+            book_format = detect_book_format(path)
+            if book_format is None:
+                pre_outcomes[rel_path] = FileOutcome(
+                    rel_path=rel_path, status="skipped", reason="unsupported format"
+                )
+                continue
+            if (
+                book_format == "epub"
+                and path.suffix.lower() != ".epub"
+                and not _is_epub_mimetype(path)
+            ):
+                pre_outcomes[rel_path] = FileOutcome(
+                    rel_path=rel_path, status="skipped", reason="unsupported format"
+                )
+                continue
+            if size > max_upload_bytes:
+                pre_outcomes[rel_path] = FileOutcome(
+                    rel_path=rel_path,
+                    status="failed",
+                    reason="Upload too large",
+                    format=book_format,
+                )
+                continue
+            if book_format == "epub":
+                validate_epub(path, path.name)
+                meta = clean_metadata(extract_metadata(path), filename=path.name)
+            else:
+                meta = clean_metadata(extract_mobi_metadata(path), filename=path.name)
+            sha256 = _hash_file(path)
+        except ApiError as error:
+            pre_outcomes[rel_path] = FileOutcome(
+                rel_path=rel_path, status="failed", reason=error.detail
+            )
+            continue
+        except (OSError, ValueError) as error:
+            pre_outcomes[rel_path] = FileOutcome(
+                rel_path=rel_path, status="failed", reason=str(error) or "unreadable"
+            )
+            continue
+
+        has_isbn = any(ident.get("scheme") == "isbn" for ident in meta.identifiers)
+        key = dedupe_key(meta.title or clean_title(path.stem), meta.authors)
+        candidates.append(
+            Candidate(
+                path=path,
+                rel_path=rel_path,
+                format=book_format,
+                size=size,
+                sha256=sha256,
+                title=meta.title,
+                authors=meta.authors,
+                has_isbn=has_isbn,
+                key=key,
+            )
+        )
+
+    plan = plan_dedupe(candidates, existing_sha256s, existing_keys)
+    by_rel = {candidate.rel_path: candidate for candidate in candidates}
+    to_import_set = {candidate.rel_path for candidate in plan.to_import}
+
+    summary = BulkImportSummary(
+        directory=str(directory),
+        user=resolved_username,
+        dry_run=dry_run,
+        groups=plan.groups,
+    )
+    seen_sha256s = set(existing_sha256s)
+    seen_keys = set(existing_keys)
+
+    total = len(files)
+    for index, path in enumerate(files, start=1):
+        rel_path = path.relative_to(directory).as_posix()
+        if rel_path in pre_outcomes:
+            outcome = pre_outcomes[rel_path]
+            if outcome.status == "skipped":
+                summary.skipped += 1
+            else:
+                summary.failed += 1
+        elif rel_path in plan.duplicates:
+            candidate = by_rel[rel_path]
+            outcome = FileOutcome(
+                rel_path=rel_path,
+                status="duplicate",
+                reason=plan.duplicates[rel_path],
+                format=candidate.format,
+                title=candidate.title,
+                authors=candidate.authors,
+                sha256=candidate.sha256,
+            )
+            summary.duplicate += 1
+        elif rel_path in to_import_set:
+            candidate = by_rel[rel_path]
+            if candidate.sha256 in seen_sha256s or (
+                candidate.key is not None and candidate.key in seen_keys
+            ):
+                outcome = FileOutcome(
+                    rel_path=rel_path,
+                    status="duplicate",
+                    reason="already in library",
+                    format=candidate.format,
+                    title=candidate.title,
+                    authors=candidate.authors,
+                    sha256=candidate.sha256,
+                )
+                summary.duplicate += 1
+            elif dry_run:
+                status: Literal["would_import", "would_convert"] = (
+                    "would_convert" if candidate.format == "kindle" else "would_import"
+                )
+                outcome = FileOutcome(
+                    rel_path=rel_path,
+                    status=status,
+                    format=candidate.format,
+                    title=candidate.title,
+                    authors=candidate.authors,
+                    sha256=candidate.sha256,
+                )
+                summary.imported += 1
+                if candidate.format == "kindle":
+                    summary.converted += 1
+                seen_sha256s.add(candidate.sha256)
+                if candidate.key is not None:
+                    seen_keys.add(candidate.key)
+            else:
+                try:
+                    with Session(engine) as session:
+                        book, deduplicated = import_local_file(
+                            session,
+                            store,
+                            source_path=candidate.path,
+                            filename=candidate.path.name,
+                            device_id=CLI_IMPORT_DEVICE_ID,
+                            user_id=user_id,
+                            converter=active_converter,
+                            max_upload_bytes=max_upload_bytes,
+                        )
+                except ApiError as error:
+                    outcome = FileOutcome(
+                        rel_path=rel_path,
+                        status="failed",
+                        reason=error.detail,
+                        format=candidate.format,
+                        title=candidate.title,
+                        authors=candidate.authors,
+                        sha256=candidate.sha256,
+                    )
+                    summary.failed += 1
+                except Exception as error:
+                    logger.warning("Import failed for %s: %s", rel_path, error)
+                    outcome = FileOutcome(
+                        rel_path=rel_path,
+                        status="failed",
+                        reason=str(error) or type(error).__name__,
+                        format=candidate.format,
+                        title=candidate.title,
+                        authors=candidate.authors,
+                        sha256=candidate.sha256,
+                    )
+                    summary.failed += 1
+                else:
+                    if deduplicated:
+                        outcome = FileOutcome(
+                            rel_path=rel_path,
+                            status="duplicate",
+                            reason="already in library",
+                            format=candidate.format,
+                            title=book.get("title") or candidate.title,
+                            authors=book.get("authors") or candidate.authors,
+                            sha256=candidate.sha256,
+                            book_id=book.get("id"),
+                        )
+                        summary.duplicate += 1
+                    else:
+                        imported_status: Literal["imported", "converted"] = (
+                            "converted" if candidate.format == "kindle" else "imported"
+                        )
+                        outcome = FileOutcome(
+                            rel_path=rel_path,
+                            status=imported_status,
+                            format=candidate.format,
+                            title=book.get("title") or candidate.title,
+                            authors=book.get("authors") or candidate.authors,
+                            sha256=candidate.sha256,
+                            book_id=book.get("id"),
+                        )
+                        summary.imported += 1
+                        if candidate.format == "kindle":
+                            summary.converted += 1
+                    seen_sha256s.add(candidate.sha256)
+                    if file_info := book.get("file"):
+                        if epub_sha := file_info.get("sha256"):
+                            seen_sha256s.add(epub_sha)
+                    if candidate.key is not None:
+                        seen_keys.add(candidate.key)
+                    actual_key = dedupe_key(
+                        book.get("title"), book.get("authors") or []
+                    )
+                    if actual_key is not None:
+                        seen_keys.add(actual_key)
+        else:
+            continue
+
+        summary.outcomes.append(outcome)
+        print(_format_progress(index, total, outcome), file=stream, flush=True)
+
+    if dry_run or summary.groups:
+        for line in _format_groups(summary.groups):
+            print(line, file=stream)
+    print(_format_summary_line(summary), file=stream)
+
+    if report_path is not None:
+        write_report(summary, report_path)
+    return summary

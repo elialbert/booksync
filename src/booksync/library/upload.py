@@ -1,6 +1,7 @@
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 from zipfile import is_zipfile
 
@@ -186,6 +187,49 @@ async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResu
     return UploadResult(handler.filename, sha256, handler.fields)
 
 
+def detect_book_format(path: Path) -> Literal["epub", "kindle"] | None:
+    """Detect EPUB or Kindle bytes by magic header, matching the upload path."""
+    with path.open("rb") as source:
+        source.seek(60)
+        if source.read(8) == b"BOOKMOBI":
+            return "kindle"
+    if is_zipfile(path):
+        return "epub"
+    return None
+
+
+def import_local_file(
+    session: Session,
+    store: BlobStore,
+    *,
+    source_path: Path,
+    filename: str | None = None,
+    device_id: UUID,
+    user_id: UUID,
+    converter: Converter | None = None,
+    max_upload_bytes: int = 200 * 1024**2,
+) -> tuple[dict, bool]:
+    """Stream a local file through the exact same ingest path as HTTP uploads."""
+    safe_name = safe_filename(filename if filename is not None else source_path.name)
+    with IncomingBlob(store.data_dir, max_upload_bytes) as incoming:
+        with source_path.open("rb") as source:
+            while chunk := source.read(CHUNK_SIZE):
+                incoming.write(chunk)
+        sha256 = incoming.finish()
+        return import_book(
+            session,
+            store,
+            path=incoming.path,
+            size=incoming.size,
+            sha256=sha256,
+            filename=safe_name,
+            device_id=device_id,
+            user_id=user_id,
+            converter=converter,
+            max_upload_bytes=max_upload_bytes,
+        )
+
+
 def import_book(
     session: Session,
     store: BlobStore,
@@ -200,17 +244,15 @@ def import_book(
     converter: Converter | None = None,
     max_upload_bytes: int = 200 * 1024**2,
 ) -> tuple[dict, bool]:
-    with path.open("rb") as source:
-        source.seek(60)
-        kindle = source.read(8) == b"BOOKMOBI"
-    if not kindle:
-        if not is_zipfile(path):
-            raise ApiError(
-                422,
-                "unsupported_format",
-                "Unsupported format",
-                "Expected EPUB or Kindle bytes.",
-            )
+    book_format = detect_book_format(path)
+    if book_format is None:
+        raise ApiError(
+            422,
+            "unsupported_format",
+            "Unsupported format",
+            "Expected EPUB or Kindle bytes.",
+        )
+    if book_format == "epub":
         return _import_epub(
             session,
             store,
@@ -294,7 +336,8 @@ def _import_epub(
     original: tuple[Path, int, str, str] | None = None,
 ) -> tuple[dict, bool]:
     title = validate_epub(path, filename)
-    extracted = extract_and_store(path, store.data_dir)
+    source_filename = original[3] if original is not None else filename
+    extracted = extract_and_store(path, store.data_dir, filename=source_filename)
     lock_sync_state(session)
     # Re-read under the lock: a team move may have committed since auth.
     tenant_id = session.scalar(select(User.tenant_id).where(User.id == user_id))

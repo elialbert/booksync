@@ -5,6 +5,7 @@ import getpass
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +17,7 @@ from booksync.auth.passwords import hash_password
 from booksync.auth.users import create_user, find_user
 from booksync.config import Settings
 from booksync.db import create_db_engine
+from booksync.library.bulk_import import bulk_import
 from booksync.library.extract import reextract_books
 from booksync.storage import upload_path
 from booksync.sync.prune import prune, reset_epoch
@@ -96,6 +98,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     books_actions.add_parser(
         "reextract", help="Re-run EPUB metadata and cover extraction"
     )
+    books_import = books_actions.add_parser(
+        "import", help="Bulk import a folder of EPUB/Kindle books"
+    )
+    books_import.add_argument("directory", type=Path, help="Folder of books to import")
+    books_import.add_argument("--user", required=True, help="Target username or email")
+    books_import.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Scan and report dedupe groups without modifying the library",
+    )
+    books_import.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Write a detailed import report (.json or text/Markdown)",
+    )
     sync = commands.add_parser("sync")
     sync_actions = sync.add_subparsers(dest="action", required=True)
     sync_actions.add_parser("prune")
@@ -110,6 +128,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     engine = create_db_engine(settings)
     if args.command == "books":
+        if args.action == "import":
+            try:
+                result = bulk_import(
+                    engine,
+                    settings,
+                    directory=args.directory,
+                    username=args.user,
+                    dry_run=args.dry_run,
+                    report_path=args.report,
+                )
+            except (ValueError, OSError) as error:
+                print(f"Error: {error}", file=sys.stderr)
+                return 1
+            finally:
+                engine.dispose()
+            return 1 if result.failed else 0
         try:
             summary = reextract_books(engine, settings.data_dir)
         finally:

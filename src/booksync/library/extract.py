@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from booksync.epub.metadata import MAX_COVER_SIZE, EpubMetadata, extract_metadata
+from booksync.library.cleanup import clean_metadata
 from booksync.models import Blob, Book
 from booksync.storage import BlobStore, IncomingBlob
 from booksync.sync.revisions import allocate_rev, lock_sync_state
@@ -48,14 +49,16 @@ class Extracted:
         }
 
 
-def extract_and_store(path: Path, data_dir: Path) -> Extracted:
-    """Extract metadata and install the cover in the blob store.
+def extract_and_store(
+    path: Path, data_dir: Path, *, filename: str | None = None
+) -> Extracted:
+    """Extract and clean metadata and install the cover in the blob store.
 
     Runs before the sync_state lock: decompression and filesystem writes stay
     outside the short library transaction. A cover file installed for a book
     that turns out to be a dedup hit is content-addressed and harmless.
     """
-    metadata = extract_metadata(path)
+    metadata = clean_metadata(extract_metadata(path), filename=filename)
     cover = None
     if metadata.cover is not None:
         data, media_type = metadata.cover.data, metadata.cover.media_type
@@ -120,11 +123,12 @@ def reextract_books(engine: Engine, data_dir: Path) -> ReextractSummary:
             book = session.get(Book, book_id)
             file = next(file for file in book.files if file.role == "epub")
             path = store.path(file.blob_sha256)
+            filename = file.filename
             session.rollback()
             try:
                 if not path.is_file():
                     raise OSError("EPUB blob is missing")
-                extracted = extract_and_store(path, data_dir)
+                extracted = extract_and_store(path, data_dir, filename=filename)
             except OSError as error:
                 logger.warning("Book %s: %s", book_id, error)
                 summary.failed += 1
