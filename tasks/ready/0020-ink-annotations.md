@@ -37,14 +37,19 @@ highlights.
        `opacity`, `width`, `layout` (plus `locator`, `file_sha256`, `client_data`,
        `client_created_at`) and rejects `style`, `note`, `title`; `highlight`,
        `note`, and `bookmark` reject `strokes`, `opacity`, `width`, `layout`.
-     - On `ink` create: require `locator` (§6 validation; `text.highlight` is not
-       required), `color` (non-empty string ≤ 32 chars), `strokes`, `width`, and
-       `layout`; default `opacity` to `0.35` when omitted.
+     - On `ink` create: require `locator` (§6 validation — MUST include `href`
+       **and** `locations.progression` in `[0, 1]`; reject missing/invalid
+       `locations.progression` on `ink` create or update with `422 invalid_locator`;
+       `locations.position` and `locations.totalProgression` are optional and
+       validated when present; `text.highlight` is not required), `color`
+       (non-empty string ≤ 32 chars), `strokes`, `width`, and `layout`; default
+       `opacity` to `0.35` when omitted.
      - Validate `strokes`: non-empty JSON array of strokes; each stroke is a flat
        array of even length ≥ 2 containing strict `int`s (reject `bool` and `float`)
        in `[0, 10000]`; total point count `sum(len(s) // 2)` in `1..4000`; compact
-       UTF-8 JSON byte length ≤ `65536` bytes (64 KiB). Reject empty `strokes`
-       (`[]`) — erasing the last stroke must delete the annotation.
+       UTF-8 JSON byte length ≤ `65536` bytes (64 KiB defensive cap; note the
+       largest valid 4000-point compact encoding is 56,001 bytes). Reject empty
+       `strokes` (`[]`) — erasing the last stroke must delete the annotation.
      - Validate `opacity`: finite number (reject `bool`, `NaN`, `Inf`) in `(0, 1]`.
      - Validate `width`: finite number (reject `bool`, `NaN`, `Inf`) in `(0, 0.25]`.
      - Validate `layout`: JSON object ≤ 1 KiB with exact keys `aspect_ratio`
@@ -66,10 +71,13 @@ highlights.
      - An update to an existing `ink` row is concurrent if **any** entry in
        `row.field_meta` has `rev > base_rev` and `device != device_id`.
      - When concurrent and any incoming field differs from the stored row, write
-       nothing and return `status: "conflict"` with `entity` and the differing
-       fields in `conflicts`.
-     - Non-concurrent updates (and REST `PATCH` without `If-Match`) write the
-       replacement fields together and update `field_meta` (`applied`, new `rev`).
+       nothing (no `rev` allocated, even for incoming fields untouched by the
+       other device or equal to the server) and return `status: "conflict"` with
+       the unchanged server `entity` and every differing incoming field in
+       `conflicts` (§7.3, §8).
+     - Non-concurrent updates (including same-device updates per §8 and REST
+       `PATCH` without `If-Match`) write the replacement fields together and
+       update `field_meta` (`applied`, new `rev`).
    - Deleting an `ink` annotation (`annotation/delete` or `DELETE /v1/annotations/{id}`),
      purging its book, or removing the user from a team produces a payload-free
      tombstone with `strokes`, `opacity`, `width`, `layout`, and all other payload
@@ -89,9 +97,11 @@ highlights.
    - Update `Kind` in `src/booksync/api/annotations.py` to accept `"ink"` for
      `GET /v1/books/{id}/annotations?kind=ink`.
    - `POST /v1/books/{id}/annotations`, `GET/PATCH/DELETE /v1/annotations/{id}`,
-     and `GET /v1/annotations` handle `ink` (`PATCH` applies whole-record
-     concurrency: LWW without `If-Match`, `409 precondition_failed` with stale
-     `If-Match`).
+     and `GET /v1/annotations` handle `ink`: `PATCH` runs through the shared §8
+     whole-record concurrency rule with `If-Match: "<rev>"` as `base_rev`
+     (omitted → LWW; stale `If-Match` after another device's edit with any
+     differing field → `409 precondition_failed` writing nothing; stale
+     `If-Match` from the same device succeeds under §8's same-device exemption).
    - Update `?format=markdown` export in `src/booksync/library/annotations.py` so
      `ink` renders cleanly (e.g., color, stroke count, and `locator['href']`)
      without errors.
@@ -103,16 +113,28 @@ highlights.
      (`0.35`), create with explicit `opacity`, list/filter `?kind=ink`, reading
      order via `total_progression`, `?format=markdown`, replace strokes (eraser),
      delete (tombstone).
-   - Validation tests: 4000-point acceptance vs. 4001-point rejection; 64 KiB
-     byte-cap acceptance vs. oversize rejection; coordinate bounds (`0`/`10000`
-     ok; `-1`, `10001`, float, bool, odd-length stroke, empty stroke, `strokes: []`
-     rejected); `opacity` and `width` bounds; `layout` bounds and unknown key →
-     `unknown_field`; disallowed cross-kind fields; immutable `kind`/`book_id`/
-     `client_created_at`; invalid anchor locator → `invalid_locator`.
-   - Whole-record conflict tests: concurrent edits on disjoint fields (`color` vs.
-     `strokes`) from two devices → entire second op returns `conflict` with
-     unchanged server `entity` (no partial write); REST `PATCH` stale `If-Match`
-     → `409 precondition_failed`; REST `PATCH` without `If-Match` → LWW;
+   - Validation tests: 4000-point maximum valid compact encoding (4000
+     singleton strokes of `[10000,10000]` = 56,001 bytes) accepted vs.
+     4001-point rejected; 64 KiB (`65536` bytes) defensive byte-cap rejection
+     via an oversized payload (e.g. >64 KiB malformed/oversized `strokes`) plus
+     an isolated unit test of the byte-limit validator; coordinate bounds
+     (`0`/`10000` ok; `-1`, `10001`, float, bool, odd-length stroke, empty
+     stroke, `strokes: []` rejected); `opacity` and `width` bounds; `layout`
+     bounds and unknown key → `unknown_field`; disallowed cross-kind fields;
+     immutable `kind`/`book_id`/`client_created_at`; `ink` anchor locator
+     validation (`href` + `locations.progression` accepted with/without
+     `position` and `totalProgression`; `href`-only locator missing
+     `locations.progression` rejected with `invalid_locator` on both REST and
+     push).
+   - Whole-record conflict tests: concurrent edits on disjoint fields (`color`
+     vs. `strokes`) and mixed-field ops (e.g. differing `color` + unchanged
+     `opacity`) from two devices → entire second op returns `conflict` with
+     unchanged server `entity`, unchanged `rev`, nothing written, and
+     `conflicts` listing only the differing field(s); REST `PATCH` with stale
+     `If-Match` from **another device** (including on a disjoint field) →
+     `409 precondition_failed` with unchanged server row; REST `PATCH` with
+     stale `If-Match` from the **same device** → `200 OK` (applies under §8's
+     same-device exemption); REST `PATCH` without `If-Match` → `200 OK` (LWW);
      `annotation/delete` wins over concurrent edit.
    - Tombstone tests: delete, book purge, and team leave null `strokes`, `opacity`,
      `width`, `layout` and emit payload-free tombstones; tombstone pruning cleans

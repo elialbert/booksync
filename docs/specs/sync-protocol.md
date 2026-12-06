@@ -247,14 +247,14 @@ Mutable kinds per annotation field:
 
 | Field | highlight | note | bookmark | ink |
 | --- | --- | --- | --- | --- |
-| `locator` | required (selection, with `text.highlight`) | required | required (position) | required (page-start anchor locator, §6) |
+| `locator` | required (selection, with `text.highlight`) | required | required (position) | required (page-start anchor locator with `href` and `locations.progression`, §6) |
 | `color` | open string ≤ 32 chars: named (`yellow`) or legacy hex (`#f0d25a`) | – | – | required on create; open string ≤ 32 chars reusing highlight palette names (`yellow`, etc.) or legacy hex |
 | `style` | optional open string ≤ 32 chars (e.g. `underline`) | – | – | – |
 | `note` | optional attached note, ≤ 64 KiB | required text, ≤ 64 KiB | – | – |
 | `title` | – | – | optional | – |
 | `strokes` | – | – | – | required; non-empty list of strokes (see below), ≤ 4000 points and ≤ 64 KiB compact JSON |
 | `opacity` | – | – | – | optional on create (default `0.35`); finite number in `(0, 1]` |
-| `width` | – | – | – | required on create; stroke width normalized to page content box width, finite number in `(0, 0.25]` |
+| `width` | – | – | – | required on create; stroke width normalized to authored page content box width, finite number in `(0, 0.25]` |
 | `layout` | – | – | – | required; layout fingerprint `{aspect_ratio, font_size, layout_id}`, ≤ 1 KiB |
 | `client_data` | opaque, ≤ 16 KiB | same | same | same |
 
@@ -265,21 +265,23 @@ stroke (Q22, §18). Multiple `ink` records may exist on the same page.
 - **`strokes`**: non-empty JSON array of strokes. Each stroke is a flat array
   of fixed-precision integers `[x0, y0, x1, y1, …]` of even length ≥ 2 (at
   least one `(x, y)` point), where each integer is in `[0, 10000]` representing
-  a coordinate normalized `0..1` to the page content box (`0` = top/left edge,
-  `10000` = bottom/right edge; booleans and floats are rejected). Total points
-  across all strokes (`sum(len(s) // 2)`) MUST be in `1..4000`, and the compact
-  UTF-8 JSON encoding of `strokes` MUST be ≤ 64 KiB (`65536` bytes) (Q23, §18).
-  Empty `strokes` (`[]`) is rejected: erasing the last stroke deletes the
-  record (tombstone) instead.
+  a coordinate normalized `0..1` to the authored page **content box** (the
+  reader's page content area excluding margins; `0` = top/left edge, `10000` =
+  bottom/right edge; booleans and floats are rejected). Total points across all
+  strokes (`sum(len(s) // 2)`) MUST be in `1..4000`, and the compact UTF-8 JSON
+  encoding of `strokes` MUST be ≤ 64 KiB (`65536` bytes) as a defensive cap
+  (the largest valid 4000-point compact encoding is 56,001 bytes: 4000
+  singleton strokes of `[10000,10000]`) (Q23, §18). Empty `strokes` (`[]`) is
+  rejected: erasing the last stroke deletes the record (tombstone) instead.
 - **`opacity`**: translucent ink alpha in `(0, 1]` (booleans and non-finite
   numbers rejected). Omitted on create defaults to `0.35`.
-- **`width`**: normalized stroke width relative to page content box width in
-  `(0, 0.25]` (e.g. `0.03` ≈ 3% of page width).
-- **`layout`**: layout fingerprint object recording the page geometry at draw
-  time so clients can detect reflow (Q24, §18). Exact allowed keys (unknown
-  keys rejected with `unknown_field`; compact JSON ≤ 1 KiB):
-  - `aspect_ratio`: finite number in `(0.1, 10.0)` — page content box
-    `width / height`.
+- **`width`**: normalized stroke width relative to the authored page content
+  box width in `(0, 0.25]` (e.g. `0.03` ≈ 3% of page content box width).
+- **`layout`**: layout fingerprint object recording the authored page geometry
+  so clients can detect reflow and preserve aspect ratio (Q24, §18). Exact
+  allowed keys (unknown keys rejected with `unknown_field`; compact JSON ≤ 1 KiB):
+  - `aspect_ratio`: finite number in `(0.1, 10.0)` — authored page content box
+    `width / height` (excluding margins).
   - `font_size`: finite number in `(0, 1000]` — reader base font size (points
     or scale percentage, consistent per `layout_id`).
   - `layout_id`: non-empty string ≤ 128 chars identifying the reader layout
@@ -376,18 +378,43 @@ platform-local hints. **Cross-device resume and re-anchoring use `href` +
 carry `text.highlight` and SHOULD carry `text.before`/`text.after`.
 
 **Ink anchor locators and reflow:** an `ink` annotation's `locator` is the
-Readium Locator of the **start of the page** on which the strokes were drawn
-(`href` required; `locations.progression`, `locations.totalProgression`, and
-`locations.position` SHOULD be populated; `text.highlight` is not required,
-though clients MAY include opening page text in `text.after` as a fallback).
-When displaying ink on the page containing `locator`, clients compare the
-record's `layout` fingerprint (`layout_id`, `aspect_ratio`, `font_size`) with
-the current page layout. On a match (same `layout_id` and `aspect_ratio` /
-`font_size` within a small tolerance, e.g. ±5%), normalized coordinates map
-directly to the page content box. On a **layout mismatch** (reflow from a
-different device viewport, font size, or reader layout), clients still render
-the ink at the anchor page **scaled to fit** the current page content box
-(best effort; Q24, §18) and MUST NOT drop the annotation.
+Readium Locator of the **start of the page** on which the strokes were drawn.
+It MUST carry `href` **and** `locations.progression` (finite number in `[0, 1]`;
+the server rejects `ink` locators missing `locations.progression` with
+`422 invalid_locator`). `locations.position` (when known) and
+`locations.totalProgression` SHOULD be populated; `text.highlight` is not
+required, though clients MAY include opening page text in `text.after` as an
+extra hint.
+
+- **Page resolution and fallback:** clients resolve the page in `href` whose
+  progression range contains `locations.progression` (using `locations.position`
+  to disambiguate when known). If `locations.progression` cannot be resolved to
+  an exact page (e.g. after reflow), fall back to `locations.position` within
+  `href` when present and resolvable, or else clamp/snap to the nearest valid
+  page in `href` (page 0 if out of range). If `href` does not exist in the
+  current rendition, clients MUST NOT drop the annotation; retain it in local
+  storage and surface it outside the page overlay (e.g. annotations list).
+- **Content box and reflow transform:** the **content box** is the reader's
+  page content area excluding page margins, with origin `(0, 0)` at top-left,
+  width `W_c > 0`, height `H_c > 0`, and aspect ratio `A_c = W_c / H_c`. Clients
+  render `ink` with an **aspect-preserving uniform scale centered in the current
+  content box** (Q24, §18):
+  - With authored aspect ratio `A_s = layout.aspect_ratio`, compute rendered
+    box dimensions `W_r = min(W_c, H_c * A_s)` and `H_r = W_r / A_s`, and
+    centering offsets `dx = (W_c - W_r) / 2`, `dy = (H_c - H_r) / 2`.
+  - Map each integer point `(x, y)` in `[0, 10000]` to
+    `px = dx + (x / 10000) * W_r`, `py = dy + (y / 10000) * H_r`, and scale the
+    stroke width by the same uniform factor: `stroke_px = width * W_r`.
+  - When `A_c == A_s`, this reduces directly to `W_r = W_c`, `H_r = H_c`,
+    `dx = dy = 0`, `stroke_px = width * W_c`. The `layout` fingerprint
+    (`layout_id`, `aspect_ratio`, `font_size`) serves as a reflow indicator
+    (note that equal `aspect_ratio` and `font_size` on different absolute
+    viewport sizes can still repaginate, so page resolution still relies on
+    `locator` and rendering always uses the transform above).
+  - **Eraser hit-testing:** evaluate hit-testing in the rendered content-box
+    coordinate space under the same `(dx, dy, W_r, H_r)` transform and rendered
+    stroke width `stroke_px` (or via its inverse transform), so erasing stays
+    accurate after rotation or reflow.
 
 Client-only envelope data (for example VReader's `VReaderLocator` fields or a
 DOM-range `anchorData`) goes in the entity's `client_data`, which the server
@@ -639,16 +666,29 @@ Response, one result per op, in order:
 | --- | --- | --- |
 | `applied` | Every field was written (or already had that value). | Record `rev`; clear the op. |
 | `merged` | Written, but the server combined at least one field with a concurrent change (section 8). `entity` is the result. | Replace local row with `entity`; clear op. |
-| `conflict` | Fields listed in `conflicts` were not written because another device changed them after `base_rev`; the op's other fields were written. `entity` is the current server row. | Annotations, books and book states: adopt `entity`, clear op; may surface it, and re-push with the new `base_rev` if the user insists. Positions: keep the local position and record an offer (§16.6). |
+| `conflict` | For books, book states, and `highlight`/`note`/`bookmark` annotations: fields listed in `conflicts` were not written because another device changed them after `base_rev`, while the op's other fields were written. **Exception — `ink` annotations (§8):** conflicts are whole-record; nothing in the op is written (no `rev` allocated), `entity` is the unchanged server record, and `conflicts` reports the differing incoming fields of the record. | Annotations, books and book states: adopt `entity`, clear op; may surface it, and re-push with the new `base_rev` if the user insists. Positions: keep the local position and record an offer (§16.6). |
 | `gone` | Target is tombstoned. | Delete locally; clear op. |
 | `rejected` | Invalid (`error` has a problem object). | Clear op; log. Never retry unchanged. |
 | `retry` | Temporarily impossible, e.g. `book_not_found` before upload. | Keep op; retry later. |
 
-**Multi-field ops** are decided field by field: non-conflicting fields are
-written even when others conflict. The op's status is its most severe
-outcome, `gone` > `conflict` > `merged` > `applied`. A rev is allocated only if
-at least one stored value changes; otherwise the result carries the row's
-current `rev` (as op `c1a2` above shows).
+**Multi-field ops** on books, book states, and `highlight`/`note`/`bookmark`
+annotations are decided field by field: non-conflicting fields are written even
+when others conflict. **Exception for `ink` annotations (§8):** updates are
+decided atomically for the whole record — if any field on the row was modified
+by another device after `base_rev` and any incoming field differs from the
+stored row, **no field is written** (even incoming fields untouched by the
+other device or already equal to the server), no `rev` is allocated, `entity`
+is the unchanged server record, and `conflicts` lists every differing incoming
+field. For example, if device A updated `strokes` on `ink` annotation `4c9a…`
+at rev `1050` (leaving `color: "yellow"`, `opacity: 0.35`) and device B pushes
+`base_rev: 1044` with `fields: {"color": "green", "opacity": 0.35}`, the server
+writes nothing and returns `status: "conflict"`, `rev: 1050`,
+`conflicts: [{"field": "color", "server": "yellow", "yours": "green"}]`, and
+the unchanged `entity` (unchanged `opacity` is omitted from `conflicts` and
+unwritten). Across all kinds, an op's status is its most severe outcome,
+`gone` > `conflict` > `merged` > `applied`, and a rev is allocated only if at
+least one stored value changes; otherwise the result carries the row's current
+`rev` (as op `c1a2` above shows).
 
 Rejected operations echo a valid `op_id` UUID in lowercase, even if another
 field failed validation. An invalid `op_id` is echoed as the original JSON
@@ -854,7 +894,7 @@ no teammate write rule because teammate rows are read-only.
 | Annotation create whose `(caller.user_id, id)` exists | Treated as an update with `base_rev` as given. | per field (whole-record for `ink`) |
 | Change to `kind`, `book_id` or `client_created_at` | Immutable. | `rejected` (`immutable_field`) |
 | **Annotation `locator`, `color`, `style`, `title`, `client_data`** (`highlight`/`note`/`bookmark`), concurrent | Server value kept. | `conflict` |
-| **Annotation `ink` update** (`locator`, `file_sha256`, `color`, `strokes`, `opacity`, `width`, `layout`, `client_data`) | **Whole-record atomic replacement — no stroke-level merge** (Q25, §18). Concurrency is evaluated across the whole record (concurrent if any `field_meta` entry on the row has `rev > base_rev` and `device != d`). Non-concurrent updates (and REST `PATCH` without `If-Match`) replace the supplied fields together and stamp all modified fields with the new `(rev, device)` (`applied`). If concurrent and any incoming field differs from the stored row, **no field is written**: the server keeps its whole record and returns `conflict` with `entity` and the differing fields in `conflicts` (preventing partial merges of strokes with another device's color/layout). Erasing strokes rewrites `strokes`; erasing the last stroke uses `annotation/delete` (tombstone). | `applied` / `conflict` |
+| **Annotation `ink` update** (`locator`, `file_sha256`, `color`, `strokes`, `opacity`, `width`, `layout`, `client_data`) | **Whole-record atomic replacement — no stroke-level merge** (Q25, §18). Concurrency is evaluated across the whole record (concurrent if any `field_meta` entry on the row has `rev > base_rev` and `device != d`; same-device writes remain exempt, including REST `PATCH` with `If-Match`, §11). Non-concurrent updates (including same-device writes and REST `PATCH` without `If-Match`) replace the supplied fields together and stamp all modified fields with the new `(rev, device)` (`applied`). If concurrent and any incoming field differs from the stored row, **no field is written**: the server keeps its whole record (no `rev` allocated) and returns `conflict` with the unchanged `entity` and every differing incoming field in `conflicts` (preventing partial merges of strokes with another device's color/layout; §7.3). Erasing strokes rewrites `strokes`; erasing the last stroke uses `annotation/delete` (tombstone). | `applied` / `conflict` |
 | **Annotation `note`**, concurrent, values differ | Never lose text. If either side is null or empty, keep the non-empty one (a concurrent clear never deletes text). Else if one contains the other, keep the longer. Else `server + "\n\n" + incoming`. Inputs are capped at 64 KiB, so a merged note is at most 128 KiB (Q1, §18). | `merged` |
 | **Annotation delete** | Scoped to `(caller.user_id, id)`. Always wins over concurrent edits. Tombstone gets a new `rev`. Deleting a tombstone: no-op. | `applied` |
 | Annotation delete, `(caller.user_id, id)` unknown | No-op, no tombstone (created and deleted locally before ever syncing, or ID belongs only to a teammate). | `applied` |
@@ -1040,7 +1080,7 @@ where noted in §3.1).
 | `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `kind` accepts `highlight`, `note`, `bookmark`, `ink`. `?format=markdown` exports (for `ink`, emits a brief summary with color, stroke count and location). Caller-only. |
 | `GET /v1/books/{id}/team/annotations?kind=&limit=&page_token=` | Read-only live annotations of eligible teammates on this book, tagged with `user_id`, in reading order `total_progression NULLS LAST, created_at, user_id, id`, using §11 pagination (scope `read`). `kind` accepts `highlight`, `note`, `bookmark`, `ink`. Omits users with `share_with_team = false` or `disabled_at` set. Incremental changes use `GET /v1/team/changes` (§7.4). |
 | `POST /v1/books/{id}/annotations` | Create a caller-owned annotation (`highlight`, `note`, `bookmark`, or `ink`); `id` optional (server generates). |
-| `GET/PATCH/DELETE /v1/annotations/{id}` | Read, edit, delete the caller's own annotation `(caller.user_id, id)` (including `ink`, where `PATCH` replaces the ink record atomically — LWW without `If-Match`, `409 precondition_failed` on stale `If-Match`); returns `404 not_found` for a teammate-only ID. |
+| `GET/PATCH/DELETE /v1/annotations/{id}` | Read, edit, delete the caller's own annotation `(caller.user_id, id)` (including `ink`, where `PATCH` runs through §8's whole-record concurrency rule via `If-Match` as `base_rev`: LWW without `If-Match`, `409 precondition_failed` writing nothing when another device edited any field after `base_rev` and any incoming field differs, and same-device writes exempt per §8); returns `404 not_found` for a teammate-only ID. |
 | `GET /v1/annotations?q=&limit=` | List or search the caller's own annotations across books in their tenant; when `q` is set, matches highlight text and notes. |
 
 **Account and team shapes:**
@@ -1426,8 +1466,8 @@ in.
 | Q21 | How does the web UI authenticate, and what may it do? | **A cookie-held `device` token, CSRF-protected, thin over the service layer (owner-may-flip).** See §20. |
 | Q22 | Granularity of `ink` annotations: one record per stroke, or one record per drawing session on a page? | **One record per drawing session on a page (a set of strokes)** (default, **owner-may-flip**; 2026-12-06). Keeps revision and tombstone volume small and matches page-level drawing/erasing; multiple `ink` records may exist on the same page (§5). |
 | Q23 | Ink stroke encoding, point/byte budgets, and default highlighter appearance? | **Flat arrays of fixed-precision integers `0..10000` (normalized `0..1` to the page content box), capped at 4000 points and 64 KiB compact JSON per record; `color` reuses highlight palette names, `opacity` defaults to `0.35`, `width` is normalized to page width in `(0, 0.25]`** (default, **owner-may-flip**; 2026-12-06; §5). |
-| Q24 | How do clients handle page reflow or viewport/font changes when rendering `ink`? | **Store a `layout` fingerprint (`aspect_ratio`, `font_size`, `layout_id`) alongside the page-start anchor `locator`; on mismatch, render at the anchor page scaled to fit the content box (best effort)** (default, **owner-may-flip**; 2026-12-06; §5, §6). |
-| Q25 | Conflict resolution for concurrent edits to an `ink` annotation? | **Whole-record atomic replacement — no stroke-level merge; concurrent push keeps the server row (`conflict` with `entity`, matching highlight scalar fields), REST without `If-Match` is LWW, and erasing strokes rewrites `strokes` or deletes the record (tombstone) when empty** (default, **owner-may-flip**; 2026-12-06; §7.3, §8, §11). |
+| Q24 | How do clients handle page reflow or viewport/font changes when rendering `ink`? | **Store a `layout` fingerprint (`aspect_ratio`, `font_size`, `layout_id`) alongside a page-start anchor `locator` requiring `href` + `locations.progression` (plus `position` when known); render with an exact aspect-preserving uniform scale centered in the content box (excluding margins), scaling stroke width by the same factor, with documented fallback resolution** (default, **owner-may-flip**; 2026-12-06; §5, §6). |
+| Q25 | Conflict resolution for concurrent edits to an `ink` annotation? | **Whole-record atomic replacement — no stroke-level merge; concurrent push writes nothing (`conflict` with unchanged `entity` and differing fields in `conflicts`, §7.3), REST `PATCH` follows §8's `If-Match`/`base_rev` rule including the same-device exemption (LWW without `If-Match`), and erasing strokes rewrites `strokes` or deletes the record (tombstone) when empty** (default, **owner-may-flip**; 2026-12-06; §7.3, §8, §11). |
 | Q26 | Web UI support for `ink` annotations? | **Out of scope for v1** (default, **owner-may-flip**; 2026-12-06). Web UI may render or list ink annotations in a later phase. |
 
 ## 19. Changes after review
@@ -1537,6 +1577,14 @@ strokes anchored to a page (owner feature request, 2026-12-06):
   ink tombstoning on delete, purge, and team leave.
 - **§18 Decisions:** recorded ink defaults (Q22–Q26) as `owner-may-flip`,
   including Web UI out of scope for v1.
+- **Review fixes (PR #24):** required `href` + `locations.progression` on `ink`
+  locators with fallback resolution (§5, §6); defined exact centered
+  aspect-preserving uniform reflow scaling, content box (excluding margins),
+  stroke-width scaling, and rendered-space eraser hit-testing (§5, §6); added
+  explicit §7.3 whole-record `ink` push conflict exception and mixed-field
+  example; aligned REST `If-Match` for `ink` with §8's same-device exemption
+  (§8, §11); noted 56,001-byte max valid 4000-point encoding under the 64 KiB
+  defensive cap (§5) and added iOS privacy-eviction/tenant-reconciliation tests.
 
 ## 20. Web UI
 
