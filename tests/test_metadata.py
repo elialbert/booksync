@@ -2,12 +2,27 @@ from decimal import Decimal
 from zipfile import ZIP_DEFLATED
 
 import pytest
-from epub_builders import OPF_PATH, SVG, gif, jpeg, opf, png, png_header, webp, xhtml
+from epub_builders import (
+    OPF_PATH,
+    SVG,
+    apng,
+    gif,
+    jpeg,
+    opf,
+    png,
+    png_header,
+    riff_chunk,
+    vp8l,
+    webp,
+    webp_file,
+    xhtml,
+)
 
 from booksync.epub import metadata as metadata_module
 from booksync.epub.metadata import (
     MAX_COVER_SIZE,
     EpubMetadata,
+    _number,
     extract_metadata,
     html_to_text,
     sniff_image,
@@ -375,14 +390,134 @@ def test_sniff_image_types():
     assert sniff_image(jpeg(640, 480)) == ("image/jpeg", 640, 480)
     assert sniff_image(gif()) == ("image/gif", 6, 7)
     assert sniff_image(webp(100, 200)) == ("image/webp", 100, 200)
-    lossless = b"RIFF\x00\x00\x00\x00WEBPVP8L\x00\x00\x00\x00\x2f" + (
-        (9 | (19 << 14)).to_bytes(4, "little")
-    )
+    lossless = webp_file(vp8l(10, 20))
     assert sniff_image(lossless) == ("image/webp", 10, 20)
-    lossy = (
-        b"RIFF\x00\x00\x00\x00WEBPVP8 \x00\x00\x00\x00\x00\x00\x00\x9d\x01\x2a"
-        + (30).to_bytes(2, "little")
-        + (40).to_bytes(2, "little")
+    lossy = webp_file(
+        riff_chunk(
+            b"VP8 ",
+            b"\x00\x00\x00\x9d\x01\x2a"
+            + (30).to_bytes(2, "little")
+            + (40).to_bytes(2, "little"),
+        )
     )
     assert sniff_image(lossy) == ("image/webp", 30, 40)
     assert sniff_image(b"") is None
+
+
+# Review fixes (PR #9): every frame counts, and numbers fit Postgres.
+
+
+def test_gif_frames_are_checked_not_just_the_logical_screen():
+    # The review's case: a 1x1 logical screen hiding a 10001x1 frame.
+    assert sniff_image(gif(1, 1, [(0, 0, 10_001, 1)])) is None
+    # Frames may not reach past the limits through their offsets either.
+    assert sniff_image(gif(10, 10, [(9_995, 0, 10, 10)])) is None
+    assert sniff_image(gif(10, 10, [(0, 0, 10, 10), (0, 0, 8_000, 8_000)])) is None
+    assert sniff_image(gif(10, 10, [(0, 0, 0, 10)])) is None
+    # Many in-bounds frames are fine; a frame past the screen grows the size.
+    assert sniff_image(gif(10, 10, [(0, 0, 10, 10), (2, 2, 5, 5)])) == (
+        "image/gif",
+        10,
+        10,
+    )
+    assert sniff_image(gif(10, 10, [(5, 0, 10, 20)])) == ("image/gif", 15, 20)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        gif(4, 4, []),  # no image at all
+        gif(4, 4, trailer=False),  # truncated before the trailer
+        gif(4, 4)[:-4],  # truncated inside the image data
+        gif(4, 4)[:-1] + b"\x00;",  # unknown block introducer
+        b"GIF89a\x04\x00\x04\x00\x80\x00\x00;",  # colour table missing
+    ],
+)
+def test_malformed_gifs_are_rejected(data):
+    assert sniff_image(data) is None
+
+
+def test_webp_animation_frames_are_checked():
+    assert sniff_image(webp(20, 20, [(0, 0, 20, 20), (10, 10, 10, 10)])) == (
+        "image/webp",
+        20,
+        20,
+    )
+    # Frames must lie inside the canvas, whatever their offset.
+    assert sniff_image(webp(20, 20, [(0, 0, 21, 20)])) is None
+    assert sniff_image(webp(20, 20, [(12, 0, 10, 10)])) is None
+    assert sniff_image(webp(1, 1, [(0, 0, 10_001, 1)])) is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        webp_file(riff_chunk(b"VP8X", b"\x00" * 10)),  # canvas but no image
+        # A still image whose bitstream is larger than the declared canvas.
+        webp_file(webp(2, 2)[12:30] + vp8l(10_001, 1)),
+        # An animation frame whose bitstream disagrees with its frame header.
+        webp(4, 4, [(0, 0, 4, 4)]).replace(vp8l(4, 4)[8:], vp8l(9_000, 9_000)[8:]),
+        webp(4, 4)[:-3],  # chunk runs past the end of the file
+        webp_file(riff_chunk(b"ABCD", b"")),  # no recognised image chunk
+    ],
+)
+def test_malformed_webps_are_rejected(data):
+    assert sniff_image(data) is None
+
+
+def test_apng_frames_are_checked():
+    assert sniff_image(apng(10, 10, [(0, 0, 10, 10), (5, 5, 5, 5)])) == (
+        "image/png",
+        10,
+        10,
+    )
+    assert sniff_image(apng(1, 1, [(0, 0, 10_001, 1)])) is None
+    assert sniff_image(apng(10, 10, [(6, 0, 5, 5)])) is None
+    assert sniff_image(apng(10, 10, [(0, 0, 0, 5)])) is None
+
+
+def test_malformed_pngs_are_rejected():
+    image = png(3, 3)
+    assert sniff_image(image[:-12]) is None  # no IEND
+    assert sniff_image(image[:-1] + b"\x00") is None  # bad IEND CRC
+    assert sniff_image(image + b"junk") is None  # data after IEND
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1e-20000", Decimal(0)),
+        ("2.5000000000000000000000000000000001", Decimal("2.5")),
+        ("0.0000004", Decimal(0)),
+        ("1.123456789", Decimal("1.123457")),
+        ("3", Decimal(3)),
+        ("100", Decimal(100)),
+        ("999999.9999999", None),  # rounds up to the bound
+        ("1e999999999", None),
+        ("1" * 100, None),
+        ("NaN", None),
+        ("-Infinity", None),
+        ("", None),
+    ],
+)
+def test_series_index_fits_postgres_numeric(value, expected):
+    result = _number(value)
+    assert result == expected
+    if result is not None:
+        # At most 6 fractional digits and never exponent notation.
+        assert -6 <= result.as_tuple().exponent <= 0
+        assert "E" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        '<meta name="calibre:series" content="S"/>'
+        '<meta name="calibre:series_index" content="1e-20000"/>',
+        '<meta property="belongs-to-collection" id="s">S</meta>'
+        '<meta refines="#s" property="group-position">1e-20000</meta>',
+    ],
+)
+def test_tiny_series_index_in_both_formats(tmp_path, epub_factory, metadata):
+    result = extract(tmp_path, epub_factory, opf("<dc:title>T</dc:title>" + metadata))
+    assert (result.series, result.series_index) == ("S", Decimal(0))

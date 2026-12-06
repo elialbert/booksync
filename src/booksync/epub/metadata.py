@@ -9,8 +9,9 @@ import logging
 import posixpath
 import re
 import struct
+import zlib
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -164,39 +165,195 @@ def _jpeg_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _webp_size(data: bytes) -> tuple[int, int] | None:
-    chunk = data[12:16]
-    if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
-        width, height = struct.unpack_from("<HH", data, 26)
+class _Malformed(ValueError):
+    pass
+
+
+def _extent(left: int, top: int, width: int, height: int) -> tuple[int, int]:
+    """The canvas a frame needs; every frame is checked, not just the first."""
+    if width <= 0 or height <= 0:
+        raise _Malformed("empty frame")
+    return left + width, top + height
+
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    """Walk every chunk (CRCs checked) and include APNG fcTL frames."""
+    position, size, ended = 8, None, False
+    while not ended:
+        if position + 12 > len(data):
+            raise _Malformed("truncated PNG")
+        length, kind = struct.unpack_from(">I4s", data, position)
+        body = data[position + 8 : position + 8 + length]
+        if len(body) != length or position + 12 + length > len(data):
+            raise _Malformed("truncated PNG chunk")
+        (crc,) = struct.unpack_from(">I", data, position + 8 + length)
+        if zlib.crc32(kind + body) != crc:
+            raise _Malformed("bad PNG CRC")
+        if size is None:
+            if kind != b"IHDR" or length != 13:
+                raise _Malformed("PNG must start with IHDR")
+            canvas = struct.unpack_from(">II", body)
+            size = _extent(0, 0, *canvas)
+        elif kind == b"fcTL":
+            if length != 26:
+                raise _Malformed("bad fcTL")
+            width, height, left, top = struct.unpack_from(">IIII", body, 4)
+            # APNG requires frames inside the canvas.
+            right, bottom = _extent(left, top, width, height)
+            if right > size[0] or bottom > size[1]:
+                raise _Malformed("APNG frame outside the canvas")
+        ended = kind == b"IEND"
+        position += 12 + length
+    if position != len(data):
+        raise _Malformed("data after IEND")
+    return size
+
+
+def _gif_size(data: bytes) -> tuple[int, int]:
+    """Walk every block; the size is the logical screen grown by every frame."""
+
+    def skip_sub_blocks(position: int) -> int:
+        while True:
+            if position >= len(data):
+                raise _Malformed("truncated GIF sub-blocks")
+            length = data[position]
+            position += 1 + length
+            if not length:
+                return position
+
+    width, height, packed = struct.unpack_from("<HHB", data, 6)
+    position = 13
+    if packed & 0x80:
+        position += 3 << ((packed & 7) + 1)
+    frames = 0
+    while True:
+        if position >= len(data):
+            raise _Malformed("truncated GIF")
+        block = data[position]
+        if block == 0x3B:  # trailer
+            break
+        if block == 0x21:  # extension: label, then sub-blocks
+            position = skip_sub_blocks(position + 2)
+        elif block == 0x2C:  # image descriptor
+            if position + 10 > len(data):
+                raise _Malformed("truncated image descriptor")
+            left, top, frame_width, frame_height, flags = struct.unpack_from(
+                "<HHHHB", data, position + 1
+            )
+            right, bottom = _extent(left, top, frame_width, frame_height)
+            width, height = max(width, right), max(height, bottom)
+            position += 10
+            if flags & 0x80:
+                position += 3 << ((flags & 7) + 1)
+            # One LZW minimum code size byte, then the image data sub-blocks.
+            position = skip_sub_blocks(position + 1)
+            frames += 1
+        else:
+            raise _Malformed("unknown GIF block")
+    if not frames:
+        raise _Malformed("GIF without an image")
+    return width, height
+
+
+def _riff_chunks(data: bytes, start: int, end: int) -> list[tuple[bytes, bytes]]:
+    chunks = []
+    while start < end:
+        if start + 8 > end:
+            raise _Malformed("truncated RIFF chunk header")
+        fourcc, length = struct.unpack_from("<4sI", data, start)
+        if start + 8 + length > end:
+            raise _Malformed("RIFF chunk runs past its container")
+        chunks.append((fourcc, data[start + 8 : start + 8 + length]))
+        start += 8 + length + (length & 1)
+    return chunks
+
+
+def _bitstream_size(fourcc: bytes, payload: bytes) -> tuple[int, int] | None:
+    """Dimensions of a VP8 or VP8L image chunk, or None for any other chunk."""
+    if fourcc == b"VP8 ":
+        if len(payload) < 10 or payload[3:6] != b"\x9d\x01\x2a":
+            raise _Malformed("bad VP8 header")
+        width, height = struct.unpack_from("<HH", payload, 6)
         return width & 0x3FFF, height & 0x3FFF
-    if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
-        bits = int.from_bytes(data[21:25], "little")
+    if fourcc == b"VP8L":
+        if len(payload) < 5 or payload[0] != 0x2F:
+            raise _Malformed("bad VP8L header")
+        bits = int.from_bytes(payload[1:5], "little")
         return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
-    if chunk == b"VP8X" and len(data) >= 30:
-        width = int.from_bytes(data[24:27], "little") + 1
-        height = int.from_bytes(data[27:30], "little") + 1
-        return width, height
     return None
 
 
-def sniff_image(data: bytes) -> tuple[str, int, int] | None:
-    """Media type and pixel size from magic bytes and headers, or None.
+def _webp_size(data: bytes) -> tuple[int, int]:
+    """Simple or extended WebP; every bitstream and ANMF frame is checked."""
+    (riff_size,) = struct.unpack_from("<I", data, 4)
+    if riff_size + 8 > len(data):
+        raise _Malformed("truncated WebP")
+    chunks = _riff_chunks(data, 12, 8 + riff_size)
+    if not chunks:
+        raise _Malformed("empty WebP")
+    fourcc, payload = chunks[0]
+    if fourcc != b"VP8X":
+        size = _bitstream_size(fourcc, payload)
+        if size is None:
+            raise _Malformed("no WebP image")
+        return _extent(0, 0, *size)
+    if len(payload) < 10:
+        raise _Malformed("bad VP8X")
+    canvas = _extent(
+        0,
+        0,
+        int.from_bytes(payload[4:7], "little") + 1,
+        int.from_bytes(payload[7:10], "little") + 1,
+    )
+    images = 0
+    for fourcc, payload in chunks[1:]:
+        if fourcc == b"ANMF":
+            if len(payload) < 16:
+                raise _Malformed("bad ANMF")
+            left = int.from_bytes(payload[0:3], "little") * 2
+            top = int.from_bytes(payload[3:6], "little") * 2
+            frame = (
+                int.from_bytes(payload[6:9], "little") + 1,
+                int.from_bytes(payload[9:12], "little") + 1,
+            )
+            expected = frame
+            inner = _riff_chunks(payload, 16, len(payload))
+            right, bottom = _extent(left, top, *frame)
+            if right > canvas[0] or bottom > canvas[1]:
+                raise _Malformed("WebP frame outside the canvas")
+        else:
+            expected, inner = canvas, [(fourcc, payload)]
+        for inner_fourcc, inner_payload in inner:
+            size = _bitstream_size(inner_fourcc, inner_payload)
+            if size is not None:
+                if size != expected:
+                    raise _Malformed("WebP bitstream size mismatch")
+                images += 1
+    if not images:
+        raise _Malformed("no WebP image")
+    return canvas
 
-    The declared manifest type is never trusted. Unparseable headers and
-    oversized dimensions (decompression bombs for the clients) are rejected.
+
+def sniff_image(data: bytes) -> tuple[str, int, int] | None:
+    """Media type and pixel size from magic bytes and image structure, or None.
+
+    The declared manifest type is never trusted. GIF, PNG (APNG) and WebP
+    are walked block by block so that no frame can be larger than what the
+    limits allow; malformed structure and oversized dimensions (decompression
+    bombs for the clients) are rejected.
     """
-    size: tuple[int, int] | None = None
-    if data[:3] == b"\xff\xd8\xff":
-        media_type, size = "image/jpeg", _jpeg_size(data)
-    elif data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
-        media_type = "image/png"
-        if len(data) >= 24:
-            size = struct.unpack_from(">II", data, 16)
-    elif data[:6] in {b"GIF87a", b"GIF89a"} and len(data) >= 10:
-        media_type, size = "image/gif", struct.unpack_from("<HH", data, 6)
-    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        media_type, size = "image/webp", _webp_size(data)
-    else:
+    try:
+        if data[:3] == b"\xff\xd8\xff":
+            media_type, size = "image/jpeg", _jpeg_size(data)
+        elif data[:8] == b"\x89PNG\r\n\x1a\n":
+            media_type, size = "image/png", _png_size(data)
+        elif data[:6] in {b"GIF87a", b"GIF89a"} and len(data) >= 13:
+            media_type, size = "image/gif", _gif_size(data)
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            media_type, size = "image/webp", _webp_size(data)
+        else:
+            return None
+    except (_Malformed, struct.error):
         return None
     if size is None:
         return None
@@ -422,14 +579,31 @@ def _identifier(scheme: str | None, value: str) -> tuple[str | None, str]:
     return None, value
 
 
+SERIES_INDEX_PLACES = Decimal("0.000001")
+
+
 def _number(value: str | None) -> Decimal | None:
+    """A series index Postgres numeric can store: |x| < 1e6, 6 decimal places.
+
+    Decimal accepts exponents (1e-20000) far beyond numeric's limits, so the
+    value is quantized rather than stored as written.
+    """
+    value = (value or "").strip()
+    if len(value) > 64:
+        return None
     try:
-        number = Decimal((value or "").strip())
-    except InvalidOperation:
+        number = Decimal(value)
+        if not number.is_finite() or abs(number) >= 1_000_000:
+            return None
+        number = number.quantize(SERIES_INDEX_PLACES)
+    except DecimalException:
         return None
-    if not number.is_finite() or abs(number) >= 1_000_000:
+    if abs(number) >= 1_000_000:
         return None
-    return number
+    # Strip trailing zeros without switching to exponent notation (1E+2).
+    if number == number.to_integral_value():
+        return number.quantize(Decimal(1))
+    return number.normalize()
 
 
 def _parse(archive: SafeZip, name: str, *, forbid_dtd: bool = False) -> Element | None:

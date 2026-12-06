@@ -38,15 +38,88 @@ def jpeg(width: int = 4, height: int = 5) -> bytes:
     return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
 
 
-def gif(width: int = 6, height: int = 7) -> bytes:
-    return b"GIF89a" + struct.pack("<HH", width, height) + b"\x00\x00\x00;"
+def gif(
+    width: int = 6,
+    height: int = 7,
+    frames: list[tuple[int, int, int, int]] | None = None,
+    *,
+    trailer: bool = True,
+) -> bytes:
+    """A structurally complete GIF: global colour table, extensions, frames.
+
+    `frames` are (left, top, width, height) image descriptors; by default one
+    frame covering the logical screen.
+    """
+    frames = [(0, 0, width, height)] if frames is None else frames
+    out = b"GIF89a" + struct.pack("<HHBBB", width, height, 0x80, 0, 0)
+    out += b"\x00\x00\x00\xff\xff\xff"  # 2-entry global colour table
+    # Application (looping) and comment extensions, skipped by the parser.
+    out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    out += b"\x21\xfe\x05hello\x00"
+    for left, top, frame_width, frame_height in frames:
+        out += b"\x21\xf9\x04\x00\x0a\x00\x00\x00"  # graphic control
+        out += b"\x2c" + struct.pack("<HHHHB", left, top, frame_width, frame_height, 0)
+        out += b"\x02\x02\x44\x01\x00"  # LZW code size, one sub-block, end
+    return out + (b";" if trailer else b"")
 
 
-def webp(width: int = 8, height: int = 9) -> bytes:
-    body = b"\x00\x00\x00\x00" + (width - 1).to_bytes(3, "little")
-    body += (height - 1).to_bytes(3, "little")
-    chunk = b"VP8X" + struct.pack("<I", len(body)) + body
-    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
+def riff_chunk(fourcc: bytes, payload: bytes) -> bytes:
+    pad = b"\x00" if len(payload) % 2 else b""
+    return fourcc + struct.pack("<I", len(payload)) + payload + pad
+
+
+def vp8l(width: int, height: int) -> bytes:
+    bits = (width - 1) | ((height - 1) << 14)
+    return riff_chunk(b"VP8L", b"\x2f" + bits.to_bytes(4, "little") + b"\x00")
+
+
+def webp_file(chunks: bytes) -> bytes:
+    return b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WEBP" + chunks
+
+
+def webp(
+    width: int = 8,
+    height: int = 9,
+    frames: list[tuple[int, int, int, int]] | None = None,
+) -> bytes:
+    """An extended (VP8X) WebP: one still image, or ANMF frames if given.
+
+    Frames are (x, y, width, height); x and y must be even.
+    """
+    flags = 0x02 if frames is not None else 0
+    header = bytes([flags, 0, 0, 0]) + (width - 1).to_bytes(3, "little")
+    header += (height - 1).to_bytes(3, "little")
+    chunks = riff_chunk(b"VP8X", header)
+    if frames is None:
+        return webp_file(chunks + vp8l(width, height))
+    chunks += riff_chunk(b"ANIM", b"\x00" * 6)
+    for x, y, frame_width, frame_height in frames:
+        payload = (x // 2).to_bytes(3, "little") + (y // 2).to_bytes(3, "little")
+        payload += (frame_width - 1).to_bytes(3, "little")
+        payload += (frame_height - 1).to_bytes(3, "little")
+        payload += b"\x64\x00\x00\x00" + vp8l(frame_width, frame_height)
+        chunks += riff_chunk(b"ANMF", payload)
+    return webp_file(chunks)
+
+
+def apng(width: int, height: int, frames: list[tuple[int, int, int, int]]) -> bytes:
+    """An animated PNG with fcTL frames (x, y, width, height)."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data)
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    still = png(width, height)
+    ihdr, rest = still[: 8 + 25], still[8 + 25 :]
+    controls = chunk(b"acTL", struct.pack(">II", len(frames), 0))
+    for sequence, (x, y, frame_width, frame_height) in enumerate(frames):
+        controls += chunk(
+            b"fcTL",
+            struct.pack(
+                ">IIIIIHHBB", sequence, frame_width, frame_height, x, y, 1, 1, 0, 0
+            ),
+        )
+    return ihdr + controls + rest
 
 
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'

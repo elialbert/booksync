@@ -216,3 +216,26 @@ def test_reextract_cli(client, db_engine, library_users, epub_factory, cli_env, 
     BlobStore(client.app.state.settings.data_dir).path(sha256).unlink()
     assert main(["books", "reextract"]) == 1
     assert "1 failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "series",
+    [
+        '<meta name="calibre:series" content="S"/>'
+        '<meta name="calibre:series_index" content="1e-20000"/>',
+        '<meta property="belongs-to-collection" id="s">S</meta>'
+        '<meta refines="#s" property="group-position">1e-20000</meta>',
+    ],
+)
+def test_extreme_series_index_still_uploads(
+    client, db_engine, library_users, epub_factory, series
+):
+    # Regression (PR #9 review): Postgres numeric allows at most 16383
+    # fractional digits, so this used to fail the insert.
+    response = post_book(
+        client,
+        library_users[0],
+        book_epub(epub_factory, metadata="<dc:title>T</dc:title>" + series),
+    )
+    assert response.status_code == 201
+    assert response.json()["book"]["series_index"] == 0.0
