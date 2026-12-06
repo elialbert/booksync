@@ -1,5 +1,6 @@
 import json
 import os
+import resource
 import shutil
 import signal
 import socket
@@ -102,7 +103,7 @@ def test_escaped_descendants_die_before_next_job(worker, tmp_path, mode):
     if not image:
         pytest.skip("Set BOOKSYNC_TEST_CONVERTER_IMAGE to test private PID namespace")
     script = textwrap.dedent(r"""
-        import json, os, pathlib, socket, subprocess, threading
+        import json, os, pathlib, resource, socket, subprocess, threading
         from booksync.config import Settings
         from booksync.converter import ConversionServer, _read_line
 
@@ -110,9 +111,13 @@ def test_escaped_descendants_die_before_next_job(worker, tmp_path, mode):
         os.environ['PATH'] = '/case:' + os.environ['PATH']
         # Match the host descendant test: test UID's host-wide thread count can
         # exceed RLIMIT_NPROC=128; Docker still enforces its own pids limit.
+        # Stay within the inherited hard limit on unprivileged runners.
+        hard_nproc = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+        nproc = (65536 if hard_nproc == resource.RLIM_INFINITY
+                 else min(65536, hard_nproc))
         real_popen = subprocess.Popen
         def spawn(command, **kwargs):
-            command = ['--nproc=65536' if x == '--nproc=128' else x for x in command]
+            command = [f'--nproc={nproc}' if x == '--nproc=128' else x for x in command]
             return real_popen(command, **kwargs)
         subprocess.Popen = spawn
         settings = Settings(convert_spool_dir='/case/spool',
@@ -266,12 +271,17 @@ def test_timeout_kills_process_group_and_reaps_parent(worker, monkeypatch):
     # RLIMIT_NPROC counts all threads of the host UID. The shared development
     # host can already exceed the worker's 128; only lift this limit for the
     # descendant-kill exercise. The separate limits test checks the real value.
+    # An unprivileged runner cannot raise the inherited hard limit.
+    hard_nproc = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+    nproc = 65536 if hard_nproc == resource.RLIM_INFINITY else min(65536, hard_nproc)
     real_popen = converter.subprocess.Popen
 
     def spawn(command, **kwargs):
         assert "--nproc=128" in command
         assert kwargs["start_new_session"] is True and "preexec_fn" not in kwargs
-        command = ["--nproc=65536" if arg == "--nproc=128" else arg for arg in command]
+        command = [
+            f"--nproc={nproc}" if arg == "--nproc=128" else arg for arg in command
+        ]
         return real_popen(command, **kwargs)
 
     monkeypatch.setattr(converter.subprocess, "Popen", spawn)
