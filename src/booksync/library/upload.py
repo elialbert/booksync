@@ -194,33 +194,74 @@ class UnsafePathError(ValueError):
     """Raised when a local import path is a symlink, non-regular, or escapes root."""
 
 
-def open_regular_file_nofollow(
-    source_path: Path, *, root: Path | None = None
-) -> BinaryIO:
-    """Open a regular file without following symlinks, enforcing `root` containment.
+def open_directory_nofollow(path: Path) -> int:
+    """Open `path` as a directory without following a symlink at `path` itself."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    try:
+        return os.open(path, os.O_RDONLY | o_directory | nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafePathError("symlink") from exc
+        if exc.errno == errno.ENOTDIR:
+            try:
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    raise UnsafePathError("symlink") from exc
+            except OSError:
+                pass
+        raise
 
-    When `root` is given, every component under `root` is opened via `dir_fd`
-    with `O_NOFOLLOW` so symlinks or path traversal cannot escape `root`,
-    even under concurrent filesystem changes.
+
+def open_regular_file_nofollow(
+    source_path: Path,
+    *,
+    root: Path | None = None,
+    root_fd: int | None = None,
+) -> BinaryIO:
+    """Open a regular file without following symlinks, enforcing root containment.
+
+    When `root_fd` is given, every component of `source_path` is resolved
+    relative to that already-pinned directory descriptor without re-resolving
+    any root path. When `root` is given without `root_fd`, `root` itself is
+    opened with `O_DIRECTORY | O_NOFOLLOW` and every component under it is
+    opened with `O_NOFOLLOW`. `O_NONBLOCK` prevents FIFOs from hanging before
+    `fstat` rejects non-regular files.
     """
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
     file_flags = os.O_RDONLY | nofollow | nonblock
 
-    if root is not None:
-        root_resolved = root.resolve()
-        try:
-            rel = source_path.relative_to(root)
-        except ValueError:
+    if root_fd is not None or root is not None:
+        if root_fd is not None:
+            if source_path.is_absolute():
+                if root is None:
+                    raise UnsafePathError("resolves outside import root")
+                try:
+                    rel = source_path.relative_to(root)
+                except ValueError as exc:
+                    raise UnsafePathError("resolves outside import root") from exc
+            else:
+                rel = source_path
+        else:
+            assert root is not None
             try:
-                rel = source_path.relative_to(root_resolved)
+                rel = source_path.relative_to(root)
             except ValueError as exc:
                 raise UnsafePathError("resolves outside import root") from exc
+
         parts = rel.parts
         if not parts or any(part in {"", ".", ".."} for part in parts):
             raise UnsafePathError("resolves outside import root")
-        cur_fd = os.open(root_resolved, os.O_RDONLY | o_directory)
+
+        if root_fd is not None:
+            cur_fd = root_fd
+            owns_cur = False
+        else:
+            assert root is not None
+            cur_fd = open_directory_nofollow(root)
+            owns_cur = True
+
         try:
             for part in parts[:-1]:
                 try:
@@ -239,8 +280,10 @@ def open_regular_file_nofollow(
                         except OSError:
                             pass
                     raise
-                os.close(cur_fd)
+                if owns_cur:
+                    os.close(cur_fd)
                 cur_fd = next_fd
+                owns_cur = True
             try:
                 file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
             except OSError as exc:
@@ -248,7 +291,8 @@ def open_regular_file_nofollow(
                     raise UnsafePathError("symlink") from exc
                 raise
         finally:
-            os.close(cur_fd)
+            if owns_cur:
+                os.close(cur_fd)
     else:
         try:
             file_fd = os.open(source_path, file_flags)
@@ -268,12 +312,12 @@ def open_regular_file_nofollow(
 
 
 def detect_book_format(
-    path: Path, *, root: Path | None = None
+    path: Path, *, root: Path | None = None, root_fd: int | None = None
 ) -> Literal["epub", "kindle"] | None:
     """Detect EPUB or Kindle bytes by magic header, matching the upload path."""
     source = (
-        open_regular_file_nofollow(path, root=root)
-        if root is not None
+        open_regular_file_nofollow(path, root=root, root_fd=root_fd)
+        if root is not None or root_fd is not None
         else path.open("rb")
     )
     with source:
@@ -293,6 +337,7 @@ def import_local_file(
     source_path: Path,
     filename: str | None = None,
     root: Path | None = None,
+    root_fd: int | None = None,
     device_id: UUID,
     user_id: UUID,
     converter: Converter | None = None,
@@ -301,7 +346,9 @@ def import_local_file(
     """Stream a local file through the exact same ingest path as HTTP uploads."""
     safe_name = safe_filename(filename if filename is not None else source_path.name)
     with IncomingBlob(store.data_dir, max_upload_bytes) as incoming:
-        with open_regular_file_nofollow(source_path, root=root) as source:
+        with open_regular_file_nofollow(
+            source_path, root=root, root_fd=root_fd
+        ) as source:
             while chunk := source.read(CHUNK_SIZE):
                 incoming.write(chunk)
         sha256 = incoming.finish()

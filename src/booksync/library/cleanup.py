@@ -249,14 +249,16 @@ def _author_matches_existing(
 def _is_raw_filename_title(
     raw_title: str, filename: str, parsed_authors: Sequence[dict]
 ) -> bool:
-    """Return True when a title matching the filename has clear raw-filename cues."""
+    """Return True when a title matching the filename has clear raw-filename cues.
+
+    Removable download-site junk (such as `(z-lib.org)`) or trailing years do
+    not by themselves justify splitting a valid embedded title on ` - ` or
+    ` by `. Only a literal filename with its extension or an unambiguous
+    `Last, First` parsed author justifies filename-style splitting.
+    """
     path = Path(filename)
     norm_title = _collapse(_nfc(raw_title)).casefold()
     if path.suffix and norm_title == _collapse(_nfc(path.name)).casefold():
-        return True
-    if _strip_junk(raw_title) != _nfc(raw_title):
-        return True
-    if _TRAILING_YEAR_PAREN_RE.search(_strip_junk(raw_title)):
         return True
     if any(author.get("sort_name") for author in parsed_authors):
         return True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 from decimal import Decimal
 from pathlib import Path
@@ -307,6 +308,51 @@ def test_clean_metadata_preserves_valid_titles_and_plain_stem_fallback() -> None
     )
     assert raw_ext_title.title == "Stand by Me"
     assert raw_ext_title.authors == [{"name": "Stephen King"}]
+
+    # Removing junk tokens from an embedded title must NOT trigger filename-style
+    # Title/Author splitting when there is no embedded author.
+    stand_by_me_zlib = clean_metadata(
+        EpubMetadata(title="Stand by Me (z-lib.org)", authors=[]),
+        filename="Stand by Me (z-lib.org).epub",
+    )
+    assert stand_by_me_zlib.title == "Stand by Me"
+    assert stand_by_me_zlib.authors == []
+
+    subtitle_zlib = clean_metadata(
+        EpubMetadata(title="Title - Subtitle (z-lib.org)", authors=[]),
+        filename="Title - Subtitle (z-lib.org).epub",
+    )
+    assert subtitle_zlib.title == "Title - Subtitle"
+    assert subtitle_zlib.authors == []
+
+    libgen_title = clean_metadata(
+        EpubMetadata(title="Stand by Me - libgen.li", authors=[]),
+        filename="Stand by Me - libgen.li.epub",
+    )
+    assert libgen_title.title == "Stand by Me"
+    assert libgen_title.authors == []
+
+    bracket_title = clean_metadata(
+        EpubMetadata(title="[] Stand by Me", authors=[]),
+        filename="[] Stand by Me.epub",
+    )
+    assert bracket_title.title == "Stand by Me"
+    assert bracket_title.authors == []
+
+    year_title = clean_metadata(
+        EpubMetadata(title="Stand by Me (1986)", authors=[]),
+        filename="Stand by Me (1986).epub",
+    )
+    assert year_title.title == "Stand by Me (1986)"
+    assert year_title.authors == []
+
+    # A junk-only embedded title becomes empty and still falls back to filename parsing.
+    junk_only_title = clean_metadata(
+        EpubMetadata(title="(z-lib.org)", authors=[]),
+        filename="Stephen King - Stand by Me.epub",
+    )
+    assert junk_only_title.title == "Stand by Me"
+    assert junk_only_title.authors == [{"name": "Stephen King"}]
 
 
 def test_dedupe_key_matches_real_world_duplicate_pairs() -> None:
@@ -795,6 +841,22 @@ def test_http_upload_preserves_valid_titles_matching_filename(
     assert r3.json()["book"]["title"] == "Title - Subtitle"
     assert r3.json()["book"]["authors"] == []
 
+    stand_by_me_zlib = epub_factory("Stand by Me (z-lib.org)")
+    r4 = client.post(
+        "/v1/books",
+        headers=user.headers,
+        files={
+            "file": (
+                "Stand by Me (z-lib.org).epub",
+                stand_by_me_zlib,
+                "application/epub+zip",
+            )
+        },
+    )
+    assert r4.status_code == 201, r4.text
+    assert r4.json()["book"]["title"] == "Stand by Me"
+    assert r4.json()["book"]["authors"] == []
+
 
 def test_missing_title_fallback_dedupes_against_library(
     client,
@@ -945,7 +1007,24 @@ def test_bulk_import_skips_symlinks_and_outside_paths(
         ).all()
         assert titles == ["Valid Inside"]
 
-    # Direct open/ingest protection rejects symlinks and paths outside root.
+    # Direct open/ingest protection rejects symlinks (including a symlinked root)
+    # and paths outside root.
+    symlink_root = tmp_path / "symlink_root"
+    symlink_root.symlink_to(outside_dir)
+    assert (
+        main(
+            [
+                "books",
+                "import",
+                str(symlink_root),
+                "--user",
+                "eli@example.com",
+            ]
+        )
+        == 1
+    )
+    assert "symlink" in capsys.readouterr().err
+
     store = BlobStore(cli_env)
     with Session(db_engine) as session:
         with pytest.raises(UnsafePathError):
@@ -974,25 +1053,41 @@ def test_bulk_import_skips_symlinks_and_outside_paths(
                 device_id=uuid4(),
                 user_id=user_id,
             )
+        with pytest.raises(UnsafePathError):
+            import_local_file(
+                session,
+                store,
+                source_path=symlink_root / "secret.epub",
+                root=symlink_root,
+                device_id=uuid4(),
+                user_id=user_id,
+            )
 
-    # TOCTOU: swapping a scanned file for a symlink before ingest is still blocked
-    # and reported as skipped without importing the external file.
+    # TOCTOU (pre-open): swapping a discovered file for a symlink or FIFO before
+    # snapshotting is blocked without hanging and never imports the external file.
     swap_dir = tmp_path / "toctou_root"
     swap_dir.mkdir()
     victim = swap_dir / "swapped.epub"
     victim.write_bytes(epub_factory("Swapped Candidate"))
+    fifo_victim = swap_dir / "fifo-swapped.epub"
+    fifo_victim.write_bytes(epub_factory("Fifo Candidate"))
+    static_fifo = swap_dir / "static-pipe.epub"
+    os.mkfifo(static_fifo)
     survivor = swap_dir / "survivor.epub"
     survivor.write_bytes(epub_factory("Survivor Book"))
 
-    real_import_local_file = bulk_import_module.import_local_file
+    real_snapshot_file = bulk_import_module._snapshot_file
 
-    def _swap_before_open(*args, **kwargs):
-        if kwargs.get("source_path") == victim and not victim.is_symlink():
+    def _swap_before_snapshot(rel_path: Path, **kwargs):
+        if rel_path == Path("swapped.epub") and not victim.is_symlink():
             victim.unlink()
             victim.symlink_to(secret_epub)
-        return real_import_local_file(*args, **kwargs)
+        elif rel_path == Path("fifo-swapped.epub") and fifo_victim.is_file():
+            fifo_victim.unlink()
+            os.mkfifo(fifo_victim)
+        return real_snapshot_file(rel_path, **kwargs)
 
-    monkeypatch.setattr(bulk_import_module, "import_local_file", _swap_before_open)
+    monkeypatch.setattr(bulk_import_module, "_snapshot_file", _swap_before_snapshot)
     toctou_report = tmp_path / "toctou-report.json"
     toctou_code = main(
         [
@@ -1011,12 +1106,148 @@ def test_bulk_import_skips_symlinks_and_outside_paths(
     toctou_by_path = {entry["path"]: entry for entry in toctou_data["files"]}
     assert toctou_by_path["swapped.epub"]["status"] == "skipped"
     assert toctou_by_path["swapped.epub"]["reason"] == "symlink"
+    assert toctou_by_path["fifo-swapped.epub"]["status"] == "skipped"
+    assert toctou_by_path["fifo-swapped.epub"]["reason"] == "not a regular file"
+    assert toctou_by_path["static-pipe.epub"]["status"] == "skipped"
+    assert toctou_by_path["static-pipe.epub"]["reason"] == "not a regular file"
     assert toctou_by_path["survivor.epub"]["status"] == "imported"
     with Session(db_engine) as session:
         titles = set(
             session.scalars(select(Book.title).where(Book.tenant_id == tenant_id)).all()
         )
         assert titles == {"Valid Inside", "Survivor Book"}
+
+
+def test_bulk_import_pins_root_fd_and_uses_single_open_snapshot(
+    db_engine: Engine,
+    epub_factory,
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with Session(db_engine) as session:
+        user = create_user(session, "eli@example.com", "password")
+        session.commit()
+        tenant_id = user.tenant_id
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_book = outside_dir / "a-book.epub"
+    outside_book.write_bytes(epub_factory("External Secret"))
+    (outside_dir / "b-fifo-after-detect.epub").write_bytes(
+        epub_factory("External Secret Two")
+    )
+
+    # 1. Replacing the import root with a symlink to `outside_dir` right after
+    #    the root fd is pinned cannot redirect scan or ingest outside the pinned dir.
+    #    And replacing a file with a symlink or FIFO *after* detection cannot
+    #    affect validate_epub, extract_metadata, or ingest because they all run
+    #    on the single-open snapshot.
+    pinned_root = tmp_path / "pinned_root"
+    pinned_root.mkdir()
+    moved_root = tmp_path / "pinned_root_moved"
+    (pinned_root / "a-book.epub").write_bytes(epub_factory("Original Inside"))
+    (pinned_root / "b-fifo-after-detect.epub").write_bytes(
+        epub_factory("Snapshotted Before Fifo")
+    )
+
+    real_walk = bulk_import_module._walk_dir_fd
+    real_detect = bulk_import_module.detect_book_format
+    real_validate = bulk_import_module.validate_epub
+    real_extract = bulk_import_module.extract_metadata
+    seen_scan_paths: list[Path] = []
+    root_swapped = False
+    detect_calls = 0
+
+    def _walk_and_swap_root(root_fd: int):
+        nonlocal root_swapped
+        entries = real_walk(root_fd)
+        if not root_swapped:
+            pinned_root.rename(moved_root)
+            pinned_root.symlink_to(outside_dir)
+            root_swapped = True
+        return entries
+
+    def _detect_and_swap_leaf(path: Path, **kwargs):
+        nonlocal detect_calls
+        seen_scan_paths.append(path)
+        result = real_detect(path, **kwargs)
+        detect_calls += 1
+        if detect_calls == 1:
+            # Swap `a-book.epub` to an external symlink AFTER it was snapshotted
+            # and detected; validate/extract/ingest must never reopen it.
+            target = moved_root / "a-book.epub"
+            target.unlink()
+            target.symlink_to(outside_book)
+        elif detect_calls == 2:
+            # Swap `b-fifo-after-detect.epub` to a FIFO AFTER detection;
+            # validate/extract/ingest must not hang or touch the original path.
+            target = moved_root / "b-fifo-after-detect.epub"
+            target.unlink()
+            os.mkfifo(target)
+        return result
+
+    def _record_validate(path: Path, filename: str) -> str:
+        seen_scan_paths.append(path)
+        return real_validate(path, filename)
+
+    def _record_extract(path: Path):
+        seen_scan_paths.append(path)
+        return real_extract(path)
+
+    monkeypatch.setattr(bulk_import_module, "_walk_dir_fd", _walk_and_swap_root)
+    monkeypatch.setattr(bulk_import_module, "detect_book_format", _detect_and_swap_leaf)
+    monkeypatch.setattr(bulk_import_module, "validate_epub", _record_validate)
+    monkeypatch.setattr(bulk_import_module, "extract_metadata", _record_extract)
+
+    report = tmp_path / "pinned-report.json"
+    code = main(
+        [
+            "books",
+            "import",
+            str(pinned_root),
+            "--user",
+            "eli@example.com",
+            "--report",
+            str(report),
+        ]
+    )
+    capsys.readouterr()
+    assert code == 0
+    assert root_swapped
+    assert detect_calls == 2
+    # Every scan step ran on a snapshot inside data_dir/tmp, never the original path.
+    assert seen_scan_paths
+    assert all(path.is_relative_to(cli_env / "tmp") for path in seen_scan_paths)
+    # Snapshot temp directory was cleaned up completely.
+    assert list((cli_env / "tmp").iterdir()) == []
+
+    with Session(db_engine) as session:
+        titles = set(
+            session.scalars(select(Book.title).where(Book.tenant_id == tenant_id)).all()
+        )
+        assert titles == {"Original Inside", "Snapshotted Before Fifo"}
+
+    # Snapshot creation enforces max_upload_bytes and leaves no temp file behind.
+    oversize_root = tmp_path / "oversize_root"
+    oversize_root.mkdir()
+    (oversize_root / "big.epub").write_bytes(epub_factory("Too Big"))
+    snap_tmp = tmp_path / "snap_tmp"
+    snap_tmp.mkdir()
+    root_fd = bulk_import_module.open_directory_nofollow(oversize_root)
+    try:
+        with pytest.raises(bulk_import_module.ApiError) as exc_info:
+            bulk_import_module._snapshot_file(
+                Path("big.epub"),
+                root_fd=root_fd,
+                snapshot_dir=snap_tmp,
+                max_upload_bytes=16,
+            )
+        assert exc_info.value.status == 413
+        assert list(snap_tmp.iterdir()) == []
+    finally:
+        os.close(root_fd)
 
 
 def test_bulk_import_per_file_errors_never_abort_batch(
@@ -1046,30 +1277,28 @@ def test_bulk_import_per_file_errors_never_abort_batch(
         epub_factory(overrides={OPF_PATH: bad_encoding_opf})
     )
     # 2. A file that triggers BadZipFile during scan.
-    bad_zip_trigger = import_dir / "bad-zip.epub"
-    bad_zip_trigger.write_bytes(epub_factory("Will Raise BadZipFile"))
+    (import_dir / "bad-zip.epub").write_bytes(epub_factory("Will Raise BadZipFile"))
     # 3. A file that passes scan but raises an unexpected error during import.
-    import_crash_trigger = import_dir / "import-crash.epub"
-    import_crash_trigger.write_bytes(epub_factory("Will Fail On Import"))
+    (import_dir / "import-crash.epub").write_bytes(epub_factory("Will Fail On Import"))
     # 4. A valid EPUB that must still be imported.
     (import_dir / "good.epub").write_bytes(epub_factory("Good Book"))
 
     real_validate = bulk_import_module.validate_epub
 
     def _validate_with_zip_error(path: Path, filename: str) -> str:
-        if path == bad_zip_trigger:
+        if filename == "bad-zip.epub":
             raise BadZipFile("corrupt zip header")
         return real_validate(path, filename)
 
-    real_import_local = bulk_import_module.import_local_file
+    real_import_book = bulk_import_module.import_book
 
     def _import_with_crash(*args, **kwargs):
-        if kwargs.get("source_path") == import_crash_trigger:
+        if kwargs.get("filename") == "import-crash.epub":
             raise RuntimeError("unexpected import failure")
-        return real_import_local(*args, **kwargs)
+        return real_import_book(*args, **kwargs)
 
     monkeypatch.setattr(bulk_import_module, "validate_epub", _validate_with_zip_error)
-    monkeypatch.setattr(bulk_import_module, "import_local_file", _import_with_crash)
+    monkeypatch.setattr(bulk_import_module, "import_book", _import_with_crash)
 
     report = tmp_path / "errors-report.json"
     code = main(
