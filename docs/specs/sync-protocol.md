@@ -41,7 +41,7 @@ Contents: [1 Principles](#1-principles) ·
 | Revisions | JSON integers (`rev`, `base_rev`, `head_rev`). |
 | Cursors / page tokens | Opaque strings. Clients store and echo them; never parse. |
 | Lists | `?limit=` (default 100, max 500) and `?page_token=`; responses carry `next_page_token` (null at end). |
-| Unknown request fields | Ignored (forward compatibility). Unknown response fields: clients MUST ignore. |
+| Unknown request fields | Ignored except sync operations and library/annotation REST write bodies (§7.3). Unknown response fields: clients MUST ignore. |
 | Content types | `application/json`; errors `application/problem+json`; books `application/epub+zip`. |
 | Client identification | Clients SHOULD send `Booksync-Client: <name>/<version> (sync <n>)`, e.g. `vreader-ios/0.4.0 (sync 1)`. |
 
@@ -183,7 +183,7 @@ revisions are unique and totally ordered across tables and users.
 | `positions` | PK `(user_id, book_id)`, `rev`, `locator jsonb`, `total_progression double`, `file_sha256`, `device_id`, `client_time`, `updated_at`, `deleted_at` | The current position. **Keyed by book, never by locator.** Index `(user_id, rev)`. |
 | `device_positions` | PK `(user_id, book_id, device_id)`, `locator jsonb`, `total_progression`, `file_sha256`, `client_time`, `received_at` | Last position each device reported, applied or not. Feeds the "furthest read / other device" UI. Not in the feed. |
 | `book_states` | PK `(user_id, book_id)`, `rev`, `favorite bool`, `field_meta jsonb`, `updated_at`, `deleted_at` | The user's own flags on a shared book; v1 has only `favorite`. Created on first write; no row = defaults. `deleted_at` set = tombstone (purge only). Index `(user_id, rev)`. |
-| `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all three kinds. `deleted_at` set = tombstone (payload columns nulled). Index `(user_id, rev)`, `(user_id, book_id)`. |
+| `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all three kinds. `deleted_at` set = tombstone (payload columns nulled). Index `(user_id, rev)`, `(user_id, book_id)`, `(book_id)` (cross-user purge). |
 | `applied_ops` | PK `(user_id, op_id)`, `payload_hash bytea`, `rev`, `result jsonb`, `created_at` | Push idempotency; decided outcomes only (§7.3). Pruned after 30 days. |
 | `book_text` | PK `(blob_sha256, seq)`, FK `blob_sha256 → blobs ON DELETE CASCADE`, `spine_index`, `href`, `char_start`, `text`, `tsv tsvector` | Search chunks, per blob. `tsv` is `to_tsvector('english', text)` (a stored generated column is fine). GIN index on `tsv`. |
 | `uploads` | `id uuid PK`, `user_id`, `sha256`, `size`, `offset`, `filename`, `expires_at`, `created_at` | Resumable uploads in progress; partial bytes in `<data_dir>/uploads/<id>`. |
@@ -208,7 +208,11 @@ Mutable kinds per annotation field:
 | `title` | – | – | optional |
 | `client_data` | opaque, ≤ 16 KiB | same | same |
 
-`kind` and `book_id` are immutable after creation (`rejected`, `immutable_field`).
+`kind`, `book_id` and `client_created_at` are immutable after creation
+(`rejected`, `immutable_field`); resubmitting the same value is allowed.
+Annotation titles and shared book short text (title, series, language, author
+names/sort names/roles, and individual tags) are limited to 1024 characters;
+shared book descriptions are limited to 64 KiB of UTF-8 text.
 
 ## 6. Locators
 
@@ -404,6 +408,10 @@ Op reference:
 | `book` | `update` | `id` | any of `title`, `authors`, `series`, `series_index`, `tags`, `removed`, `language`, `description` |
 | `book_state` | `update` | `book_id` or `book` | `favorite` |
 
+Unknown keys in an operation envelope, its `fields`, book reference or author
+objects are rejected with `unknown_field`, as are library/annotation REST write
+bodies (HTTP 422), while opaque Locator and `client_data` members remain lossless.
+
 Books are created only by upload (section 10). Any user may `book/update`
 any book in the library; positions, book states and annotations are always
 the caller's own. `base_rev` is the row `rev` the client last saw (0 if never).
@@ -483,7 +491,7 @@ own outbox orders them). No rule reads client clocks.
 | **Annotation create** (`id` unknown, `base_rev` 0) | Insert; `field_meta` set for every provided field. Two devices highlighting the same passage create two highlights; the server does not dedupe by locator. | `applied` |
 | Annotation `upsert`, `id` unknown, `base_rev` > 0 | The client saw this row once, so its tombstone was pruned. Never re-insert. | `gone` |
 | Annotation create whose `id` exists | Treated as an update with `base_rev` as given. | per field |
-| Change to `kind` or `book_id` | Immutable. | `rejected` (`immutable_field`) |
+| Change to `kind`, `book_id` or `client_created_at` | Immutable. | `rejected` (`immutable_field`) |
 | **Annotation `locator`, `color`, `style`, `title`, `client_data`**, concurrent | Server value kept. | `conflict` |
 | **Annotation `note`**, concurrent, values differ | Never lose text. If either side is null or empty, keep the non-empty one (a concurrent clear never deletes text). Else if one contains the other, keep the longer. Else `server + "\n\n" + incoming`. Inputs are capped at 64 KiB, so a merged note is at most 128 KiB (Q1, §18). | `merged` |
 | **Annotation delete** | Always wins over concurrent edits. Tombstone gets a new `rev`. Deleting a tombstone: no-op. | `applied` |

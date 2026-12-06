@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,8 @@ from booksync.models import Book, BookFile
 
 
 class Operation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     op_id: UUID
     type: str
     action: str
@@ -21,6 +23,24 @@ class Operation(BaseModel):
 
 def invalid_op(code: str = "validation_failed") -> ApiError:
     return ApiError(422, code, "Invalid operation", "Invalid sync operation")
+
+
+def reject_unknown(fields: dict, allowed) -> None:
+    unknown = fields.keys() - set(allowed)
+    if unknown:
+        raise ApiError(
+            422,
+            "unknown_field",
+            "Unknown field",
+            "Unknown operation or editable field",
+            errors=[{"path": key, "code": "unknown_field"} for key in sorted(unknown)],
+        )
+
+
+def validation_failure(error: ValidationError) -> ApiError:
+    if any(item["type"] == "extra_forbidden" for item in error.errors()):
+        return invalid_op("unknown_field")
+    return invalid_op()
 
 
 def resolve_book(session: Session, op: Operation) -> Book | None:

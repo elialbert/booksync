@@ -61,14 +61,34 @@ def send(client, reader, op, epoch=None):
 
 
 def test_stale_rest_remove_returns_current_row(client, readers, epub_factory):
-    reader = readers[0]
+    reader, _, other, _ = readers
     book = upload(client, reader, epub_factory)
     path = f"/v1/books/{book['id']}"
-    response = client.delete(path, headers={**reader.headers, "If-Match": '"0"'})
-    assert response.status_code == 409
-    assert response.json()["code"] == "precondition_failed"
-    assert response.json()["entity"]["id"] == book["id"]
-    assert response.json()["entity"]["rev"] == book["rev"]
+    assert (
+        client.patch(
+            path, headers=other.headers, json={"title": "Other edit"}
+        ).status_code
+        == 200
+    )
+    # Unrelated metadata changes do not conflict with removal, like PATCH.
+    response = client.delete(path, headers={**reader.headers, "If-Match": '"1"'})
+    assert response.status_code == 204
+    removed = client.get(path, headers=reader.headers).json()
+    # Removing an already-removed book is a no-op even with an old baseline.
+    assert (
+        client.delete(path, headers={**other.headers, "If-Match": '"0"'}).status_code
+        == 204
+    )
+    assert client.get(path, headers=reader.headers).json() == removed
+    restored = client.patch(path, headers=other.headers, json={"removed": False}).json()
+    for method, kwargs in (
+        (client.delete, {}),
+        (client.patch, {"json": {"removed": True}}),
+    ):
+        response = method(path, headers={**reader.headers, "If-Match": '"1"'}, **kwargs)
+        assert response.status_code == 409
+        assert response.json()["code"] == "precondition_failed"
+        assert response.json()["entity"] == restored
     assert client.get(path, headers=reader.headers).json()["removed"] is False
 
 
@@ -403,9 +423,7 @@ def test_annotation_rejected_fields_are_atomic(
     book = upload(client, reader, epub_factory)
     op = highlight(book)
     initial = send(client, reader, op)
-    rejected = send(
-        client, reader, edit(book, {**fields, "client_created_at": None}, id=op["id"])
-    )
+    rejected = send(client, reader, edit(book, fields, id=op["id"]))
     assert rejected["status"] == "rejected" and rejected["error"]["code"] == code
     row = client.get(f"/v1/annotations/{op['id']}", headers=reader.headers).json()
     assert row["rev"] == initial["rev"]
@@ -451,7 +469,6 @@ def test_annotation_order_pagination_kind_markdown_and_search(
                 "kind": "bookmark",
                 "title": "Marker",
                 "locator": locator,
-                "unknown_future_field": {"whatever": 1},
             },
         )
         assert response.status_code == 201, response.text
@@ -636,9 +653,7 @@ def test_invalid_if_match_rejected_without_writes(
     assert current["rev"] == book["rev"] and current["removed"] is False
 
 
-def test_numeric_and_timestamp_conflicts_are_json_serializable(
-    client, readers, epub_factory
-):
+def test_numeric_conflicts_are_json_serializable(client, readers, epub_factory):
     phone, tablet = readers[:2]
     book = upload(client, phone, epub_factory)
     initial = edit(book, {"series_index": 1.5}, kind="book", action="update")
@@ -650,16 +665,3 @@ def test_numeric_and_timestamp_conflicts_are_json_serializable(
     assert conflict["conflicts"] == [
         {"field": "series_index", "server": 1.5, "yours": 2.5}
     ]
-    op = highlight(book)
-    assert send(client, phone, op)["status"] == "applied"
-    timestamp = edit(book, {"client_created_at": "2026-12-05T02:03:04Z"}, id=op["id"])
-    conflict = send(client, tablet, timestamp)
-    assert conflict["status"] == "conflict"
-    assert conflict["conflicts"] == [
-        {
-            "field": "client_created_at",
-            "server": "2026-12-05T01:02:03Z",
-            "yours": "2026-12-05T02:03:04Z",
-        }
-    ]
-    assert send(client, tablet, timestamp)["replayed"] is True

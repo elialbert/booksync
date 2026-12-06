@@ -62,7 +62,7 @@ def create_endpoint(
 def search_endpoint(
     principal: Read,
     session: Db,
-    q: Annotated[str | None, Query(max_length=1024)] = None,
+    q: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
     limit: Limit = 100,
     page_token: PageToken = None,
 ) -> dict:

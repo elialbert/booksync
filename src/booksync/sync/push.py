@@ -17,9 +17,15 @@ from booksync.models import (
     SyncState,
 )
 from booksync.sync.cursors import expired
-from booksync.sync.edits import apply_edit
+from booksync.sync.edits import AnnotationFields, BookFields, StateFields, apply_edit
 from booksync.sync.locators import validate_locator
-from booksync.sync.operations import Operation, invalid_op, resolve_book
+from booksync.sync.operations import (
+    Operation,
+    invalid_op,
+    reject_unknown,
+    resolve_book,
+    validation_failure,
+)
 from booksync.sync.positions import position_entity
 from booksync.sync.revisions import lock_sync_state
 from booksync.sync.rules import position_status
@@ -27,7 +33,7 @@ from booksync.sync.writes import write_fields
 
 
 class PositionFields(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
     locator: object
     file_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     client_time: AwareDatetime | None = None
@@ -128,6 +134,18 @@ def apply_position(
 def apply_operation(
     session: Session, user_id: UUID, device_id: UUID, op: Operation
 ) -> dict:
+    field_schemas = {
+        ("position", "set"): PositionFields.model_fields,
+        ("annotation", "upsert"): AnnotationFields.model_fields,
+        ("annotation", "delete"): (),
+        ("book", "update"): BookFields.model_fields,
+        ("book_state", "update"): StateFields.model_fields,
+    }
+    if (op.type, op.action) not in field_schemas:
+        raise invalid_op()
+    reject_unknown(op.fields, field_schemas[(op.type, op.action)])
+    if op.book is not None:
+        reject_unknown(op.book, {"sha256"})
     if op.type == "position":
         return apply_position(session, user_id, device_id, op)
     return apply_edit(session, user_id, device_id, op)
@@ -175,7 +193,9 @@ def push_ops(
                             )
                         )
                 session.flush()
-        except (ValidationError, ValueError, UnicodeError, DataError):
+        except ValidationError as exc:
+            result = op_error(op_id, "rejected", validation_failure(exc))
+        except (ValueError, UnicodeError, DataError):
             result = op_error(op_id, "rejected", invalid_op())
         except ApiError as exc:
             result = op_error(

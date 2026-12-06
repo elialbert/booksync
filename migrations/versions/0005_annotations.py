@@ -79,6 +79,7 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("user_id", "id", name=op.f("pk_annotations")),
     )
+    op.create_index("ix_annotations_book_id", "annotations", ["book_id"], unique=False)
     op.create_index(
         "ix_annotations_user_id_book_id",
         "annotations",
@@ -125,4 +126,5 @@ def downgrade() -> None:
     op.drop_table("book_states")
     op.drop_index("ix_annotations_user_id_rev", table_name="annotations")
     op.drop_index("ix_annotations_user_id_book_id", table_name="annotations")
+    op.drop_index("ix_annotations_book_id", table_name="annotations")
     op.drop_table("annotations")

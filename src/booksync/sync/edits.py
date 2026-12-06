@@ -3,11 +3,19 @@
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
-from pydantic import AwareDatetime, BaseModel, Field, StrictBool, TypeAdapter
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    TypeAdapter,
+)
 from sqlalchemy.orm import Session
 
 from booksync.library.serialize import _time
@@ -19,12 +27,27 @@ from booksync.sync.entities import (
     book_state_entity,
 )
 from booksync.sync.locators import validate_locator
-from booksync.sync.operations import Operation, invalid_op, resolve_book
+from booksync.sync.operations import Operation, invalid_op, reject_unknown, resolve_book
 from booksync.sync.rules import annotation_status, merge_fields
 from booksync.sync.writes import write_fields
 
+SHORT_TEXT_LIMIT = 1024
+LONG_TEXT_LIMIT = 64 * 1024
+ShortText = Annotated[str, Field(max_length=SHORT_TEXT_LIMIT)]
+
+
+def bounded_long_text(value: str) -> str:
+    if len(value.encode()) > LONG_TEXT_LIMIT:
+        raise ValueError("Text exceeds 64 KiB")
+    return value
+
+
+LongText = Annotated[str, AfterValidator(bounded_long_text)]
+
 
 class AnnotationFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     kind: Literal["highlight", "note", "bookmark"] | None = None
     book_id: UUID | None = None
     locator: dict | None = None
@@ -32,35 +55,40 @@ class AnnotationFields(BaseModel):
     color: str | None = Field(default=None, max_length=32)
     style: str | None = Field(default=None, max_length=32)
     note: str | None = None
-    title: str | None = None
+    title: ShortText | None = None
     client_data: dict | None = None
     client_created_at: AwareDatetime | None = None
 
 
 class Author(BaseModel):
-    name: str
-    sort_name: str | None = None
-    role: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    name: ShortText
+    sort_name: ShortText | None = None
+    role: ShortText | None = None
 
 
 class BookFields(BaseModel):
-    title: str = Field(min_length=1)
+    title: ShortText = Field(min_length=1)
     authors: list[Author]
-    series: str | None
+    series: ShortText | None
     series_index: Decimal | None = Field(allow_inf_nan=False)
-    tags: list[str]
+    tags: list[ShortText]
     removed: StrictBool
-    language: str | None
-    description: str | None
+    language: ShortText | None
+    description: LongText | None
 
 
 class StateFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     favorite: StrictBool
 
 
 def validated_patch(model: type[BaseModel], fields: dict) -> dict:
     # Book fields are required in the schema but optional in a partial update.
     # Validate only supplied known fields, using Pydantic's field adapters.
+    reject_unknown(fields, model.model_fields)
     result = {}
     for key, info in model.model_fields.items():
         if key in fields:
@@ -141,11 +169,15 @@ def annotation_patch(op: Operation, row: Annotation | None) -> dict:
             and fields["kind"] != row.kind
             or "book_id" in fields
             and fields["book_id"] != row.book_id
+            or "client_created_at" in fields
+            and fields["client_created_at"] != row.client_created_at
             or op.book_id is not None
             and op.book_id != row.book_id
         ):
             raise invalid_op("immutable_field")
     fields.pop("book_id", None)
+    if row is not None:
+        fields.pop("client_created_at", None)
     kind = row.kind if row else fields.get("kind")
     allowed = {
         "highlight": {"color", "style", "note"},

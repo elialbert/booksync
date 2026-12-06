@@ -21,7 +21,9 @@ def annotation_entity(row: Annotation) -> dict:
     if row.deleted_at is None:
         data.update({field: getattr(row, field) for field in ANNOTATION_FIELDS})
         data.update(
-            created_device_id=str(row.created_device_id),
+            created_device_id=str(row.created_device_id)
+            if row.created_device_id
+            else None,
             created_at=_time(row.created_at),
             updated_at=_time(row.updated_at),
             client_created_at=_time(row.client_created_at)

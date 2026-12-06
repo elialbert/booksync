@@ -8,7 +8,7 @@ from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from booksync.errors import ApiError
-from booksync.sync.operations import Operation, invalid_op
+from booksync.sync.operations import Operation, invalid_op, validation_failure
 from booksync.sync.push import apply_operation
 
 
@@ -42,7 +42,10 @@ def rest_write(
     try:
         op = Operation(op_id=uuid4(), base_rev=base_rev, **operation)
         result = apply_operation(session, user_id, device_id, op)
-    except (ValidationError, ValueError, UnicodeError, DataError) as exc:
+    except ValidationError as exc:
+        session.rollback()
+        raise validation_failure(exc) from exc
+    except (ValueError, UnicodeError, DataError) as exc:
         session.rollback()
         raise invalid_op() from exc
     if result["status"] == "conflict":

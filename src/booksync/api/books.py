@@ -73,7 +73,7 @@ async def upload_endpoint(
 def list_endpoint(
     principal: Read,
     session: Db,
-    q: Annotated[str | None, Query(max_length=1024)] = None,
+    q: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
     tag: str | None = None,
     removed: bool = False,
     sort: Literal["title", "added", "recent"] = "title",
@@ -127,7 +127,6 @@ def delete_endpoint(
         principal.device.id,
         {"removed": True},
         if_match,
-        remove=True,
     )
 
 

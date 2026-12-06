@@ -71,6 +71,7 @@ class Annotation(Base):
         ForeignKeyConstraint(
             ["created_device_id", "user_id"], ["devices.id", "devices.user_id"]
         ),
+        Index("ix_annotations_book_id", "book_id"),
         Index("ix_annotations_user_id_rev", "user_id", "rev"),
         Index("ix_annotations_user_id_book_id", "user_id", "book_id"),
     )

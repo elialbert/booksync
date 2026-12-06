@@ -6,7 +6,7 @@ from booksync.library.books import get_book
 from booksync.library.serialize import rest_book
 from booksync.models import Book, BookState
 from booksync.sync.positions import current_position
-from booksync.sync.rest import base_revision, precondition_failed, rest_write
+from booksync.sync.rest import base_revision, rest_write
 from booksync.sync.revisions import lock_sync_state
 
 
@@ -26,15 +26,11 @@ def edit_book(
     device_id: UUID,
     fields: dict,
     if_match: str | None,
-    *,
-    remove: bool = False,
 ) -> dict:
     lock_sync_state(session)
     book = get_book(session, book_id)
     current = book_detail(session, book, user_id)
     base = base_revision(if_match, book.rev)
-    if remove and if_match is not None and base != book.rev:
-        raise precondition_failed(current)
     metadata = {key: value for key, value in fields.items() if key != "favorite"}
     rest_write(
         session,

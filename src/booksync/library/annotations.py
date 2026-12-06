@@ -1,4 +1,5 @@
 from datetime import datetime
+from string import punctuation
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select, tuple_
@@ -73,7 +74,19 @@ def create_annotation(
             422, "validation_failed", "Invalid id", "Invalid annotation id"
         ) from exc
     return edit_annotation(
-        session, user_id, device_id, annotation_id, fields, if_match, book_id=book_id
+        session,
+        user_id,
+        device_id,
+        annotation_id,
+        {key: value for key, value in fields.items() if key != "id"},
+        if_match,
+        book_id=book_id,
+    )
+
+
+def markdown_title(title: str) -> str:
+    return "".join(
+        "\\" + char if char in punctuation else char for char in " ".join(title.split())
     )
 
 
@@ -138,11 +151,11 @@ def list_annotations(
     statement = statement.order_by(progression, Annotation.created_at, Annotation.id)
     rows = list(session.scalars(statement if markdown else statement.limit(limit + 1)))
     if markdown:
-        blocks = [f"# {book.title}"] if book else []
+        blocks = [f"# {markdown_title(book.title)}"] if book else []
         for row in rows:
             quote = row.locator.get("text", {}).get("highlight")
             blocks.append(
-                f"## {row.title or row.kind.title()}\n\n"
+                f"## {markdown_title(row.title or row.kind.title())}\n\n"
                 + "\n\n".join(
                     part
                     for part in (
