@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from booksync.config import Settings
 from booksync.models import Upload
+from booksync.search.indexer import index_pending
 from booksync.storage import upload_path
 from booksync.sync.prune import prune
 
@@ -83,6 +84,14 @@ async def lifespan(
         async def daily_prune() -> None:
             await run_in_threadpool(prune_sync)
 
+        def index_sync() -> None:
+            with Session(engine) as session:
+                index_pending(session, settings)
+
+        async def index_books() -> None:
+            await run_in_threadpool(index_sync)
+
+        registry["search-index"] = Job("search-index", 5, index_books)
         registry["sync-prune"] = Job("sync-prune", 24 * 60 * 60, daily_prune)
 
         async def expire_uploads_job() -> None:

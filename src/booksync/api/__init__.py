@@ -4,6 +4,7 @@ from booksync.api.annotations import router as annotations_router
 from booksync.api.auth import router as auth_router
 from booksync.api.books import router as books_router
 from booksync.api.credentials import router as credentials_router
+from booksync.api.search import router as search_router
 from booksync.api.server import router as server_router
 from booksync.api.sync import router as sync_router
 from booksync.api.uploads import router as uploads_router
@@ -39,6 +40,7 @@ router = APIRouter(
     },
 )
 router.include_router(server_router)
+router.include_router(search_router)
 router.include_router(auth_router)
 router.include_router(credentials_router)
 router.include_router(books_router)
