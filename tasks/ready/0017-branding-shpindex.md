@@ -38,7 +38,7 @@ vreader task 0017 reuses for the app icon.
    - **What it is:** Shpindex (formerly booksync) is a small self-hosted sync
      server for ebooks, reading positions, highlights and notes.
    - **Paired with Shpindle:** the iOS reader at
-     github.com/elialbert/vreader (Eli's fork of VReader). Why they go
+     github.com/elialbert/shpindle (Eli's fork of VReader). Why they go
      together: your books and reading state live on a server you run, with no
      vendor account and no telemetry; positions follow you between devices,
      and a household can share a library. Upstream VReader has no self-hosted
@@ -54,8 +54,9 @@ vreader task 0017 reuses for the app icon.
 
 Do **not** rename the wire-level or deploy-level identifiers. The
 `booksync` Python package and import path, the `Booksync-Client` header,
-`BOOKSYNC_*` env vars, Docker image and service names, the DB name and the
-repo name all stay. Renaming them breaks existing deploys and clients for no
+`BOOKSYNC_*` env vars, Docker image and service names, and the DB name all stay.
+(The GitHub repo itself was renamed to elialbert/shpindex on 2026-12-06;
+update any README/doc links that point at github.com/elialbert/booksync.) Renaming them breaks existing deploys and clients for no
 user-visible gain. You may add a one-line note in the README that the code
 still says `booksync` internally.
 
