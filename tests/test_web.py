@@ -130,7 +130,7 @@ def test_login_branding_and_favicons_without_database() -> None:
         assert ">Shpindex</strong>" in response.text
         assert '<img src="/web/static/shpindex.svg"' in response.text
         for path, media_type in (
-            ("/web/static/shpindex.svg", "image/svg+xml"),
+            ("/web/static/shpindex-small.svg", "image/svg+xml"),
             ("/web/static/shpindex-32.png", "image/png"),
         ):
             assert f'href="{path}"' in response.text

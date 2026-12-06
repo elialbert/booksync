@@ -3,5 +3,5 @@
   <path d="M64 112V24a8 8 0 0 1 8-8" fill="none" stroke="#20374b" stroke-width="8" stroke-linecap="round"/>
   <ellipse cx="64" cy="88" rx="32" ry="10" fill="#20374b"/>
   <path d="M60 36h8l20 40q4 8-24 8t-24-8Z" fill="#397d86"/>
-  <path d="m56 48 18 8m-25 4 32 10m-38 4 35 8" fill="none" stroke="#e8f0f4" stroke-width="3" stroke-linecap="round"/>
+  <path d="m56 48 18 8m-25 4 32 10m-38 4 27 6" fill="none" stroke="#e8f0f4" stroke-width="3" stroke-linecap="round"/>
 </svg>
