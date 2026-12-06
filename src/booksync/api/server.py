@@ -3,6 +3,8 @@ from importlib.metadata import version
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
+from booksync.sync import MIN_SYNC_PROTOCOL
+
 router = APIRouter()
 
 
@@ -18,7 +20,7 @@ class ServerInfo(BaseModel):
     version: str
     api_versions: list[str] = Field(default_factory=lambda: ["v1"])
     sync_protocol: int = 1
-    min_sync_protocol: int = 1
+    min_sync_protocol: int = MIN_SYNC_PROTOCOL
     limits: ServerLimits
     features: list[str] = Field(default_factory=list)
 
@@ -30,7 +32,7 @@ class ServerInfo(BaseModel):
                     "version": "0.1.0",
                     "api_versions": ["v1"],
                     "sync_protocol": 1,
-                    "min_sync_protocol": 1,
+                    "min_sync_protocol": MIN_SYNC_PROTOCOL,
                     "limits": {
                         "max_upload_mb": 200,
                         "push_max_ops": 500,

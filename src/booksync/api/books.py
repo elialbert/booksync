@@ -13,6 +13,7 @@ from booksync.library.download import download_book
 from booksync.library.serialize import rest_book
 from booksync.library.upload import import_book, receive_upload
 from booksync.storage import BlobStore, IncomingBlob
+from booksync.sync.positions import book_positions, current_position
 
 router = APIRouter(prefix="/books", tags=["books"])
 Read = Annotated[Principal, Depends(require_scope("read"))]
@@ -75,12 +76,13 @@ def list_endpoint(
     q: Annotated[str | None, Query(max_length=1024)] = None,
     tag: str | None = None,
     removed: bool = False,
-    sort: Literal["title", "added"] = "title",
+    sort: Literal["title", "added", "recent"] = "title",
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> dict:
     return list_books(
         session,
+        user_id=principal.user.id,
         q=q,
         tag=tag,
         removed=removed,
@@ -92,10 +94,9 @@ def list_endpoint(
 
 @router.get("/{book_id}")
 def get_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
-    # TODO(0008/0009): Embed the caller's stored position and favorite state.
     return {
         **rest_book(get_book(session, book_id)),
-        "position": None,
+        "position": current_position(session, principal.user.id, book_id),
         "favorite": False,
     }
 
@@ -130,3 +131,9 @@ def download_endpoint(
         if_range,
         if_none_match,
     )
+
+
+@router.get("/{book_id}/positions")
+def positions_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
+    get_book(session, book_id)
+    return book_positions(session, principal.user.id, book_id)

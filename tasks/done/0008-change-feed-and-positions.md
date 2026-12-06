@@ -1,10 +1,10 @@
 ---
 id: 0008
 title: Change feed (pull and push engine) with reading positions
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: 0006
 spec: docs/specs/sync-protocol.md §5 (positions, device_positions, applied_ops), §6, §7, §8 (position rows), §16
-branch:
+branch: task/0008-change-feed-and-positions
 ---
 
 # 0008 — Change feed and positions
