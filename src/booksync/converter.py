@@ -168,6 +168,8 @@ class SocketConverter:
     def __init__(self, settings: Settings, *, wait_for_turn: bool = False):
         self.spool = settings.convert_spool_dir
         self.lock_path = settings.data_dir / "converter.lock"
+        # Both attempts share convert_timeout_s. Allow up to three five-second
+        # namespace sweeps (one per attempt and the handler's final sweep).
         self.timeout = settings.convert_timeout_s + 15
         # Uploads fail fast; a bulk import can sit out other clients' jobs.
         self.queue_timeout = 2.0 * self.timeout if wait_for_turn else 1.0
@@ -324,62 +326,98 @@ def run_conversion(settings: Settings, job_dir: Path, ext: str = "mobi") -> dict
         f"in.{ext}",
         "out.epub",
     ]
-    process = None
+    deadline = time.monotonic() + timeout
     try:
-        with (
-            (job_dir / "stdout.log").open("wb") as stdout,
-            (job_dir / "stderr.log").open("wb") as stderr,
-        ):
-            process = subprocess.Popen(
-                command,
-                cwd=job_dir,
-                env={
-                    "PATH": os.environ.get("PATH", os.defpath),
-                    "HOME": str(job_dir),
-                    "TMPDIR": str(job_dir),
-                    "QT_QPA_PLATFORM": "offscreen",
-                },
-                stdout=stdout,
-                stderr=stderr,
-                start_new_session=True,
-            )
+        for attempt in range(2):
+            # Generate retry paths only after the first parser has been swept:
+            # neither partial output nor parser-created log links are reused.
+            prefix = f"retry-{uuid4()}-" if attempt else ""
+            output_name = f"{prefix}out.epub"
+            log_names = (f"{prefix}stderr.log", f"{prefix}stdout.log")
+            attempt_command = [*command[:-1], output_name]
+            if attempt:
+                attempt_command.extend(["--flow-size", "0"])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(attempt_command, timeout)
+            process = None
             try:
-                returncode = process.wait(timeout=timeout)
+                with (
+                    (job_dir / log_names[1]).open("wb") as stdout,
+                    (job_dir / log_names[0]).open("wb") as stderr,
+                ):
+                    process = subprocess.Popen(
+                        attempt_command,
+                        cwd=job_dir,
+                        env={
+                            "PATH": os.environ.get("PATH", os.defpath),
+                            "HOME": str(job_dir),
+                            "TMPDIR": str(job_dir),
+                            "QT_QPA_PLATFORM": "offscreen",
+                        },
+                        stdout=stdout,
+                        stderr=stderr,
+                        start_new_session=True,
+                    )
+                    returncode = process.wait(
+                        timeout=max(0, deadline - time.monotonic())
+                    )
+                    # Kill descendants even if the parent returned normally.
+                    _kill_group(process)
             except BaseException:
-                _kill_group(process)
+                if process is not None:
+                    _kill_group(process)
                 raise
-            # Kill lingering descendants even if the parent returned normally.
-            _kill_group(process)
-        if returncode:
-            diagnostics = _diagnostics(job_dir)
+            finally:
+                _sweep_processes()
+            if not returncode:
+                if attempt:
+                    os.replace(job_dir / output_name, job_dir / "out.epub")
+                return {"ok": True}
+            diagnostics, split_error = _diagnostics(job_dir, log_names, deadline)
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(attempt_command, timeout)
             logger.warning("Calibre failed: %s", diagnostics)
+            if not attempt and split_error:
+                continue
             return {
                 "ok": False,
                 "error": f"Calibre conversion failed: {diagnostics}"[:200],
             }
-        return {"ok": True}
     except subprocess.TimeoutExpired:
         logger.warning("Calibre timed out in job %s", job_dir.name)
         return {"ok": False, "error": "Conversion timed out."}
     except OSError:
-        if process is not None:
-            _kill_group(process)
         logger.exception("Calibre launcher failed")
         return {"ok": False, "error": "Converter process failed."}
 
 
-def _diagnostics(job_dir: Path) -> str:
+def _diagnostics(
+    job_dir: Path, log_names: tuple[str, str], deadline: float
+) -> tuple[str, bool]:
     # Treat log files as hostile too (symlinks/FIFOs must never block reads).
     parts = []
     budget = 4096
-    for name in ("stderr.log", "stdout.log"):
+    split_error = False
+    marker = b"SplitError"
+    for name in log_names:
         fd = os.open(job_dir / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
             if stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                data = source.read(budget)
-                budget -= len(data)
-                parts.append(data.decode("utf-8", "replace"))
-    return " ".join(" ".join(parts).split())
+                tail = b""
+                # Search beyond the bounded diagnostic excerpt, without loading
+                # entire logs or letting log scanning outlive the job budget.
+                while time.monotonic() < deadline:
+                    data = source.read(CHUNK_SIZE)
+                    if not data:
+                        break
+                    excerpt = data[:budget]
+                    budget -= len(excerpt)
+                    if excerpt:
+                        parts.append(excerpt.decode("utf-8", "replace"))
+                    split_error |= marker in tail + data
+                    tail = data[-(len(marker) - 1) :]
+    return " ".join(" ".join(parts).split()), split_error
 
 
 def _process_uid(pid: int) -> int | None:

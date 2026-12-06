@@ -35,6 +35,8 @@ def worker(tmp_path, monkeypatch):
         "import json, os, pathlib, resource, subprocess, sys, time\n"
         "p = pathlib.Path('.')\n"
         "mode = (p / 'in.mobi').read_bytes()\n"
+        "with (p / 'attempts.jsonl').open('a') as attempts:\n"
+        "    attempts.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "(p / 'env.json').write_text(json.dumps(dict(os.environ)))\n"
         "(p / 'limits.json').write_text(json.dumps({name: resource.getrlimit(limit) "
         "for name, limit in [('as', resource.RLIMIT_AS), ('cpu', resource.RLIMIT_CPU), "
@@ -46,6 +48,9 @@ def worker(tmp_path, monkeypatch):
         "    (p / 'child.pid').write_text(str(child.pid))\n"
         "    time.sleep(30)\n"
         "if mode.startswith(b'escape'):\n"
+        "    if mode == b'escape-split' and '--flow-size' in sys.argv:\n"
+        "        escaped = (p / 'escaped.pid').read_text()\n"
+        "        assert not pathlib.Path('/proc', escaped).exists()\n"
         "    child = os.fork()\n"
         "    if child == 0:\n"
         "        os.setsid()\n"
@@ -62,10 +67,30 @@ def worker(tmp_path, monkeypatch):
         "        time.sleep(30)\n"
         "    if mode == b'escape-failure':\n"
         "        sys.exit(1)\n"
+        "    if mode == b'escape-split':\n"
+        "        mode = b'split'\n"
         "if mode == b'drm':\n"
         "    print('DRM protected ' + 'x' * 10000, file=sys.stderr)\n"
         "    sys.exit(1)\n"
-        "(p / 'out.epub').write_bytes(b'converted bytes')\n"
+        "if mode.startswith(b'split'):\n"
+        "    retry = sys.argv[3:] == ['--flow-size', '0']\n"
+        "    if retry and mode == b'split-other-failure':\n"
+        "        print('Unrelated retry failure', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    if retry and mode == b'split-timeout':\n"
+        "        time.sleep(30)\n"
+        "    if not retry or mode == b'split-always':\n"
+        "        pathlib.Path(sys.argv[2]).write_bytes(b'partial epub')\n"
+        "        if mode == b'split-timeout':\n"
+        "            time.sleep(0.6)\n"
+        "        stream = sys.stdout if mode == b'split-stdout' else sys.stderr\n"
+        "        print('SplitError: retry failed' if retry else '', file=stream)\n"
+        "        print('x' * 10000, file=stream)\n"
+        "        print('SplitError: retry failed' if retry else "
+        "'SplitError: first failure', file=stream)\n"
+        "        sys.exit(1)\n"
+        "    assert not pathlib.Path(sys.argv[2]).exists()\n"
+        "pathlib.Path(sys.argv[2]).write_bytes(b'converted bytes')\n"
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
@@ -108,7 +133,9 @@ def test_process_sweep_refuses_host_namespace(no_host_process_sweep, monkeypatch
         no_host_process_sweep()
 
 
-@pytest.mark.parametrize("mode", ["escape", "escape-failure", "escape-timeout"])
+@pytest.mark.parametrize(
+    "mode", ["escape", "escape-failure", "escape-timeout", "escape-split"]
+)
 def test_escaped_descendants_die_before_next_job(worker, tmp_path, mode):
     image = os.environ.get("BOOKSYNC_TEST_CONVERTER_IMAGE")
     if not image:
@@ -161,7 +188,9 @@ def test_escaped_descendants_die_before_next_job(worker, tmp_path, mode):
                 jobs = sorted(pathlib.Path('/case/spool').glob('*/in.mobi'))
                 first, second = [p.parent for p in jobs]
                 reply = request(first)
-                expected = (first / 'in.mobi').read_bytes() == b'escape'
+                expected = (first / 'in.mobi').read_bytes() in (
+                    b'escape', b'escape-split'
+                )
                 assert reply['ok'] is expected, reply
                 escaped = int((first / 'escaped.pid').read_text())
                 gone(escaped)
@@ -325,6 +354,102 @@ def test_failure_diagnostics_bounded(worker, caplog):
     assert not reply["ok"] and "DRM" in reply["error"]
     assert len(reply["error"]) <= 200
     assert len(caplog.text) < 4500
+
+
+def attempts(job):
+    return [
+        json.loads(line) for line in (job / "attempts.jsonl").read_text().splitlines()
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode", [b"split", b"split-stdout", b"split-always", b"split-other-failure", b"drm"]
+)
+def test_split_retry(worker, monkeypatch, mode):
+    job = make_job(worker, mode)
+    events = []
+    commands = []
+    real_popen = converter.subprocess.Popen
+
+    def spawn(command, **kwargs):
+        events.append("spawn")
+        commands.append((command, kwargs))
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(converter.subprocess, "Popen", spawn)
+    monkeypatch.setattr(converter, "_sweep_processes", lambda: events.append("sweep"))
+    reply = converter.run_conversion(worker, job)
+    recorded = attempts(job)
+    expected_attempts = 1 if mode == b"drm" else 2
+    assert len(recorded) == expected_attempts
+    assert events == ["spawn", "sweep"] * expected_attempts
+    assert recorded[0] == ["in.mobi", "out.epub"]
+    if expected_attempts == 2:
+        assert recorded[1][0] == "in.mobi"
+        assert recorded[1][1] != "out.epub"
+        assert recorded[1][2:] == ["--flow-size", "0"]
+        assert commands[0][0][:-1] == commands[1][0][:-3]
+        for key in ("cwd", "env", "start_new_session"):
+            assert commands[0][1][key] == commands[1][1][key]
+        for key in ("stdout", "stderr"):
+            assert commands[0][1][key].name != commands[1][1][key].name
+    if mode in (b"split", b"split-stdout"):
+        assert reply == {"ok": True}
+        assert (job / "out.epub").read_bytes() == b"converted bytes"
+    else:
+        assert reply["ok"] is False
+        assert "Calibre conversion failed" in reply["error"]
+        if mode == b"split-always":
+            assert "SplitError: retry failed" in reply["error"]
+        if mode == b"split-other-failure":
+            assert "Unrelated retry failure" in reply["error"]
+
+
+def test_split_retry_shares_job_deadline(worker):
+    job = make_job(worker, b"split-timeout")
+    started = time.monotonic()
+    assert converter.run_conversion(worker, job) == {
+        "ok": False,
+        "error": "Conversion timed out.",
+    }
+    assert time.monotonic() - started < 1.5
+    assert len(attempts(job)) == 2
+
+
+def test_client_timeout_bounds_include_shared_job_deadline(worker):
+    upload = SocketConverter(worker)
+    cli = SocketConverter(worker, wait_for_turn=True)
+    assert upload.timeout == cli.timeout == worker.convert_timeout_s + 15
+    assert upload.queue_timeout == 1.0
+    assert cli.queue_timeout == 2 * cli.timeout
+
+
+def test_no_retry_after_sweep_exhausts_deadline(worker, monkeypatch):
+    job = make_job(worker, b"split")
+    now = time.monotonic()
+    monkeypatch.setattr(converter.time, "monotonic", lambda: now)
+
+    def sweep():
+        nonlocal now
+        now += worker.convert_timeout_s + 1
+
+    monkeypatch.setattr(converter, "_sweep_processes", sweep)
+    reply = converter.run_conversion(worker, job)
+    assert reply == {"ok": False, "error": "Conversion timed out."}
+    assert len(attempts(job)) == 1
+
+
+def test_split_retry_socket_success_and_cleanup(worker, tmp_path):
+    source = tmp_path / "book.mobi"
+    source.write_bytes(b"split")
+    with serving(worker), IncomingBlob(tmp_path / "private", 1024) as output:
+        SocketConverter(worker).convert(source, output)
+        output.finish()
+        assert output.path.read_bytes() == b"converted bytes"
+        assert list(worker.convert_spool_dir.iterdir()) == [
+            worker.convert_spool_dir / "converter.sock"
+        ]
+    assert list(worker.convert_spool_dir.iterdir()) == []
 
 
 def test_calibre_missing(worker, monkeypatch):
