@@ -1,10 +1,10 @@
 ---
 id: 0011
 title: Full-text search over book contents
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: 0007, 0008
 spec: docs/specs/sync-protocol.md §5 (book_text), §12
-branch:
+branch: task/0011-full-text-search
 ---
 
 # 0011 — Full-text search
