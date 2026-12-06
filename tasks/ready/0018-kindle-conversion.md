@@ -3,7 +3,7 @@ id: 0018
 title: Convert MOBI/AZW/AZW3 to EPUB on upload (shell out to Calibre)
 owner: unassigned
 depends-on: none
-spec: §6 (book_files), §10.1, §10.2, §10.3 — this task amends them
+spec: §4 (book identity), §5 (book_files), §10.1, §10.2, §10.3 — this task amends them
 branch: unassigned
 ---
 
@@ -18,7 +18,7 @@ separate process leaves shpindex MIT.
 ## Wanted
 
 1. **Spec amendment (do this first, same PR).** In `docs/specs/sync-protocol.md`:
-   - §6 `book_files`: role `original` is now live. A converted book has two
+   - §4/§5 `book_files`: role `original` is now live. A converted book has two
      rows: `epub` (converted, what clients read) and `original` (uploaded
      bytes). `UNIQUE (tenant_id, blob_sha256)` already covers both.
    - §10.1/§10.2: uploads may be EPUB, MOBI, AZW or AZW3. The format is
@@ -30,22 +30,63 @@ separate process leaves shpindex MIT.
      is not byte-stable, so the original hash is the book's identity. Wherever
      a client names a book by `sha256` (push `book: {sha256}`, `POST /v1/uploads`),
      a match on either role counts.
-   - The response's `file` is always the `epub` rendition. State whether the
-     original is downloadable (§10.3). Suggested default, owner-may-flip: no
-     new endpoint in v1.
+   - **Collisions.** The constraint `UNIQUE (tenant_id, blob_sha256)` can
+     collide in two cases:
+     - *The converted EPUB is already a book in this tenant.* Attach the
+       original to that existing book as its `original` row and return it as
+       deduplicated. Don't create a second book.
+     - *The book already has an original.* Allow several `original` rows per
+       book: each distinct uploaded Kindle file maps to the book it first
+       produced. There is still exactly one `epub` row per book.
+     - The `epub` rendition of an existing book is **never replaced**, because
+       locators and annotations reference its paths.
+     - Concurrent uploads of identical originals yield one book. Both lookups
+       (the original's hash and the converted EPUB's hash) run inside the
+       existing `sync_state`-locked transaction. Conversion happens before
+       the lock is taken.
+   - **Tenant isolation is unchanged.** If the original's hash matches a book
+     only in *another* tenant, the upload creates a new book in the caller's
+     tenant (`201`), never `exists`. If it matches a removed book in the
+     caller's tenant, that book is un-removed, as §4 says. Both upload paths
+     follow these rules.
+   - **Responses and downloads.** The response's `file` is always the `epub`
+     rendition. Originals are **not downloadable** in this task: no new
+     endpoint, and §10.3 says so.
    - Errors:
      - `422 unsupported_format`: neither format, or converter not installed.
      - `422 conversion_failed`: DRM, corrupt file, or timeout. Include a short
        `detail`; never echo converter stderr verbatim beyond ~200 chars.
-   - Add `BOOKSYNC_CONVERT_TIMEOUT_S` (default 120) to the config table.
+   - Add `BOOKSYNC_CONVERT_TIMEOUT_S` (default 120) and `BOOKSYNC_CONVERT_CONCURRENCY` (default 1) to the config table.
 2. **Implementation.**
-   - Converter module: `subprocess.run([ebook-convert, in.mobi, out.epub], …)`
-     - No shell, timeout, private temp dir under `data_dir`.
-     - Minimal env with `QT_QPA_PLATFORM=offscreen`.
-     - Output size capped by the existing upload limit.
-     - Clean up on every path.
-     - Run it off the event loop (threadpool), never while holding the
-       `sync_state` lock.
+   - **Converter module.** `subprocess.Popen([ebook-convert, in, out.epub], …)`:
+     - No shell.
+     - Run it off the event loop, never while holding the `sync_state` lock.
+     - At most `BOOKSYNC_CONVERT_CONCURRENCY` (default 1) conversions at a
+       time, using a semaphore. Uploads beyond that wait.
+   - **Containment.** The parser is handling hostile input:
+     - The child runs in its own process group (`start_new_session=True`). On
+       timeout or error, kill the whole group (SIGKILL) and reap it.
+     - Apply `resource.setrlimit` in `preexec_fn`:
+       - `RLIMIT_AS` of about 2 GiB
+       - `RLIMIT_CPU` = timeout + 10 s
+       - `RLIMIT_FSIZE` = `BOOKSYNC_MAX_UPLOAD_MB`, so no single output file
+         can exceed the upload limit
+       - `RLIMIT_NOFILE` of 256
+       - `RLIMIT_NPROC` to cap forks
+     - Use a minimal environment: `PATH`, `HOME` set to the temp dir,
+       `QT_QPA_PLATFORM=offscreen` and `TMPDIR` set to the temp dir. Pass no
+       DB URL and no secrets.
+     - The current working directory is a fresh temp dir under
+       `data_dir/convert/`. It contains only the input copy, and it is removed
+       on every path.
+     - Capture stdout/stderr to files in that temp dir, read back at most
+       4 KiB, and log a truncated tail.
+     - Network: Calibre doesn't need it, so document in the spec that the
+       converter runs with no network expectation. Hard network isolation
+       is out of scope, because the app container's network is shared;
+       note it as a follow-up in the task report.
+     - Before converting, check free disk space in `data_dir` (at least
+       3× the input size); if there isn't enough, fail with `503`.
    - Both upload paths (single-shot and the final resumable PATCH) and the
      web UI upload use it. The web UI file picker accepts `.mobi,.azw,.azw3`.
    - Store the `original` blob and row in the same transaction as the book.
@@ -58,10 +99,19 @@ separate process leaves shpindex MIT.
      report.
    - The container runs as a non-root user. If it already does, keep it.
 4. **Tests.**
-   - Unit tests with a fake converter (injected or monkeypatched) for: success,
-     DRM/failure → 422, timeout → 422, converter missing → 422, dedup by
-     original hash across both upload paths, the `exists` check by original
-     hash, and purge removing both rows.
+   - Unit tests with a fake converter (injected or monkeypatched) for:
+     - success
+     - DRM or failure → 422
+     - timeout → 422, with the process group killed
+     - converter missing → 422
+     - dedup by original hash, on both upload paths
+     - the `exists` check by original hash
+     - another tenant holding the same original → new book, `201`
+     - a removed same-tenant book → un-removed
+     - converted EPUB already in the tenant → original attached, deduplicated
+     - two different originals → one book
+     - concurrent identical original uploads → one book, epub row unchanged
+     - purge removing all rows
    - One real round-trip integration test: build a MOBI from an existing EPUB
      fixture with `ebook-convert`, then upload it. Mark it to skip when
      `ebook-convert` is not on PATH; CI may skip it.
@@ -71,4 +121,5 @@ separate process leaves shpindex MIT.
 - PDF or other formats.
 - Client (shpindle) changes.
 - Re-converting existing books.
-- Exposing originals for download (unless the spec default above is flipped).
+- Exposing originals for download.
+- Hard network/filesystem sandboxing (bwrap/seccomp); a follow-up.
