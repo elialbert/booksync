@@ -5,6 +5,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi_swagger import patch_fastapi
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,6 +17,8 @@ from booksync.auth.rate_limit import LoginRateLimiter
 from booksync.config import Settings
 from booksync.db import create_db_engine, get_session
 from booksync.errors import install_error_handlers
+from booksync.web import router as web_router
+from booksync.web.routes import HERE as WEB_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.login_rate_limiter = LoginRateLimiter()
     install_error_handlers(app)
     app.include_router(router)
+    app.include_router(web_router)
+    app.mount(
+        "/web/static", StaticFiles(directory=WEB_DIR / "static"), name="web-static"
+    )
     patch_fastapi(
         app,
         docs_url="/v1/docs",

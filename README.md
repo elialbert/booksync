@@ -52,6 +52,16 @@ Clients log in with `POST /v1/auth/login` (username, password and device info),
 use the returned bearer token with `GET /v1/me`, and revoke the calling token
 with `POST /v1/auth/logout`. See the protocol spec for request/response shapes.
 
+## Web UI
+
+Open `http://localhost:8000/web/` (or your server's address plus `/web/`) and
+log in with a username and password created by the CLI above. The UI lets you
+browse and search the library, edit, upload, download, remove and permanently
+delete books, review and delete your highlights and notes, see reading
+positions, manage devices and API tokens, and see your team and toggle sharing.
+Serve it over HTTPS in production (see Reverse proxies) so the session cookie is
+marked `Secure`. Design notes are in section 20 of the protocol spec.
+
 ## Reverse proxies
 
 Use HTTPS for deployments outside a trusted LAN. Login permits 10 failed

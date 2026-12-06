@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Devices and tokens{% endblock %}
+{% block content %}
+<h1>Devices</h1>
+<table>
+<tr><th>Name</th><th>Platform</th><th>Last seen</th><th></th></tr>
+{% for device in devices %}
+<tr>
+<td>
+{% if device.revoked_at %}{{ device.name }} <span class="muted">(revoked)</span>
+{% else %}
+<form method="post" action="/web/devices/{{ device.id }}/rename" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="text" name="name" value="{{ device.name }}" aria-label="Device name" required>
+<button type="submit">Rename</button>
+</form>
+{% endif %}
+{% if device.id == current_device %}<span class="muted">(this browser)</span>{% endif %}
+</td>
+<td>{{ device.platform }}</td>
+<td>{{ device.last_seen_at | date }}</td>
+<td>
+{% if not device.revoked_at %}
+<form method="post" action="/web/devices/{{ device.id }}/delete" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="danger">Remove</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</table>
+<h2>Tokens</h2>
+<table>
+<tr><th>Token</th><th>Device</th><th>Kind</th><th>Scopes</th><th>Last used</th><th>Expires</th><th></th></tr>
+{% for token in tokens %}
+<tr>
+<td>{{ token.prefix }}… {{ token.name or "" }}{% if token.id == current_token %} <span class="muted">(this session)</span>{% endif %}</td>
+<td>{{ device_names.get(token.device_id, "") }}</td>
+<td>{{ token.kind }}</td>
+<td>{{ token.scopes | join(", ") }}</td>
+<td>{{ token.last_used_at | date }}</td>
+<td>{{ token.expires_at | date }}</td>
+<td>
+{% if token.revoked_at %}<span class="muted">revoked</span>
+{% else %}
+<form method="post" action="/web/tokens/{{ token.id }}/revoke" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="danger">Revoke</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</table>
+<h2>Create an API token</h2>
+<form method="post" action="/web/tokens">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="token-name">Name</label>
+<input type="text" id="token-name" name="name" required>
+<label><input type="checkbox" name="scope_write"> Allow writes (otherwise read-only)</label>
+<label for="expires_days">Expires after (days, optional)</label>
+<input type="number" id="expires_days" name="expires_days" min="1" max="3650">
+<p><button type="submit">Create token</button></p>
+</form>
+{% endblock %}

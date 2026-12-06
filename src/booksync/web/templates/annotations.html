@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Annotations{% endblock %}
+{% block content %}
+<h1>My annotations</h1>
+<p>
+<a href="/web/annotations">All</a> ·
+<a href="/web/annotations?kind=highlight">Highlights</a> ·
+<a href="/web/annotations?kind=note">Notes</a> ·
+<a href="/web/annotations?kind=bookmark">Bookmarks</a>
+</p>
+{% for book_id, title, items in groups %}
+<h2><a href="/web/books/{{ book_id }}">{{ title }}</a></h2>
+<table>
+{% for item in items %}
+<tr>
+<td>{{ item.kind }}</td>
+<td>
+{% if item.locator.text and item.locator.text.highlight %}<blockquote>{{ item.locator.text.highlight }}</blockquote>{% endif %}
+{% if item.note %}<div>{{ item.note }}</div>{% endif %}
+{% if not item.note and not (item.locator.text and item.locator.text.highlight) %}<span class="muted">{{ item.title or item.locator.href }}</span>{% endif %}
+</td>
+<td>{{ item.created_at | date }}</td>
+<td>
+<form method="post" action="/web/annotations/{{ item.id }}/delete" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="rev" value="{{ item.rev }}">
+<button type="submit" class="danger">Delete</button>
+</form>
+</td>
+</tr>
+{% endfor %}
+</table>
+{% else %}
+<p class="muted">No annotations.</p>
+{% endfor %}
+{% if next_page_token %}
+<p><a href="/web/annotations?{{ {'kind': kind or '', 'book': book or '', 'page_token': next_page_token} | urlencode }}">Next page</a></p>
+{% endif %}
+{% endblock %}
