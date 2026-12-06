@@ -52,7 +52,7 @@ Contents: [1 Principles](#1-principles) ·
 | Entity | Notes |
 | --- | --- |
 | **Tenant** | A library owner: either a solo user's personal tenant or a multi-user **team** (a team *is* a tenant; a solo user is a tenant of one). Each tenant owns one isolated library (§4). Users belong to one tenant in v1 (Q11, §18, owner-may-flip). Created with `booksync tenant add <name>` or implicitly on `booksync user add <name>`. |
-| **User** | Belongs to exactly one tenant. Members of the same tenant share that tenant's library (§4); each user keeps their own devices, tokens, positions, book states (`favorite`), annotations and (later) reading sessions. Carries `share_with_team` (default `true`, owner-may-flip; Q13–Q14, §18): on a team, other members can view the user's annotations and current reading positions read-only while `share_with_team` is `true` (§7.4, §11). No self-registration and no user-, tenant- or invite-management API in v1 (Q12, §18, owner-may-flip): managed via CLI only. A user with `disabled_at` set cannot log in, all their tokens get `401 user_disabled`, and they are hidden from teammates (treated as ineligible for teammate visibility, emitting a visibility tombstone; re-enabling reseeds teammates if `share_with_team` is `true`; Q17, §18, owner-may-flip). |
+| **User** | Belongs to exactly one tenant. Members of the same tenant share that tenant's library (§4); each user keeps their own devices, tokens, positions, book states (`favorite`), annotations and (later) reading sessions. Carries `share_with_team` (default `true`, owner-may-flip; Q13–Q14, §18): on a team, other members can view the user's annotations and current reading positions read-only while `share_with_team` is `true` (§7.4, §11). No self-registration and no user-, tenant- or invite-management API in v1 (Q12, §18, owner-may-flip): managed via CLI only. A user with `disabled_at` set cannot log in, all their tokens get `401 user_disabled`, and they are hidden from teammates (treated as ineligible for teammate visibility, emitting a visibility tombstone; re-enabling reseeds teammates if `share_with_team` is `true`, and preserves any existing visibility tombstone if `share_with_team` is `false`; Q17, §18, owner-may-flip). |
 | **Device** | One install of a client, or one agent/script identity. Every token is bound to exactly one device, so every write has a `device_id`. |
 | **Token** | Opaque bearer secret, `bks_` + 32 random bytes base32 (no padding). The server stores only `sha256(token)` and an 8-char display prefix. Long-lived, revocable, optional expiry. No JWT, no refresh tokens. |
 
@@ -61,7 +61,7 @@ CLI management (server admin only; no invite API in v1):
 - `booksync tenant add <name>` — creates a new tenant with unique case-insensitive `name`.
 - `booksync user add <name> [--tenant <tenant>]` — creates a user (`share_with_team = true`). Without `--tenant`, creates a new solo tenant (named `<name>`, or `<name>-<short-id>` if taken) and places the user in it. With `--tenant` (name or UUID), adds the user to that existing tenant and bumps its `team_reseed_epoch` (§7.4).
 - `booksync team add <tenant> <user>` — moves an existing user into `<tenant>` (name or UUID). **Default (owner-may-flip; Q19, §18):** if the user's current tenant has any non-purged books (`books` with `purged_at IS NULL`) or other members, reject the move with a clear CLI error (no implicit book transfer or library merge; leaving another team must go through `booksync team remove` first). For a solo user whose prior tenant has no non-purged books, moves the user under the `sync_state` lock, discards any open `uploads` in the prior tenant, clears any stale `team_visibility_tombstones` row for `(target_tenant, user)`, and increments `target_tenant.team_reseed_epoch`.
-- `booksync team remove <tenant> <user>` — removes `<user>` from `<tenant>` (rejected if `<user>` is the sole member of `<tenant>`, to avoid orphaning a library). **Default (owner-may-flip; Q15, §18):** under the `sync_state` lock, creates a new solo tenant for `<user>` without copying books, moves `users.tenant_id`, discards any open `uploads` of `<user>` in `<tenant>`, records a `team_visibility_tombstones` entry in `<tenant>` (so former teammates evict `<user>`'s cached rows, §7.4), tombstones `<user>`'s live `positions`, `book_states` and `annotations` on `<tenant>`'s books (payload-free, distinct consecutive revs; delivered to `<user>` via §7.2), and deletes `<user>`'s `device_positions` on those books.
+- `booksync team remove <tenant> <user>` — removes `<user>` from `<tenant>` (rejected if `<user>` is the sole member of `<tenant>`, to avoid orphaning a library). **Default (owner-may-flip; Q15, §18):** under the `sync_state` lock, creates a new solo tenant for `<user>` without copying books, moves `users.tenant_id`, discards any open `uploads` of `<user>` in `<tenant>`, records a `team_visibility_tombstones` entry in `<tenant>` (so former teammates evict `<user>`'s cached rows, §7.4), tombstones `<user>`'s live `positions`, `book_states` and `annotations` on `<tenant>`'s books (payload-free, distinct consecutive revs; delivered to `<user>` via §7.2), and deletes `<user>`'s `device_positions` on those books. Prior `applied_ops` rows are retained for duplicate-write protection until normal pruning, while cross-tenant replay never returns stored old-tenant payloads (§7.3).
 
 Token kinds and scopes:
 
@@ -196,7 +196,8 @@ Postgres. Tables fall into three scoping tiers:
   across **all** tenants (`book_files.blob_sha256` and `books.cover_sha256`).
 - **Per-user tables** (`users`, `devices`, `tokens`, `positions`,
   `device_positions`, `book_states`, `annotations`, `applied_ops`, `uploads`):
-  carry `user_id` (and `users` and `uploads` also carry `tenant_id`). All
+  carry `user_id` (and `users`, `uploads`, and `applied_ops` also carry
+  `tenant_id`). All
   writes and caller REST reads filter by `user_id = caller.id`; teammate
   read-only views (§7.4, §11) read `positions` and `annotations` only for
   eligible teammates (`tenant_id = caller.tenant_id`, `share_with_team = true`,
@@ -219,10 +220,10 @@ revisions are unique and totally ordered across tables, users and tenants.
 | `device_positions` | PK `(user_id, book_id, device_id)`, `locator jsonb`, `total_progression`, `file_sha256`, `client_time`, `received_at` | Last position each device reported, applied or not. Feeds the caller's "furthest read / other device" UI. Not in any feed and never exposed to teammates. |
 | `book_states` | PK `(user_id, book_id)`, `rev`, `favorite bool`, `field_meta jsonb`, `updated_at`, `deleted_at` | The user's own flags on a book; v1 has only `favorite`. Created on first write; no row = defaults. Never exposed to teammates (Q16, §18). `deleted_at` set = payload-free tombstone (purge or team leave; `favorite` and `field_meta` cleared). Index `(user_id, rev)`. |
 | `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all three kinds. PK `(user_id, id)` isolates each user's UUID namespace: a caller-owned annotation may share a UUID with a teammate's and never modifies that teammate's row. `deleted_at` set = payload-free tombstone (delete, purge, or team leave; payload columns nulled). Index `(user_id, rev)`, `(user_id, book_id)`, `(book_id)` (purge and teammate queries). |
-| `applied_ops` | PK `(user_id, op_id)`, `payload_hash bytea`, `rev`, `result jsonb`, `created_at` | Push idempotency; decided outcomes only (§7.3). Pruned after 30 days. |
+| `applied_ops` | PK `(user_id, op_id)`, `tenant_id uuid NOT NULL → tenants`, `payload_hash bytea`, `rev`, `result jsonb`, `created_at` | Push idempotency; decided outcomes only, bound to originating `tenant_id` (§7.3). Lookup stays `(user_id, op_id)` to preserve duplicate-write protection across tenant moves; replay re-checks tenant and target authorization before returning stored payloads. Pruned after 30 days. |
 | `book_text` | PK `(blob_sha256, seq)`, FK `blob_sha256 → blobs ON DELETE CASCADE`, `spine_index`, `href`, `char_start`, `text`, `tsv tsvector` | Global search chunks, per blob (no `tenant_id`, no duplicate chunks). `tsv` is `to_tsvector('english', text)` (a stored generated column is fine). GIN index on `tsv`. Queried only via tenant-scoped joins (§12). |
 | `uploads` | `id uuid PK`, `user_id`, `tenant_id uuid NOT NULL → tenants`, `sha256`, `size`, `offset`, `filename`, `expires_at`, `created_at` | Resumable uploads in progress; partial bytes in `<data_dir>/uploads/<id>`. Scoped to `(user_id, tenant_id)`; abandoned if the user switches tenants. |
-| `team_visibility_tombstones` | PK `(tenant_id, user_id)`, `rev bigint`, `updated_at` | Visibility eviction markers for teammates in `tenant_id` who turned off `share_with_team`, were disabled, or left the tenant (§7.4). Index `(tenant_id, rev)`. Pruned alongside other tombstones when `min_valid_rev` advances. |
+| `team_visibility_tombstones` | PK `(tenant_id, user_id)`, `rev bigint`, `updated_at` | Visibility eviction markers for teammates in `tenant_id` who turned off `share_with_team`, were disabled, or left the tenant (§7.4). Index `(tenant_id, rev)`. Pruned alongside other tombstones when `min_valid_rev` advances (§9). |
 
 `field_meta` holds per-field provenance for merge:
 `{"note": {"rev": 1043, "device": "5f0c…"}, "color": {"rev": 1012, "device": "77…"}}`.
@@ -258,18 +259,19 @@ one shared `"household"` team tenant:
 
 1. **Schema additions:** create `tenants` (case-insensitive unique index on
    `lower(name)`) and `team_visibility_tombstones`; add nullable `tenant_id` to
-   `users`, `books`, `book_files`, and `uploads`, and add
+   `users`, `books`, `book_files`, `uploads`, and `applied_ops`, and add
    `share_with_team bool NOT NULL DEFAULT true` to `users`.
-2. **Backfill:** if any row exists in `users`, `books`, `book_files`, or
-   `uploads`, insert one default tenant named `"household"`
+2. **Backfill:** if any row exists in `users`, `books`, `book_files`,
+   `uploads`, or `applied_ops`, insert one default tenant named `"household"`
    (`team_reseed_epoch = 1`) and backfill `tenant_id` on all existing rows in
-   those four tables to that tenant's ID. `blobs`, `book_text`, and `sync_state`
+   those five tables to that tenant's ID. `blobs`, `book_text`, and `sync_state`
    are untouched. Existing clients that present legacy 3-part cursors
    (`i:<epoch>:<rev>` / `s:<epoch>:<rev>`) receive `410 cursor_expired` with
    `reason: "epoch_changed"`, prompting one non-destructive full resync to
    obtain tenant-scoped 4-part cursors (§7.2).
 3. **Constraints and indexes:** mark `tenant_id NOT NULL` with FK to
-   `tenants(id)` on `users`, `books`, `book_files`, and `uploads`; add
+   `tenants(id)` on `users`, `books`, `book_files`, `uploads`, and
+   `applied_ops`; add
    `UNIQUE (tenant_id, id)` and index `(tenant_id, rev)` on `books` (dropping
    the old `(rev)` index); replace `book_files`'s FK `book_id → books(id)` with
    composite FK `(tenant_id, book_id) → books (tenant_id, id)` and replace
@@ -280,7 +282,8 @@ one shared `"household"` team tenant:
 **Rollback (downgrade):**
 
 1. **Safety pre-check:** abort the downgrade with a clear error if more than
-   one tenant has rows in `users`, `books`, `book_files`, or `uploads`, or if
+   one tenant has rows in `users`, `books`, `book_files`, `uploads`, or
+   `applied_ops`, or if
    `book_files` contains duplicate `blob_sha256` values. Collapsing multiple
    tenants back into one household would expose isolated libraries across
    tenants and violate `UNIQUE (blob_sha256)`.
@@ -288,8 +291,8 @@ one shared `"household"` team tenant:
    single-column FK `book_id → books(id)`; drop `UNIQUE (tenant_id, blob_sha256)`
    and `books`'s `UNIQUE (tenant_id, id)`; restore `books(rev)` and drop
    `books(tenant_id, rev)`, `users(tenant_id)`, and `positions(book_id)`; drop
-   `tenant_id` from `uploads`, `book_files`, `books`, and `users`, and drop
-   `share_with_team` from `users`; drop `team_visibility_tombstones` and
+   `tenant_id` from `applied_ops`, `uploads`, `book_files`, `books`, and `users`,
+   and drop `share_with_team` from `users`; drop `team_visibility_tombstones` and
    `tenants`; regenerate `sync_state.epoch` so clients discard 4-part cursors
    cleanly.
 
@@ -422,6 +425,7 @@ ordered by `rev`, up to `limit` (max 1000).
   ],
   "cursor": "aTprM0o5OjlmMWEyYjNjLTRkNWUtNmY3MC04MTkyLWEzYjRjNWQ2ZTdmODoxMDQ0",
   "epoch": "k3J9",
+  "tenant_id": "9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8",
   "has_more": false,
   "head_rev": 1044
 }
@@ -433,9 +437,12 @@ ordered by `rev`, up to `limit` (max 1000).
   `publisher`, `published`, `description`, `identifiers`, `series`,
   `series_index`, `tags`, `removed`, `file`, `cover_url` (`null`
   when there is no cover), `search_index`, `created_at`, `updated_at`.
-- `epoch` is returned in every pull response. The client stores it **with
-  the cursor, in the same local transaction**, and sends that stored value
-  on push (§7.3). It never takes the epoch from anywhere else.
+- `epoch` and `tenant_id` are returned in every pull response. The client
+  stores both **with the cursor, in the same local transaction**, sends the
+  stored `epoch` on push (§7.3), and compares the stored `tenant_id` against
+  the snapshot response during `epoch_changed` recovery (§9) so a simultaneous
+  tenant switch is never mistaken for a same-tenant restore. It never takes
+  `epoch` from anywhere else.
 - **Two cursor kinds**, both opaque to clients (URL-safe base64 without
   padding of the internal form) and both embedding `sync_state.epoch` and
   `caller.tenant_id`:
@@ -454,16 +461,18 @@ ordered by `rev`, up to `limit` (max 1000).
 
 | Failed check | `reason` | Client reconciliation |
 | --- | --- | --- |
-| cursor epoch ≠ `sync_state.epoch`, cursor rev > `head_rev` (restored without `reset-epoch`), or legacy 3-part pre-tenant cursor | `epoch_changed` | Full snapshot pull without deleting unsynced local rows (§9). |
-| cursor `tenant_id` ≠ `caller.tenant_id` (user left a team or joined a new tenant) | `tenant_changed` | Full snapshot pull (`GET /v1/sync/changes` with no cursor): apply all returned rows (including payload-free tombstones on old team books), then delete locally cached books (and their cached EPUBs/covers) and synced rows absent from the new tenant's snapshot; store the new cursor and `epoch`, and resync the teammate feed (§7.4). |
+| 4-part cursor with `tenant_id` ≠ `caller.tenant_id` **and** (cursor epoch ≠ `sync_state.epoch` or cursor rev > `head_rev`) | `tenant_and_epoch_changed` | Combined recovery (§9): pull full snapshot, reconcile membership by evicting old-tenant synced books (and cached EPUBs/covers), synced rows, and pending ops on evicted books before rebuilding the outbox only for never-synced local books and seen rows; store new cursor, `epoch` and `tenant_id`, and resync the teammate feed (§7.4). Never copies old-team books into the new tenant. |
+| cursor epoch ≠ `sync_state.epoch`, cursor rev > `head_rev` (restored without `reset-epoch`), or legacy 3-part pre-tenant cursor | `epoch_changed` | Full snapshot pull without deleting unsynced local rows (§9). If the client already had a stored `tenant_id` that differs from the snapshot's `tenant_id` (e.g. `epoch_changed` returned by `POST /v1/sync/push` after a simultaneous tenant change), run combined `tenant_and_epoch_changed` recovery instead. |
+| cursor `tenant_id` ≠ `caller.tenant_id` (user left a team or joined a new tenant, epoch unchanged) | `tenant_changed` | Full snapshot pull (`GET /v1/sync/changes` with no cursor): apply all returned rows (including payload-free tombstones on old team books), delete locally cached synced books (and their cached EPUBs/covers), synced rows, and pending ops targeting those evicted books absent from the new tenant's snapshot; store the new cursor, `epoch` and `tenant_id`, and resync the teammate feed (§7.4, §9). |
 | incremental cursor rev < `min_valid_rev` | `pruned` | Full snapshot pull and delete synced local rows unseen in the snapshot (§9). |
 
-  `pruned` and `tenant_changed` are the reasons that make a client sweep
-  unseen local rows; `epoch_changed` never deletes local rows. Note that
-  `tenant_changed` reconciles cached old books on team leave (whose `books`
-  rows were not tombstoned because the old team still owns them) and also
-  delivers all pre-existing books of a team when a user joins it even though
-  those books' `rev`s precede the user's old cursor.
+  `pruned`, `tenant_changed`, and `tenant_and_epoch_changed` make a client
+  sweep unseen synced local rows; only same-tenant `epoch_changed` preserves
+  and re-uploads unseen synced books. Note that `tenant_changed` and
+  `tenant_and_epoch_changed` reconcile cached old books on team leave (whose
+  `books` rows were not tombstoned because the old team still owns them) and
+  also deliver all pre-existing books of a team when a user joins it even
+  though those books' `rev`s precede the user's old cursor.
 - After the read transaction, a separate short transaction sets
   `devices.last_pull_rev = GREATEST(COALESCE(last_pull_rev, 0), <cursor rev>)`
   (incremental cursors with matching `epoch` and `tenant_id` only) and bumps
@@ -485,7 +494,11 @@ post-restore writes with `base_rev`s that look newer than they are. `epoch`
 may be omitted only by a client that has never completed a pull, in which
 case every `base_rev` must be 0 (else `400 bad_request`). There is no
 endpoint for fetching the current epoch: a client that could refresh it
-before pushing would defeat the check.
+before pushing would defeat the check. When recovering from a push-triggered
+`epoch_changed`, the client compares the snapshot pull's `tenant_id` (§7.2)
+against its stored `tenant_id` and runs combined `tenant_and_epoch_changed`
+recovery (§9) if its tenant also changed, so old-team books are never uploaded
+into the new tenant.
 
 ```json
 {
@@ -572,16 +585,38 @@ value so the client can identify the rejected operation; a missing `op_id`
 is returned as `null`.
 
 **Idempotency.** Only decided outcomes (`applied`, `merged`, `conflict`,
-`gone`) are stored in `applied_ops`, together with `payload_hash` = SHA-256 of
-the op's canonical JSON (sorted keys, `op_id` excluded). `retry` and
-`rejected` are never stored, so an op retried after its book was uploaded is
-evaluated afresh. A repeated `op_id`:
+`gone`) are stored in `applied_ops` under PK `(caller.user_id, op_id)`,
+together with `tenant_id = caller.tenant_id` (the originating tenant) and
+`payload_hash` = SHA-256 of the op's canonical JSON (sorted keys, `op_id`
+excluded). `retry` and `rejected` are never stored, so an op retried after its
+book was uploaded is evaluated afresh. A repeated `op_id` (looked up by
+`(caller.user_id, op_id)` across tenants so duplicate-write protection and
+`op_id_reused` detection remain intact even after a tenant move):
 
-- with the same `payload_hash` returns the stored result with
-  `"replayed": true` and does nothing else;
-- with a different hash returns `rejected` with code `op_id_reused`. This makes
-  a client bug (editing an op after sending it) loud instead of silently
-  dropping the edit.
+- with a different `payload_hash` returns `rejected` with code `op_id_reused`
+  and does nothing else. This makes a client bug (editing an op after sending
+  it) loud instead of silently dropping the edit;
+- with the same `payload_hash` **never re-executes the write** (preserving
+  duplicate-write protection). Before returning the stored result, the server
+  re-checks tenant binding and current authorization:
+  - if `applied_ops.tenant_id != caller.tenant_id`, the server MUST NOT return
+    stored `entity`, `conflicts`, or other old-tenant result data; it returns
+    `{"op_id": "<op_id>", "status": "gone", "replayed": true}`;
+  - if `applied_ops.tenant_id == caller.tenant_id` and the stored result
+    carries a payload (`entity` or `conflicts`, i.e., `merged` or `conflict`),
+    the server verifies the target is still currently authorized for the caller
+    (for `book`, the book still exists with `purged_at IS NULL` in
+    `caller.tenant_id`; for `position`, `book_state`, or `annotation`, the row
+    belongs to `caller.user_id` and its book still exists with
+    `purged_at IS NULL` in `caller.tenant_id`). If that check fails, the server
+    returns `{"op_id": "<op_id>", "status": "gone", "replayed": true}` instead
+    of the stored payload;
+  - otherwise, it returns the stored result with `"replayed": true`.
+
+*Note:* Binding `applied_ops` to `tenant_id` and re-authorizing payloads on
+replay prevents a lost `book/update` conflict or merge response from leaking
+old-tenant metadata after `booksync team remove`, while keeping `(user_id,
+op_id)` duplicate-write protection intact.
 
 Echo: pushed changes appear again in the pusher's next pull. The client
 compares `rev` with what it recorded from the push result and skips rows it
@@ -608,14 +643,21 @@ Runs in a `REPEATABLE READ` read-only transaction (one snapshot for rows,
   tombstones) on `books` where `books.tenant_id = caller.tenant_id`, PLUS
   `team_visibility_tombstones` where `tenant_id = caller.tenant_id`,
   `user_id != caller.id`, and `rev > cursor.rev`.
-- **Snapshot mode** (no `cursor`, or `ts:` cursor): returns live
-  (`deleted_at IS NULL`) `positions` and `annotations` of eligible teammates on
-  non-purged `books` of `caller.tenant_id` with `rev > cursor.rev` (`0` when
-  `cursor` is omitted), PLUS `team_visibility_tombstones` where
+- **Initial snapshot page** (no `cursor`): returns live (`deleted_at IS NULL`)
+  `positions` and `annotations` of eligible teammates on non-purged `books` of
+  `caller.tenant_id` (`books.tenant_id = caller.tenant_id` and
+  `books.purged_at IS NULL`) with `rev > 0`.
+- **Snapshot continuation** (`ts:` cursor): uses the same query as incremental
+  mode — returns both live rows **and** ordinary row tombstones
+  (`deleted_at IS NOT NULL`) of eligible teammates' `positions` and
+  `annotations` on `books` where `books.tenant_id = caller.tenant_id`
+  (including purged books, without filtering `books.purged_at IS NULL`) with
+  `rev > cursor.rev`, PLUS `team_visibility_tombstones` where
   `tenant_id = caller.tenant_id`, `user_id != caller.id`, and
-  `rev > cursor.rev` (so a teammate who turns off sharing, is disabled, or
-  leaves mid-snapshot still evicts any rows emitted on an earlier snapshot
-  page).
+  `rev > cursor.rev`. Including ordinary row tombstones (and purged-book
+  tombstones) during continuation ensures that any row deleted or book purged
+  after an earlier snapshot page was emitted is removed from the staged
+  snapshot before the final incremental cursor advances to `head_rev`.
 
 Entity types in `/v1/team/changes`:
 
@@ -654,12 +696,13 @@ overwrite one another in the client's local store.
 ```
 
 **Teammate cursors** (URL-safe base64 without padding, opaque to clients)
-embed `sync_state.epoch`, `caller.tenant_id`, and `tenants.team_reseed_epoch`:
+embed `sync_state.epoch`, `caller.tenant_id`, and `tenants.team_reseed_epoch`
+(plus `snapshot_head_rev` on `ts:` cursors):
 
 | Kind | Form (internal) | Issued when | Validated against |
 | --- | --- | --- | --- |
 | incremental | `ti:<epoch>:<tenant_id>:<team_reseed_epoch>:<rev>` | `has_more=false` (any mode): `rev` = snapshot `head_rev`. `has_more=true` in incremental mode: `rev` = max rev returned. | epoch; tenant_id; team_reseed_epoch; `min_valid_rev ≤ rev ≤ head_rev` |
-| snapshot | `ts:<epoch>:<tenant_id>:<team_reseed_epoch>:<rev>` | `has_more=true` in snapshot mode: `rev` = max rev returned. | epoch; tenant_id; team_reseed_epoch; `rev ≤ head_rev` (not `min_valid_rev`) |
+| snapshot | `ts:<epoch>:<tenant_id>:<team_reseed_epoch>:<snapshot_head_rev>:<rev>` | `has_more=true` in snapshot mode: `snapshot_head_rev` = `sync_state.head_rev` from the initial cursor-less snapshot page (carried forward unchanged on all subsequent `ts:` pages); `rev` = max rev returned on this page. | epoch; tenant_id; team_reseed_epoch; `snapshot_head_rev ≤ head_rev` and `rev ≤ head_rev`; `min_valid_rev ≤ snapshot_head_rev` (checked against `snapshot_head_rev`, **not** `rev`, so old live rows with `rev < min_valid_rev` never loop on `410`, while a snapshot paused across pruning of any post-start row tombstone or visibility marker fails with `pruned` and restarts cleanly) |
 
 Passing an own-feed cursor (`i:` / `s:`) or malformed cursor returns
 `400 bad_request`. Validation failures return `410 cursor_expired` (checked in
@@ -667,15 +710,26 @@ order):
 
 | Failed check | `reason` |
 | --- | --- |
-| cursor epoch ≠ `sync_state.epoch` or cursor rev > `head_rev` | `epoch_changed` |
+| cursor epoch ≠ `sync_state.epoch`, cursor rev > `head_rev`, or (for `ts:`) `snapshot_head_rev` > `head_rev` | `epoch_changed` |
 | cursor `tenant_id` ≠ `caller.tenant_id` or cursor `team_reseed_epoch` ≠ `tenants.team_reseed_epoch` | `team_changed` |
-| incremental cursor rev < `min_valid_rev` | `pruned` |
+| incremental cursor rev < `min_valid_rev`, or snapshot cursor `snapshot_head_rev` < `min_valid_rev` | `pruned` |
 
 On any `410 cursor_expired` from `/v1/team/changes`, recovery is identical and
 safe because the teammate cache is strictly read-only: perform a full snapshot
-pull (`GET /v1/team/changes` without `cursor`) to `has_more: false`, replace
-the local teammate cache with the rows returned in that snapshot (evicting any
-unseen cached teammate rows), refresh `GET /v1/team`, and store the new cursor.
+pull (`GET /v1/team/changes` without `cursor`, following `ts:` cursors to
+`has_more: false`), staging incoming pages in order — upserting live rows
+(`deleted: false`), removing matching `(user_id, book_id)` or `(user_id, id)`
+entries on `team_position` / `team_annotation` tombstones (`deleted: true`),
+and evicting all staged rows authored by `user_id` on `team_member` tombstones
+(`deleted: true`) — then atomically replace the local teammate cache with the
+staged set, refresh `GET /v1/team`, and store the new `ti:` cursor.
+
+*Note:* Checking `min_valid_rev ≤ snapshot_head_rev` on `ts:` relies on
+tombstone pruning (§9) advancing `min_valid_rev` across `team_visibility_tombstones`
+as well as ordinary row tombstones. Any row emitted on page 1 was live at
+`snapshot_head_rev`, so any subsequent delete, purge, or visibility eviction
+must have `rev > snapshot_head_rev` and cannot be pruned without pushing
+`min_valid_rev > snapshot_head_rev`.
 
 **Visibility transitions and reseed mechanics** (why a plain `rev > cursor`
 filter is insufficient):
@@ -683,12 +737,18 @@ filter is insufficient):
 | Event | Server action (under `sync_state` lock) | Effect on teammates' `/v1/team/changes` | Effect on acting user's `/v1/team/changes` |
 | --- | --- | --- | --- |
 | **Flag-off** (`share_with_team`: `true → false`) | Set `share_with_team = false`; upsert `team_visibility_tombstones (tenant_id, user_id, rev = next_rev)`. No-op if already `false`. | Incremental (and in-flight snapshot) pulls receive `team_member` `deleted: true` and evict all cached rows of that user; no further rows of that user are emitted. | Unchanged (user still sees teammates who share). |
-| **Flag-on** (`share_with_team`: `false → true`) | Set `share_with_team = true`; delete `(tenant_id, user_id)` from `team_visibility_tombstones`; increment `tenants.team_reseed_epoch`. No-op if already `true`. | Existing cursors carry the old `team_reseed_epoch` → `410 cursor_expired` (`reason: "team_changed"`) → snapshot pull exposes **all** of the user's live annotations and positions even though their `rev`s precede the old cursor. | Unchanged. |
+| **Flag-on** (`share_with_team`: `false → true`) | Set `share_with_team = true`; when `disabled_at IS NULL` (user becomes eligible; disabled callers already get `401 user_disabled`), delete `(tenant_id, user_id)` from `team_visibility_tombstones` and increment `tenants.team_reseed_epoch`. No-op if already `true`. | Existing cursors carry the old `team_reseed_epoch` → `410 cursor_expired` (`reason: "team_changed"`) → snapshot pull exposes **all** of the user's live annotations and positions even though their `rev`s precede the old cursor. | Unchanged. |
 | **Member disabled** (`disabled_at` set) | Upsert `team_visibility_tombstones (tenant_id, user_id, rev = next_rev)`. | Same as flag-off: teammates receive `team_member` `deleted: true` and evict cached rows. | User's tokens get `401 user_disabled`. |
-| **Member re-enabled** (`disabled_at` cleared) | Delete `(tenant_id, user_id)` from `team_visibility_tombstones`; if `share_with_team = true`, increment `tenants.team_reseed_epoch`. | If `share_with_team = true`, teammates get `410` (`team_changed`) and reseed. | Resumes normal sync on next login. |
+| **Member re-enabled** (`disabled_at` cleared) | Clear `disabled_at`. **Only if `share_with_team = true`** (user becomes eligible again): delete `(tenant_id, user_id)` from `team_visibility_tombstones` and increment `tenants.team_reseed_epoch`. If `share_with_team = false` (user remains hidden/ineligible), preserve any existing `(tenant_id, user_id)` row in `team_visibility_tombstones` untouched and do not increment `team_reseed_epoch`. | If `share_with_team = true`, teammates get `410` (`team_changed`) and reseed. If `share_with_team = false`, teammates that have not yet polled still receive the preserved `team_member` eviction tombstone and never retain cached private rows. | Resumes normal sync on next login. |
 | **Member joins team** (`user add --tenant` / `team add`) | Delete any stale `(target_tenant, user_id)` from `team_visibility_tombstones`; increment `target_tenant.team_reseed_epoch`. | Existing teammates get `410` (`team_changed`) and refresh roster/snapshot. | Joiner's old cursor embeds old `tenant_id` → `410` (`team_changed`) → snapshot pull exposes all existing teammates' shared rows even with `rev`s preceding the joiner's old cursor. |
 | **Member leaves / removed** (`team remove`) | Move user to new solo tenant; upsert `team_visibility_tombstones (old_tenant, user_id, rev = next_rev)`; tombstone leaver's live per-user rows on old team's books (§3.1). | Former teammates receive `team_member` `deleted: true` and evict all cached rows of the leaver. | Leaver's cursor embeds `old_tenant` ≠ new solo tenant → `410` (`team_changed`) → empty snapshot evicts all cached rows of former teammates. |
 | **Teammate delete or book purge** | Normal row tombstone with new `rev`. | Eligible teammates' deleted rows appear as `team_annotation` / `team_position` with `deleted: true`. | Same via caller's own feed (§7.2). |
+
+*Invariant:* A `team_visibility_tombstones` row is never deleted while the user
+remains ineligible unless `tenants.team_reseed_epoch` is incremented in the
+same transaction (invalidating all teammate cursors in that tenant). This
+guarantees that disable → re-enable on a user with `share_with_team = false`
+cannot erase an undelivered eviction.
 
 `GET /v1/team/changes` does **not** update `devices.last_pull_rev` (it may bump
 `devices.last_seen_at`), and it does not return a push `epoch` (push `epoch`
@@ -743,13 +803,15 @@ server row. Devices never merge independently, so they cannot disagree.
 
 | Item | Rule |
 | --- | --- |
-| Tombstones | Annotation rows with `deleted_at`, book rows with `purged_at`, position and book state rows with `deleted_at` (purge only). Payload nulled except ids and `book_id`. They appear in the feed as `"deleted": true`. |
-| Retention | `BOOKSYNC_TOMBSTONE_RETENTION_DAYS` (default 180). A daily in-process job (and CLI `booksync sync prune`) hard-deletes older tombstones of every user and sets the server-wide `sync_state.min_valid_rev = GREATEST(min_valid_rev, <highest pruned rev>)`. In one transaction it deletes child tombstones (annotations, book states, positions) before book tombstones, and takes the highest pruned rev across all four tables, so a foreign key never blocks the delete or cascades away a higher-rev child unseen. |
-| Stale cursor | `410 cursor_expired` per the checks in §7.2 (pull) and §7.3 (push). The `reason` selects one of the two reconciliations below. |
-| Full resync, `reason: "pruned"` | The server deleted data the client missed. Client pulls with no cursor (snapshot mode, §7.2) until `has_more=false`, staging the ids it sees. Snapshot pages are not checked against `min_valid_rev`, and the last page returns an incremental cursor at `head_rev`, so this always terminates. Then, in one local transaction: upsert all seen rows as server baselines (rows with pending outbox ops keep their local values, §16.4); delete local synced rows (ones that have a server rev) that were not seen and have no pending ops; keep rows that exist only in the outbox (never pushed). Then store the new cursor and epoch, and push the outbox unchanged. The epoch is the same, so existing ops stay valid. |
+| Tombstones | Annotation rows with `deleted_at`, book rows with `purged_at`, position and book state rows with `deleted_at` (purge or team leave), and `team_visibility_tombstones` (`rev`, `updated_at`) for teammate visibility eviction (§7.4). Payload nulled except ids and `book_id`. They appear in the feed as `"deleted": true`. |
+| Retention | `BOOKSYNC_TOMBSTONE_RETENTION_DAYS` (default 180). A daily in-process job (and CLI `booksync sync prune`) hard-deletes older tombstones of every user and tenant (using `deleted_at` / `purged_at`, and `updated_at` on `team_visibility_tombstones`) and sets the server-wide `sync_state.min_valid_rev = GREATEST(min_valid_rev, <highest pruned rev>)`. In one transaction it deletes child tombstones (`annotations`, `book_states`, `positions`) before `books` tombstones, deletes old `team_visibility_tombstones`, and takes the highest pruned rev across all five tables, so a foreign key never blocks the delete, cascades never hide a higher-rev child, and paused `ts:` snapshots or stale `ti:` cursors always detect pruned visibility markers (§7.4). |
+| Stale cursor | `410 cursor_expired` per the checks in §7.2 (pull) and §7.3 (push). The `reason` selects one of the four reconciliations below. |
+| Full resync, `reason: "pruned"` | The server deleted data the client missed. Client pulls with no cursor (snapshot mode, §7.2) until `has_more=false`, staging the ids it sees. Snapshot pages are not checked against `min_valid_rev`, and the last page returns an incremental cursor at `head_rev`, so this always terminates. Then, in one local transaction: upsert all seen rows as server baselines (rows with pending outbox ops keep their local values, §16.4); delete local synced rows (ones that have a server rev) that were not seen and have no pending ops; keep rows that exist only in the outbox (never pushed). Then store the new cursor, `epoch` and `tenant_id`, and push the outbox unchanged. The epoch is the same, so existing ops stay valid. |
+| Full resync, `reason: "tenant_changed"` | The user switched tenants (left a team or joined a new tenant) while the server epoch stayed the same. Client pulls a full snapshot (`GET /v1/sync/changes` with no cursor) until `has_more=false`. In one local transaction: apply all returned rows (including payload-free tombstones on old team books); delete locally cached synced books (those with a prior server `rev`/`book_id`, along with their cached EPUBs and covers), synced rows, and pending outbox ops targeting those evicted old-tenant books that are absent from the new tenant's snapshot; keep never-synced local-only books and their unsynced outbox ops (never uploaded to the old tenant); store the new cursor, `epoch` and `tenant_id`. Then perform a full teammate-feed snapshot (`GET /v1/team/changes` without cursor) and refresh `GET /v1/team` (§7.4), and push any remaining outbox ops. |
 | Device staleness | `GET /v1/devices` shows `last_pull_rev` and `last_seen_at`, so a user can see which device would need a full resync. Pruning does not wait for stale devices. `min_valid_rev` is server-wide, so a device idle past retention resyncs even if only another user's tombstones were pruned; that costs a snapshot, nothing more. |
-| Full resync, `reason: "epoch_changed"` | The server was restored from a backup and *lost* data that the clients still hold, so nothing is deleted locally. After restoring, the operator runs `booksync sync reset-epoch`, which changes the one server-wide epoch (the `rev > head_rev` checks are only a backstop for a forgotten reset; they can't catch it once new writes push `head_rev` past old revs). The client: (1) pulls a snapshot as above, without deleting anything; (2) **discards its whole outbox and rebuilds it from local state**, never editing an old op. It enqueues, with fresh `op_id`s and `base_rev` 0: an upload for each local book not in the snapshot; one upsert per local row not in the snapshot (and with no tombstone there) carrying all its fields, with the book given as `book: {sha256}`; one upsert per seen row that had pending changes, carrying only the changed fields; one delete per pending local delete; and the local position of each book it had changed. Uploads go first, then one op per row, so there is never an update ahead of its create. (3) Stores the new cursor and epoch and pushes. `base_rev` 0 is conservative: these writes win only over fields nobody else has written since the restore (notes still merge). Restores are rare in a personal server, so this path favours being simple and lossless over being clever. |
-| Local book files | A full resync never deletes a local book file the user hasn't removed on this device. A book whose server tombstone is in the snapshot is removed from the library; its file may be kept as an orphan import at the client's discretion. |
+| Full resync, `reason: "epoch_changed"` | Same-tenant restore (or first upgrade from a legacy 3-part pre-tenant cursor with no stored `tenant_id`, §5.1): the server was restored from a backup and *lost* data that the clients still hold, so nothing is deleted locally. After restoring, the operator runs `booksync sync reset-epoch`, which changes the one server-wide epoch (the `rev > head_rev` checks are only a backstop for a forgotten reset; they can't catch it once new writes push `head_rev` past old revs). The client: (1) pulls a snapshot as above; **if the client already had a stored `tenant_id` and it differs from the snapshot response's `tenant_id`** (e.g. `epoch_changed` was returned by `POST /v1/sync/push` after a simultaneous tenant switch and restore), stop here and run combined `tenant_and_epoch_changed` recovery below instead of uploading old-tenant books; (2) otherwise, without deleting anything, **discards its whole outbox and rebuilds it from local state**, never editing an old op. It enqueues, with fresh `op_id`s and `base_rev` 0: an upload for each local book not in the snapshot; one upsert per local row not in the snapshot (and with no tombstone there) carrying all its fields, with the book given as `book: {sha256}`; one upsert per seen row that had pending changes, carrying only the changed fields; one delete per pending local delete; and the local position of each book it had changed. Uploads go first, then one op per row, so there is never an update ahead of its create. (3) Stores the new cursor, `epoch` and `tenant_id` and pushes. `base_rev` 0 is conservative: these writes win only over fields nobody else has written since the restore (notes still merge). Restores are rare in a personal server, so this path favours being simple and lossless over being clever. |
+| Full resync, `reason: "tenant_and_epoch_changed"` | **Combined recovery** when both tenant membership and server epoch changed (signaled directly by `GET /v1/sync/changes` on a 4-part cursor, or detected during `epoch_changed` recovery when the snapshot's `tenant_id` differs from the client's stored `tenant_id`). Membership and old-tenant state MUST be reconciled **before** rebuilding the outbox so former team books are never copied into the new tenant: (1) pull a full snapshot (`GET /v1/sync/changes` with no cursor) until `has_more=false`; (2) in one local transaction, apply all returned rows (including any payload-free tombstones on old team books), evict all locally cached synced books (those with a prior server `rev`/`book_id`, along with their cached EPUBs and covers) and synced rows absent from the new tenant's snapshot, and **discard the entire old outbox** (including all pending ops targeting evicted old-tenant books — never re-upload evicted old-tenant books into the new tenant); (3) rebuild the outbox with fresh `op_id`s and `base_rev` 0 (never editing an old op) **only** for remaining non-evicted local state: an upload plus full-field upserts (`book: {sha256}`) for each **never-synced** local-only book (imported offline, never synced to the old tenant) and its unsynced rows, plus changed-field upserts, pending deletes, and changed positions for live rows actually present in the new tenant's snapshot (uploads first, then one op per row); (4) store the new cursor, `epoch` and `tenant_id` in the same local transaction, perform a full teammate-feed snapshot (`GET /v1/team/changes` without cursor) and refresh `GET /v1/team` (§7.4), and push the rebuilt outbox. |
+| Local book files | On same-tenant resyncs (`pruned`, `epoch_changed`), a full resync never deletes a local book file the user hasn't removed on this device; a book whose server tombstone is in the snapshot is removed from the library, and its file may be kept as an orphan import at the client's discretion. On tenant switches (`tenant_changed`, `tenant_and_epoch_changed`), cached EPUBs and covers of evicted old-tenant books are removed from the synced library (Q15, §18) and MUST NOT be re-uploaded into the new tenant; never-synced local imports remain untouched. |
 
 ## 10. Book upload and download
 
@@ -1096,7 +1158,7 @@ RFC 9457 `application/problem+json`, with a stable machine-readable `code`:
 | 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token (`PATCH /v1/me` requires `write` scope only, not a device token) |
 | 404 | `not_found`, `no_cover` | Also for cross-tenant resources (books, files, covers, search `book_id`, `/team/positions`, `/team/annotations`, `/text`, `/toc`) and other users' per-user resources (devices, tokens, uploads — including sessions from a prior tenant — and annotations, including teammate-only annotation IDs on `/v1/annotations/{id}`); never `403`, so IDs never leak across tenants or users. Books within the caller's own tenant are shared among teammates. `no_cover` is returned only when the book exists in the caller's tenant without a cover. |
 | 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken` | |
-| 410 | `cursor_expired` (`reason`: `pruned`, `epoch_changed`, `tenant_changed` per §7.2, or `team_changed` per §7.4), `gone` | |
+| 410 | `cursor_expired` (`reason`: `pruned`, `epoch_changed`, `tenant_changed`, `tenant_and_epoch_changed` per §7.2, or `team_changed` per §7.4), `gone` | |
 | 413 | `payload_too_large` | |
 | 415 | `unsupported_media_type` | |
 | 416 | `range_not_satisfiable` | |
@@ -1138,12 +1200,18 @@ client:
      `profileKey` + anchor hash; sync apply must upsert by `highlightId` so
      a second device's highlight of the same passage isn't dropped.
 5. **Sync loop.** Push outbox (in enqueue order, with the `epoch` stored
-   alongside the cursor) → pull until `has_more=false` → repeat if the
-   outbox grew. Triggers: launch, foreground, background refresh, after a
+   alongside the cursor and `tenant_id`) → pull until `has_more=false` → repeat
+   if the outbox grew. Triggers: launch, foreground, background refresh, after a
    debounced position change (≥ 5 s idle or on leaving the book), and after
    any annotation edit. On `410`, full-resync per §9: `pruned` deletes unseen
-   synced rows and keeps the outbox; `epoch_changed` deletes nothing and
-   rebuilds the outbox with fresh op ids. Then push.
+   synced rows and keeps the outbox; `tenant_changed` evicts old-tenant synced
+   books/rows and resyncs the teammate feed; `epoch_changed` deletes nothing
+   and rebuilds the outbox with fresh op ids when `tenant_id` is unchanged (or
+   switches to combined `tenant_and_epoch_changed` recovery if the snapshot's
+   `tenant_id` differs from the stored `tenant_id`); `tenant_and_epoch_changed`
+   evicts old-tenant synced books/rows first and rebuilds the outbox only for
+   never-synced local books and seen rows before resyncing the teammate feed.
+   Then push.
 6. **Position offers.** The client keeps its local position whenever the
    server holds a different one from another device that it cannot simply
    adopt: a push returned `conflict`, or a pulled position arrived while the
@@ -1230,7 +1298,7 @@ in.
 | Q12 | Who can add or remove team members? | **Server admin via CLI only; no invite API in v1** (default, **owner-may-flip**; 2026-12-06). Managed with `booksync tenant add`, `booksync user add [--tenant]`, `booksync team add`, and `booksync team remove` (§3.1). |
 | Q13 | Teammate visibility opt-out granularity? | **One per-user `share_with_team` flag, `true` by default** (default, **owner-may-flip**; 2026-12-06). Not per-book or per-teammate; toggled via `PATCH /v1/me` (§3.1, §7.4, §11). |
 | Q14 | Can note text be hidden while highlight position stays visible? | **No — all or nothing** (default, **owner-may-flip**; 2026-12-06). `share_with_team` covers annotations (including note text) and current reading positions together (§3.1, §7.4, §11). |
-| Q15 | Leaving a team: does a leaver keep a copy of the books? | **No — move the user to a new solo tenant without copying books** (default, **owner-may-flip**; 2026-12-06). Former teammates lose visibility of their rows via `team_visibility_tombstones` (§7.4); the leaver's own positions, book states and annotations on the old team's books are tombstoned (payload-free, deliverable via `user_id` scoping in §7.2), and cached old books are reconciled via `410 cursor_expired` (`reason: "tenant_changed"`). |
+| Q15 | Leaving a team: does a leaver keep a copy of the books? | **No — move the user to a new solo tenant without copying books** (default, **owner-may-flip**; 2026-12-06). Former teammates lose visibility of their rows via `team_visibility_tombstones` (§7.4); the leaver's own positions, book states and annotations on the old team's books are tombstoned (payload-free, deliverable via `user_id` scoping in §7.2), and cached old books are reconciled via `410 cursor_expired` (`reason: "tenant_changed"`, or `"tenant_and_epoch_changed"` if an epoch change coincided). |
 | Q16 | Do teammates see each other's `favorite` / book states? | **No** (default, **owner-may-flip**; 2026-12-06). `book_states` (and `device_positions`) are never exposed via `/v1/team/*` (§5, §7.4, §11). |
 | Q17 | What happens to teammate visibility for a `disabled_at` user? | **Hidden from teammates** (default, **owner-may-flip**; 2026-12-06). Disabling a user emits a `team_visibility_tombstones` entry and omits them from `GET /v1/team` and `/v1/team/*` without destroying their rows; re-enabling reseeds teammates if `share_with_team = true` (§3.1, §7.4, §11). |
 | Q18 | Does `PATCH /v1/me` (`share_with_team`) require a `device`-kind token? | **No — requires `write` scope, allows both `device`- and `api`-kind tokens** (default, **owner-may-flip**; 2026-12-06; §3.1, §11). |
@@ -1311,3 +1379,14 @@ dedup (§10.1, §10.2). Pruning deletes child tombstones before books and
 takes the highest rev across all four tables (§9, 0010). Book-state wording
 added to §1, §3.1, §7.3, §8, §11, §13 and §16.7; 0008, 0009 and 0010 task
 lists updated.
+
+### Fourth round — tenants and teams review (PR #15)
+
+Cross-vendor review of PR #15 (task 0014). Blocking P2 findings fixed:
+
+| # | Finding | Change |
+| --- | --- | --- |
+| F1 | Teammate snapshot continuation excluded row/purge tombstones, permanently retaining mid-snapshot deletions, and `ts:` skipped `min_valid_rev` across paused-snapshot pruning | Split §7.4 snapshot mode so `ts:` continuation includes ordinary row tombstones (including on purged books) alongside `team_visibility_tombstones`, and embed `snapshot_head_rev` in `ts:` checked against `min_valid_rev ≤ snapshot_head_rev` (avoiding `410` loops on old live rows while catching pruned post-start tombstones/visibility markers); include `team_visibility_tombstones` in §9 pruning's `min_valid_rev` advance. |
+| F2 | Re-enabling a disabled user with `share_with_team = false` deleted their visibility tombstone without bumping `team_reseed_epoch`, erasing undelivered evictions | Updated §7.4 transition table (and §3.1) so re-enabling deletes `team_visibility_tombstones` and increments `team_reseed_epoch` only when `share_with_team = true`; when `share_with_team = false`, the marker stays intact so teammates that have not polled still evict cached rows. |
+| F3 | Idempotency replay from `applied_ops` could return old-tenant `conflict`/`merged` payloads after `booksync team remove` | Added `tenant_id NOT NULL → tenants` to `applied_ops` (§5, §5.1) while keeping PK `(user_id, op_id)` for cross-tenant duplicate-write protection and `op_id_reused` checks; replay in §7.3 re-checks `applied_ops.tenant_id == caller.tenant_id` and current target authorization before returning stored payloads, returning `{"op_id": …, "status": "gone", "replayed": true}` without re-executing when unauthorized. |
+| F4 | When `epoch_changed` and `tenant_changed` coincided, `epoch_changed` won and its recovery copied old-team books into the new tenant | Added `tenant_id` to every `GET /v1/sync/changes` response (stored atomically with cursor and `epoch`), added `tenant_and_epoch_changed` before `epoch_changed` in §7.2 validation, and specified combined recovery in §9 (and §7.3, §15, §16.5) that reconciles membership and evicts old-tenant synced books/rows before rebuilding the outbox only for never-synced local books and seen rows—including when `epoch_changed` arrives from `POST /v1/sync/push`. |
