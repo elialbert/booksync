@@ -74,26 +74,49 @@ separate process leaves shpindex MIT.
        - `--as` about 2 GiB
        - `--cpu` = timeout + 10 s
        - `--fsize` = `BOOKSYNC_MAX_UPLOAD_MB`
-     - **Aggregate disk bound.** The convert work dir is a dedicated tmpfs
-       with a size cap (compose `tmpfs:` mount for the app service, e.g.
-       `/var/lib/shpindex/convert`, size from `BOOKSYNC_CONVERT_SPOOL_MB`,
-       default 1024). A runaway conversion fills only that mount and fails,
-       and never touches `data_dir`. Document the mount in the README; tests
-       just use a temp dir.
-     - Use a minimal environment: `PATH`, `HOME` set to the temp dir,
-       `QT_QPA_PLATFORM=offscreen` and `TMPDIR` set to the temp dir. Pass no
-       DB URL and no secrets.
-     - The current working directory is a fresh temp dir under
-       `data_dir/convert/`. It contains only the input copy, and it is removed
-       on every path.
-     - Capture stdout/stderr to files in that temp dir, read back at most
-       4 KiB, and log a truncated tail.
-     - Network: Calibre doesn't need it, so document in the spec that the
-       converter runs with no network expectation. Hard network isolation
-       is out of scope, because the app container's network is shared;
-       note it as a follow-up in the task report.
-     - Before converting, check free disk space in `data_dir` (at least
-       3× the input size); if there isn't enough, fail with `503`.
+     - **Isolation: a separate `converter` service.** The parser never runs
+       in the app container. Compose adds a `converter` service built from the
+       same image (entrypoint `booksync converter-serve`) with:
+       - `network_mode: none`
+       - `read_only: true`, `cap_drop: [ALL]`,
+         `security_opt: [no-new-privileges:true]`, non-root user
+       - `mem_limit` (e.g. 2g) and `pids_limit` (e.g. 128); `tmpfs: /tmp`
+         with a small size cap
+       - no `data_dir` volume, no `.env`, no DB URL, no secrets
+       - one shared mount: the **spool**, a named volume with tmpfs driver
+         options and a size cap (`driver_opts: {type: tmpfs, device: tmpfs,
+         o: "size=${BOOKSYNC_CONVERT_SPOOL_MB:-1024}m,uid=…,mode=0700"}`),
+         mounted at `/var/lib/shpindex/convert` in both `app` and `converter`.
+         The size cap is the aggregate disk bound: a runaway conversion fills
+         only the spool and fails, and never touches `data_dir`.
+     - **Protocol.** The app copies the input into a fresh job dir in the
+       spool (`<spool>/<uuid>/in.<ext>`), then sends one JSON request line
+       (`{"job": "<uuid>", "ext": "mobi"}`) over a Unix socket at
+       `<spool>/converter.sock` and reads one JSON reply line
+       (`{"ok": true}` or `{"ok": false, "error": "…"}`). The converter
+       validates the job id (UUID only, no paths), runs the launcher below
+       inside that job dir, and writes `out.epub` there. The app reads the
+       result and removes the job dir on every path. The app-side timeout
+       is `BOOKSYNC_CONVERT_TIMEOUT_S` + 15 s; a dead or missing converter
+       → `422 conversion_failed` and a logged error.
+     - **In the converter**, `converter-serve` handles one job per
+       connection, at most `BOOKSYNC_CONVERT_CONCURRENCY` at a time, using:
+       - the `prlimit` launcher above, with `start_new_session=True` and
+         the process group killed on timeout
+       - a minimal env: `PATH`, `HOME` and `TMPDIR` set to the job dir,
+         `QT_QPA_PLATFORM=offscreen`
+       - stdout/stderr to files in the job dir, at most 4 KiB read back
+         into the error reply and logs
+     - The converter is a seam: the app talks to a `Converter` interface,
+       with the socket client as the production implementation. Tests
+       inject a fake; one test runs `converter-serve` in-process on a temp
+       dir with a fake `ebook-convert` script to cover the protocol, job-id
+       validation and timeout kill.
+     - Single-container / non-compose runs: if the socket is absent, MOBI
+       uploads fail with `422 conversion_failed` (no in-process fallback).
+       Document this in the README.
+     - Before converting, check free space in the spool (at least 3× the
+       input size); if there isn't enough, fail with `503`.
    - Both upload paths (single-shot and the final resumable PATCH) and the
      web UI upload use it. The web UI file picker accepts `.mobi,.azw,.azw3`.
    - Store the `original` blob and row in the same transaction as the book.
@@ -105,6 +128,12 @@ separate process leaves shpindex MIT.
      is smaller and works headless). Report the image-size delta in the task
      report.
    - The container runs as a non-root user. If it already does, keep it.
+   - Add the `converter` service and the tmpfs spool volume to
+     `docker-compose.yml` as described above, and verify with
+     `docker compose up` that the app reaches it, that
+     `docker compose exec converter python -c "import socket; socket.create_connection(('1.1.1.1', 53), 2)"`
+     fails, and that a real MOBI upload converts. Paste the results into the
+     task report.
 4. **Tests.**
    - Unit tests with a fake converter (injected or monkeypatched) for:
      - success
@@ -129,4 +158,4 @@ separate process leaves shpindex MIT.
 - Client (shpindle) changes.
 - Re-converting existing books.
 - Exposing originals for download.
-- Hard network/filesystem sandboxing (bwrap/seccomp); a follow-up.
+- seccomp/AppArmor profiles beyond Docker defaults.
