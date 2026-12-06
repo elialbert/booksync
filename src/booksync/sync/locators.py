@@ -8,7 +8,9 @@ from urllib.parse import unquote, urlsplit
 from booksync.errors import ApiError
 
 
-def validate_locator(locator: object) -> float | None:
+def validate_locator(
+    locator: object, *, require_progression: bool = False
+) -> float | None:
     """Validate a locator and return its optional totalProgression."""
 
     def invalid() -> None:
@@ -47,6 +49,8 @@ def validate_locator(locator: object) -> float | None:
         invalid()
     locations = locator.get("locations", {})
     if not isinstance(locations, dict):
+        invalid()
+    if require_progression and "progression" not in locations:
         invalid()
     for field in ("progression", "totalProgression"):
         if field in locations:

@@ -57,6 +57,10 @@ class Annotation(Base):
     style: Mapped[str | None] = mapped_column(Text)
     note: Mapped[str | None] = mapped_column(Text)
     title: Mapped[str | None] = mapped_column(Text)
+    strokes: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
+    opacity: Mapped[float | None] = mapped_column(Double)
+    width: Mapped[float | None] = mapped_column(Double)
+    layout: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     client_data: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     field_meta: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
     created_device_id: Mapped[UUID | None]
@@ -70,7 +74,9 @@ class Annotation(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
-        CheckConstraint("kind IN ('highlight', 'note', 'bookmark')", name="kind"),
+        CheckConstraint(
+            "kind IN ('highlight', 'note', 'bookmark', 'ink')", name="kind"
+        ),
         ForeignKeyConstraint(
             ["created_device_id", "user_id"], ["devices.id", "devices.user_id"]
         ),

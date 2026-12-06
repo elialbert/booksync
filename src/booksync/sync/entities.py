@@ -11,6 +11,10 @@ ANNOTATION_FIELDS = (
     "style",
     "note",
     "title",
+    "strokes",
+    "opacity",
+    "width",
+    "layout",
     "client_data",
     "client_created_at",
 )
