@@ -51,9 +51,17 @@ Contents: [1 Principles](#1-principles) ·
 
 | Entity | Notes |
 | --- | --- |
-| **User** | A member of the household. A server may have several; they share one library (§4) and each has their own devices, tokens, positions, book states (`favorite`), annotations and (later) reading sessions. No self-registration and no user-management API in v1: users are created with the CLI (`booksync user add <name>`). A user with `disabled_at` set cannot log in, and all their tokens get `401 user_disabled`. |
+| **Tenant** | A library owner: either a solo user's personal tenant or a multi-user **team** (a team *is* a tenant; a solo user is a tenant of one). Each tenant owns one isolated library (§4). Users belong to one tenant in v1 (Q11, §18, owner-may-flip). Created with `booksync tenant add <name>` or implicitly on `booksync user add <name>`. |
+| **User** | Belongs to exactly one tenant. Members of the same tenant share that tenant's library (§4); each user keeps their own devices, tokens, positions, book states (`favorite`), annotations and (later) reading sessions. Carries `share_with_team` (default `true`, owner-may-flip; Q13–Q14, §18): on a team, other members can view the user's annotations and current reading positions read-only while `share_with_team` is `true` (§7.4, §11). No self-registration and no user-, tenant- or invite-management API in v1 (Q12, §18, owner-may-flip): managed via CLI only. A user with `disabled_at` set cannot log in, all their tokens get `401 user_disabled`, and they are hidden from teammates (treated as ineligible for teammate visibility, emitting a visibility tombstone; re-enabling reseeds teammates if `share_with_team` is `true`; Q17, §18, owner-may-flip). |
 | **Device** | One install of a client, or one agent/script identity. Every token is bound to exactly one device, so every write has a `device_id`. |
 | **Token** | Opaque bearer secret, `bks_` + 32 random bytes base32 (no padding). The server stores only `sha256(token)` and an 8-char display prefix. Long-lived, revocable, optional expiry. No JWT, no refresh tokens. |
+
+CLI management (server admin only; no invite API in v1):
+
+- `booksync tenant add <name>` — creates a new tenant with unique case-insensitive `name`.
+- `booksync user add <name> [--tenant <tenant>]` — creates a user (`share_with_team = true`). Without `--tenant`, creates a new solo tenant (named `<name>`, or `<name>-<short-id>` if taken) and places the user in it. With `--tenant` (name or UUID), adds the user to that existing tenant and bumps its `team_reseed_epoch` (§7.4).
+- `booksync team add <tenant> <user>` — moves an existing user into `<tenant>` (name or UUID). **Default (owner-may-flip; Q19, §18):** if the user's current tenant has any non-purged books (`books` with `purged_at IS NULL`) or other members, reject the move with a clear CLI error (no implicit book transfer or library merge; leaving another team must go through `booksync team remove` first). For a solo user whose prior tenant has no non-purged books, moves the user under the `sync_state` lock, discards any open `uploads` in the prior tenant, clears any stale `team_visibility_tombstones` row for `(target_tenant, user)`, and increments `target_tenant.team_reseed_epoch`.
+- `booksync team remove <tenant> <user>` — removes `<user>` from `<tenant>` (rejected if `<user>` is the sole member of `<tenant>`, to avoid orphaning a library). **Default (owner-may-flip; Q15, §18):** under the `sync_state` lock, creates a new solo tenant for `<user>` without copying books, moves `users.tenant_id`, discards any open `uploads` of `<user>` in `<tenant>`, records a `team_visibility_tombstones` entry in `<tenant>` (so former teammates evict `<user>`'s cached rows, §7.4), tombstones `<user>`'s live `positions`, `book_states` and `annotations` on `<tenant>`'s books (payload-free, distinct consecutive revs; delivered to `<user>` via §7.2), and deletes `<user>`'s `device_positions` on those books.
 
 Token kinds and scopes:
 
@@ -62,15 +70,20 @@ Token kinds and scopes:
 | `device` | `POST /v1/auth/login` | `read write` | the logging-in device (created or reused) |
 | `api` | `POST /v1/tokens`, or CLI `booksync token add <user> <name>` | `read` (opt-in `write`) | a new device row with `platform: "agent"` |
 
-Scopes: `read` (all GETs and pulls) and `write` (push, upload, PATCH/DELETE).
-`write` covers the whole shared library: any user can add a book, edit its
-metadata, remove or purge it (household trust; no per-book permissions).
+Scopes: `read` (all GETs and pulls, including `/v1/me`, `/v1/team`, teammate book reads, and `/v1/team/changes`) and `write` (push, upload, PATCH/DELETE, including `PATCH /v1/me`).
+`write` covers the whole **tenant** library: any member of the tenant can add a
+book, edit its metadata, remove or purge it (team trust; no per-book
+permissions within a tenant, and strict isolation between tenants).
+`PATCH /v1/me` (toggling `share_with_team`) requires `write` scope and by
+default allows both `device`- and `api`-kind tokens, with no additional
+device-kind restriction (Q18, §18, owner-may-flip).
 **Credential management** (`POST /v1/tokens`, `DELETE /v1/tokens/{id}`,
 `PATCH`/`DELETE /v1/devices/{id}`) and **book purge**
 (`DELETE /v1/books/{id}?purge=true`) additionally require a `device`-kind
 token, so a leaked agent token cannot mint tokens, revoke the user's phone,
-or irreversibly delete every user's annotations on a book. Agent tokens with
-`write` can still remove (reversibly).
+or irreversibly delete every team member's annotations on a book. Agent tokens
+with `write` can still remove (reversibly). There is no write scope or route
+for modifying a teammate's annotations or positions.
 
 ### 3.2 Native app flow
 
@@ -103,11 +116,13 @@ POST /v1/auth/login
 Login is rate-limited (default 10 failures per 10 min per username and per
 client IP; `429 rate_limited`). The client IP is taken from
 `X-Forwarded-For` only when the peer is in `BOOKSYNC_TRUSTED_PROXIES`
-(otherwise one bad login behind a reverse proxy would lock out the
-household); the in-memory limiter map is bounded and evicts old entries.
+(otherwise one bad login behind a reverse proxy would lock out all users on
+the server); the in-memory limiter map is bounded and evicts old entries.
 Passwords are hashed with Argon2id.
-`POST /v1/auth/logout` revokes the calling token. `GET /v1/me` returns the
-user, device and scopes of the calling token.
+`POST /v1/auth/logout` revokes the calling token. `GET /v1/me` (scope `read`)
+returns the user, `tenant_id`, `share_with_team`, device and scopes of the
+calling token; `PATCH /v1/me` (scope `write`, `device`- or `api`-kind token)
+updates the caller's `share_with_team` flag (§11).
 
 ### 3.3 Agent flow
 
@@ -133,60 +148,81 @@ and all its tokens; its history (positions, authored annotations) remains.
 
 | Concept | Definition |
 | --- | --- |
-| **Blob** | Exact bytes, identified by `sha256` (64 lowercase hex) + `size`. Stored once on disk, content-addressed. |
+| **Blob** | Exact bytes, identified by `sha256` (64 lowercase hex) + `size`. Stored once on disk in global content-addressed storage, without `tenant_id`. Never addressed directly by clients; every access goes through a tenant-scoped library row. |
 | **Fingerprint** | `epub:<sha256>:<size>`, identical to VReader's `DocumentFingerprint.canonicalKey` for EPUBs, so the client can match local books without new code. |
-| **Library** | The server's one shared household library. Books, their files and blobs, covers, metadata (including `tags` and `removed`) and full-text search are shared by every user. Positions (with `device_positions` and position offers), book states (`favorite`), annotations and reading sessions are per user. |
-| **Book** | A *logical* book: a library entry with metadata, tags and files, shared by all users, on which each user has their own position and annotations. Server-assigned UUID `book_id`. |
-| **Book file** | A rendition of a book: `(book_id, role, blob)`. v1 has exactly one role, `epub` (the bytes clients read). Future roles: `original` (e.g. MOBI before server-side conversion), alternative EPUB editions. |
+| **Tenant** | The owner of one library: either a solo user (a tenant of one) or a multi-user **team**. Libraries are fully isolated across tenants; a tenant can never learn another tenant's books exist. |
+| **Library** | One tenant's collection of books. Books, their files, covers, metadata (including `tags` and `removed`) and full-text search are scoped to that tenant and shared only among its members. Positions (with `device_positions` and position offers), book states (`favorite`), annotations and reading sessions are per user; on a team, annotations and current positions are readable by teammates by default (§7.4, §11). |
+| **Book** | A *logical* book in one tenant's library: a tenant-scoped entry with metadata, tags and files, shared by members of that tenant, on which each member has their own position, book state and annotations. Server-assigned UUID `book_id`. |
+| **Book file** | A rendition of a book: `(tenant_id, book_id, role, blob)`, constrained so the file and its book belong to the same tenant. v1 has exactly one role, `epub` (the bytes clients read). Future roles: `original` (e.g. MOBI before server-side conversion), alternative EPUB editions. |
 
 Rules:
 
-- **Dedup is library-wide by EPUB sha256.** Uploading bytes the library
-  already has, whoever uploaded them, returns the existing book (`200`,
-  `"deduplicated": true`); a second user's upload of the same file is the
-  same book. If it was removed, it is un-removed as an ordinary
-  `removed=false` write: new `rev` and `field_meta.removed` updated, so every
-  device pulls the change. Two devices (of one user or of two) importing the
-  same file offline converge on one `book_id`.
-- **Skipping an upload by hash is fine.** Every user can already read every
-  book, so knowing a hash grants nothing new (§10.2 `exists`).
+- **Dedup is tenant-wide by EPUB sha256.** Uploading bytes the caller's tenant
+  library already has, whichever team member uploaded them, returns the
+  existing book (`200`, `"deduplicated": true`); a teammate's upload of the
+  same file is the same book. If it was removed, it is un-removed as an
+  ordinary `removed=false` write: new `rev` and `field_meta.removed` updated,
+  so every device in that tenant pulls the change. Two devices (of one user or
+  of teammates) importing the same file offline converge on one `book_id`.
+  Uploading bytes that exist only in *another* tenant's library creates a new
+  `book_id` in the caller's tenant (`201`, `"deduplicated": false`) while
+  reusing the global `blobs` row internally on disk.
+- **Skipping an upload by hash is tenant-scoped.** `POST /v1/uploads` returns
+  `exists` only when the caller's tenant already has a book with that hash;
+  otherwise it starts a normal upload session, just as for an unseen hash
+  (§10.2). A tenant can never probe whether another tenant holds a given file.
 - **Different bytes = different book** in v1, even for the same title
   (Q3, §18).
 - Positions and annotations record `file_sha256`, the rendition they were made
   against, so a later rendition change can be detected and re-anchored by text
   quote.
 - Clients refer to books by `book_id`. Push ops may instead give
-  `"book": {"sha256": "…"}`; the server resolves it in the library. If the
-  library has no such book yet, the op returns `retry` with `book_not_found`
-  (upload first). A `book_id` that doesn't resolve returns `gone`: a client
-  can only hold a server-assigned id the server once issued, so the book was
-  purged.
+  `"book": {"sha256": "…"}`; the server resolves it **only in the caller's
+  tenant library**. If that tenant has no such book yet (even if another tenant
+  does), the op returns `retry` with `book_not_found` (upload first). A
+  `book_id` that doesn't resolve in the caller's tenant returns `gone`
+  (indistinguishable from a purged book, so cross-tenant IDs never leak).
 
 ## 5. Data model
 
-Postgres. **Per-user tables** (`devices`, `tokens`, `positions`,
-`device_positions`, `book_states`, `annotations`, `applied_ops`, `uploads`) carry `user_id`
-and every query on them filters on it. **Library tables** (`blobs`, `books`,
-`book_files`, `book_text`) have no `user_id`: every user sees the same rows.
+Postgres. Tables fall into three scoping tiers:
+
+- **Tenant-scoped library tables** (`tenants`, `books`, `book_files`,
+  `team_visibility_tombstones`): carry `tenant_id` (or `id` on `tenants`).
+  Every query filters by the caller's `tenant_id`.
+- **Global content-addressed storage** (`blobs`, `book_text`): have **no**
+  `tenant_id` and store no duplicate bytes or FTS chunks across tenants.
+  Accessed exclusively through tenant-scoped joins; blob GC checks references
+  across **all** tenants (`book_files.blob_sha256` and `books.cover_sha256`).
+- **Per-user tables** (`users`, `devices`, `tokens`, `positions`,
+  `device_positions`, `book_states`, `annotations`, `applied_ops`, `uploads`):
+  carry `user_id` (and `users` and `uploads` also carry `tenant_id`). All
+  writes and caller REST reads filter by `user_id = caller.id`; teammate
+  read-only views (§7.4, §11) read `positions` and `annotations` only for
+  eligible teammates (`tenant_id = caller.tenant_id`, `share_with_team = true`,
+  `disabled_at IS NULL`, `user_id != caller.id`).
+
 `rev` columns come from the server's single counter (section 7.1), so
-revisions are unique and totally ordered across tables and users.
+revisions are unique and totally ordered across tables, users and tenants.
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
-| `users` | `id uuid PK`, `username text UNIQUE` (case-insensitive), `password_hash`, `created_at`, `disabled_at` | |
+| `tenants` | `id uuid PK`, `name text UNIQUE` (case-insensitive), `team_reseed_epoch bigint NOT NULL DEFAULT 1`, `created_at` | One library per tenant; a solo user is a tenant of one, a team is a multi-user tenant. `team_reseed_epoch` increments whenever teammate visibility expands (§7.4). |
+| `users` | `id uuid PK`, `tenant_id uuid NOT NULL → tenants`, `username text UNIQUE` (case-insensitive), `password_hash`, `share_with_team bool NOT NULL DEFAULT true`, `created_at`, `disabled_at` | Index `(tenant_id)`. One tenant per user in v1 (Q11, §18). `share_with_team` is owner-may-flip (Q13–Q14, §18). |
 | `sync_state` | `id smallint PK CHECK (id = 1)`, `head_rev bigint`, `min_valid_rev bigint`, `epoch text` | Exactly one row, created by the migration: the server-wide revision counter and lock. `epoch` is random, regenerated by `booksync sync reset-epoch` after a database restore. |
 | `devices` | `id uuid PK`, `user_id`, `name`, `platform` (`ios`, `android`, `web`, `agent`, `other`), `client_version`, `created_at`, `last_seen_at`, `last_pull_rev`, `revoked_at` | |
 | `tokens` | `id uuid PK`, `user_id`, `device_id`, `kind`, `name`, `scopes text[]`, `token_hash bytea UNIQUE`, `prefix`, `created_at`, `last_used_at`, `expires_at`, `revoked_at` | |
-| `blobs` | `sha256 char(64) PK`, `size bigint`, `media_type`, `created_at` | Path derived: `<data_dir>/blobs/ab/cd/<sha256>`. |
-| `books` | `id uuid PK`, `rev`, `title`, `sort_title`, `authors jsonb` (list of `{name, sort_name?, role?}`), `language`, `publisher`, `published`, `description`, `series`, `series_index numeric`, `identifiers jsonb`, `tags text[]`, `removed_at`, `cover_sha256 → blobs`, `field_meta jsonb`, `created_at`, `updated_at`, `purged_at` | Metadata initially extracted from the OPF; user edits overwrite. `purged_at` set = tombstone. Index `(rev)`. |
-| `book_files` | `id uuid PK`, `book_id`, `role`, `blob_sha256`, `filename`, `created_at`, `index_state` (`pending`, `ready`, `failed`, `skipped`) | `UNIQUE (blob_sha256)` gives library-wide dedup. |
-| `positions` | PK `(user_id, book_id)`, `rev`, `locator jsonb`, `total_progression double`, `file_sha256`, `device_id`, `client_time`, `updated_at`, `deleted_at` | The current position. **Keyed by book, never by locator.** Index `(user_id, rev)`. |
-| `device_positions` | PK `(user_id, book_id, device_id)`, `locator jsonb`, `total_progression`, `file_sha256`, `client_time`, `received_at` | Last position each device reported, applied or not. Feeds the "furthest read / other device" UI. Not in the feed. |
-| `book_states` | PK `(user_id, book_id)`, `rev`, `favorite bool`, `field_meta jsonb`, `updated_at`, `deleted_at` | The user's own flags on a shared book; v1 has only `favorite`. Created on first write; no row = defaults. `deleted_at` set = tombstone (purge only). Index `(user_id, rev)`. |
-| `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all three kinds. `deleted_at` set = tombstone (payload columns nulled). Index `(user_id, rev)`, `(user_id, book_id)`, `(book_id)` (cross-user purge). |
+| `blobs` | `sha256 char(64) PK`, `size bigint`, `media_type`, `created_at` | Global content-addressed storage (no `tenant_id`). Path derived: `<data_dir>/blobs/ab/cd/<sha256>`. Blob GC deletes a row and file only when unreferenced by any `book_files.blob_sha256` or `books.cover_sha256` across **all** tenants. |
+| `books` | `id uuid PK`, `tenant_id uuid NOT NULL → tenants`, `rev`, `title`, `sort_title`, `authors jsonb` (list of `{name, sort_name?, role?}`), `language`, `publisher`, `published`, `description`, `series`, `series_index numeric`, `identifiers jsonb`, `tags text[]`, `removed_at`, `cover_sha256 → blobs`, `field_meta jsonb`, `created_at`, `updated_at`, `purged_at` | Metadata initially extracted from the OPF; edits overwrite. `purged_at` set = tombstone. `UNIQUE (tenant_id, id)` (for same-tenant FK from `book_files`). Index `(tenant_id, rev)`. |
+| `book_files` | `id uuid PK`, `tenant_id uuid NOT NULL`, `book_id`, `role`, `blob_sha256 → blobs`, `filename`, `created_at`, `index_state` (`pending`, `ready`, `failed`, `skipped`) | Composite FK `(tenant_id, book_id) → books (tenant_id, id)` enforces that a file and its book belong to the same tenant. `UNIQUE (tenant_id, blob_sha256)` gives tenant-wide dedup. Index `(blob_sha256)` for global GC and indexing reuse. |
+| `positions` | PK `(user_id, book_id)`, `rev`, `locator jsonb`, `total_progression double`, `file_sha256`, `device_id`, `client_time`, `updated_at`, `deleted_at` | The current position. **Keyed by book, never by locator.** `deleted_at` set = payload-free tombstone (purge or team leave; `locator`, `total_progression`, `file_sha256`, `device_id`, `client_time` nulled). Index `(user_id, rev)`, `(book_id)`. |
+| `device_positions` | PK `(user_id, book_id, device_id)`, `locator jsonb`, `total_progression`, `file_sha256`, `client_time`, `received_at` | Last position each device reported, applied or not. Feeds the caller's "furthest read / other device" UI. Not in any feed and never exposed to teammates. |
+| `book_states` | PK `(user_id, book_id)`, `rev`, `favorite bool`, `field_meta jsonb`, `updated_at`, `deleted_at` | The user's own flags on a book; v1 has only `favorite`. Created on first write; no row = defaults. Never exposed to teammates (Q16, §18). `deleted_at` set = payload-free tombstone (purge or team leave; `favorite` and `field_meta` cleared). Index `(user_id, rev)`. |
+| `annotations` | PK `(user_id, id)` with client-generated `id uuid`, `book_id`, `kind` (`highlight`, `note`, `bookmark`), `rev`, `locator jsonb`, `total_progression`, `file_sha256`, `color`, `style`, `note text`, `title`, `client_data jsonb`, `field_meta jsonb`, `created_device_id`, `client_created_at`, `created_at`, `updated_at`, `deleted_at` | One table for all three kinds. PK `(user_id, id)` isolates each user's UUID namespace: a caller-owned annotation may share a UUID with a teammate's and never modifies that teammate's row. `deleted_at` set = payload-free tombstone (delete, purge, or team leave; payload columns nulled). Index `(user_id, rev)`, `(user_id, book_id)`, `(book_id)` (purge and teammate queries). |
 | `applied_ops` | PK `(user_id, op_id)`, `payload_hash bytea`, `rev`, `result jsonb`, `created_at` | Push idempotency; decided outcomes only (§7.3). Pruned after 30 days. |
-| `book_text` | PK `(blob_sha256, seq)`, FK `blob_sha256 → blobs ON DELETE CASCADE`, `spine_index`, `href`, `char_start`, `text`, `tsv tsvector` | Search chunks, per blob. `tsv` is `to_tsvector('english', text)` (a stored generated column is fine). GIN index on `tsv`. |
-| `uploads` | `id uuid PK`, `user_id`, `sha256`, `size`, `offset`, `filename`, `expires_at`, `created_at` | Resumable uploads in progress; partial bytes in `<data_dir>/uploads/<id>`. |
+| `book_text` | PK `(blob_sha256, seq)`, FK `blob_sha256 → blobs ON DELETE CASCADE`, `spine_index`, `href`, `char_start`, `text`, `tsv tsvector` | Global search chunks, per blob (no `tenant_id`, no duplicate chunks). `tsv` is `to_tsvector('english', text)` (a stored generated column is fine). GIN index on `tsv`. Queried only via tenant-scoped joins (§12). |
+| `uploads` | `id uuid PK`, `user_id`, `tenant_id uuid NOT NULL → tenants`, `sha256`, `size`, `offset`, `filename`, `expires_at`, `created_at` | Resumable uploads in progress; partial bytes in `<data_dir>/uploads/<id>`. Scoped to `(user_id, tenant_id)`; abandoned if the user switches tenants. |
+| `team_visibility_tombstones` | PK `(tenant_id, user_id)`, `rev bigint`, `updated_at` | Visibility eviction markers for teammates in `tenant_id` who turned off `share_with_team`, were disabled, or left the tenant (§7.4). Index `(tenant_id, rev)`. Pruned alongside other tombstones when `min_valid_rev` advances. |
 
 `field_meta` holds per-field provenance for merge:
 `{"note": {"rev": 1043, "device": "5f0c…"}, "color": {"rev": 1012, "device": "77…"}}`.
@@ -210,9 +246,52 @@ Mutable kinds per annotation field:
 
 `kind`, `book_id` and `client_created_at` are immutable after creation
 (`rejected`, `immutable_field`); resubmitting the same value is allowed.
-Annotation titles and shared book short text (title, series, language, author
+Annotation titles and book short text (title, series, language, author
 names/sort names/roles, and individual tags) are limited to 1024 characters;
-shared book descriptions are limited to 64 KiB of UTF-8 text.
+book descriptions are limited to 64 KiB of UTF-8 text.
+
+### 5.1 Migration from the household model
+
+Existing single-household installs upgrade in one transactional Alembic
+migration so they behave identically after upgrade, with every existing user in
+one shared `"household"` team tenant:
+
+1. **Schema additions:** create `tenants` (case-insensitive unique index on
+   `lower(name)`) and `team_visibility_tombstones`; add nullable `tenant_id` to
+   `users`, `books`, `book_files`, and `uploads`, and add
+   `share_with_team bool NOT NULL DEFAULT true` to `users`.
+2. **Backfill:** if any row exists in `users`, `books`, `book_files`, or
+   `uploads`, insert one default tenant named `"household"`
+   (`team_reseed_epoch = 1`) and backfill `tenant_id` on all existing rows in
+   those four tables to that tenant's ID. `blobs`, `book_text`, and `sync_state`
+   are untouched. Existing clients that present legacy 3-part cursors
+   (`i:<epoch>:<rev>` / `s:<epoch>:<rev>`) receive `410 cursor_expired` with
+   `reason: "epoch_changed"`, prompting one non-destructive full resync to
+   obtain tenant-scoped 4-part cursors (§7.2).
+3. **Constraints and indexes:** mark `tenant_id NOT NULL` with FK to
+   `tenants(id)` on `users`, `books`, `book_files`, and `uploads`; add
+   `UNIQUE (tenant_id, id)` and index `(tenant_id, rev)` on `books` (dropping
+   the old `(rev)` index); replace `book_files`'s FK `book_id → books(id)` with
+   composite FK `(tenant_id, book_id) → books (tenant_id, id)` and replace
+   `UNIQUE (blob_sha256)` with `UNIQUE (tenant_id, blob_sha256)` plus a
+   non-unique index `(blob_sha256)`; add indexes `users(tenant_id)` and
+   `positions(book_id)`.
+
+**Rollback (downgrade):**
+
+1. **Safety pre-check:** abort the downgrade with a clear error if more than
+   one tenant has rows in `users`, `books`, `book_files`, or `uploads`, or if
+   `book_files` contains duplicate `blob_sha256` values. Collapsing multiple
+   tenants back into one household would expose isolated libraries across
+   tenants and violate `UNIQUE (blob_sha256)`.
+2. **Revert schema:** restore `book_files`'s `UNIQUE (blob_sha256)` and
+   single-column FK `book_id → books(id)`; drop `UNIQUE (tenant_id, blob_sha256)`
+   and `books`'s `UNIQUE (tenant_id, id)`; restore `books(rev)` and drop
+   `books(tenant_id, rev)`, `users(tenant_id)`, and `positions(book_id)`; drop
+   `tenant_id` from `uploads`, `book_files`, `books`, and `users`, and drop
+   `share_with_team` from `users`; drop `team_visibility_tombstones` and
+   `tenants`; regenerate `sync_state.epoch` so clients discard 4-part cursors
+   cleanly.
 
 ## 6. Locators
 
@@ -256,24 +335,30 @@ returns byte-for-byte equivalent JSON.
 
 ### 7.1 Revisions
 
-- `sync_state.head_rev` is the server's one counter, shared by all users.
-  Every accepted mutation of a feed entity (book, position, book state,
-  annotation, including deletes) takes `rev = head_rev + 1` via
+- `sync_state.head_rev` is the server's one counter, shared across all tenants
+  and users. Every accepted mutation of a feed entity (book, position, book
+  state, annotation, including deletes, as well as `team_visibility_tombstones`
+  entries) takes `rev = head_rev + 1` via
   `UPDATE sync_state SET head_rev = head_rev + 1 RETURNING head_rev`
   inside the writing transaction.
 - That row lock is held to commit, so all feed writers are serialized and
   **revisions become visible in order**: a reader can never see rev N+1
   committed while rev N is still pending. This is what makes "everything
   after my cursor" safe.
-- One counter rather than one per user because book rows are shared: a book
-  change must land in every user's feed in the same order as that user's own
-  changes, under one cursor. Users of one household server do contend for
-  the lock, but writes are small and rare, so this costs nothing in practice.
+- One server-wide counter rather than one per user or per tenant because
+  tenant books are shared among team members (a book change must land in every
+  member's feed in the same order as that member's own changes, under one
+  cursor) and one counter keeps locking, epochs, and `min_valid_rev` pruning
+  simple. **Cross-tenant disclosure:** a shared counter leaks **gaps only**
+  (and aggregate server-wide write pace across polls) — never entity types,
+  IDs, book existence, users, or payloads. This is **acceptable in v1** for a
+  small self-hosted server where writes are small and rare.
 - A row's `rev` is the rev of its last mutation; earlier revs of that row
   disappear from the feed. The feed is a set of latest states, not an event log.
-- Every mutated row gets its own rev. Bulk mutations (purge) allocate
-  distinct consecutive revs, so `ORDER BY rev LIMIT n` never splits equal
-  revs across pages.
+- Every mutated row gets its own rev. Bulk mutations (book purge, or
+  tombstoning a departing team member's rows on leave) allocate distinct
+  consecutive revs, so `ORDER BY rev LIMIT n` never splits equal revs across
+  pages.
 - A push takes the lock first (`SELECT … FROM sync_state FOR UPDATE`), before reading `applied_ops`, so concurrent retries of one
   `op_id` cannot both pass the idempotency check.
 - A rev is allocated only when a stored value actually changes.
@@ -283,11 +368,29 @@ returns byte-for-byte equivalent JSON.
 `GET /v1/sync/changes?cursor=<opaque>&limit=500` (scope `read`; omit `cursor`
 for a full snapshot). Runs in a `REPEATABLE READ` read-only transaction: one
 snapshot for rows and `head_rev`. Returns rows with `rev >` the cursor's rev
-from `books` (the whole shared library) and from the caller's own
-`positions`, `book_states` and `annotations` (`user_id` = caller), ordered by `rev`, up to
-`limit` (max 1000). Other users' per-user rows never appear.
-Because revs are server-wide, one user's feed has gaps where other users'
-rows took revs; clients MUST NOT assume consecutive revs.
+(or `rev > 0` when `cursor` is omitted) from:
+
+- `books` where `books.tenant_id = caller.tenant_id`, and
+- the caller's own `positions`, `book_states` and `annotations` where
+  `user_id = caller.id` — **without** joining `books.tenant_id = caller.tenant_id`,
+
+ordered by `rev`, up to `limit` (max 1000).
+
+- **Why per-user rows do not join `books.tenant_id`:** when a user leaves or
+  is removed from a team, they move to a new solo tenant without copying the
+  old team's books, and their live `positions`, `book_states` and `annotations`
+  on the old team's books are converted into payload-free tombstones (`deleted:
+  true`, `data: {"book_id": "..."}`, payload columns nulled, distinct
+  consecutive revs; §3.1, §8). Scoping per-user feed queries by `user_id =
+  caller.id` keeps those payload-free tombstones deliverable to the former
+  owner after the tenant switch without exposing any book metadata or content
+  from the old tenant.
+- **No teammate rows here:** other users' per-user rows — including
+  teammates' — never appear in `/v1/sync/changes`. Teammate annotations and
+  positions are strictly read-only and come from the separate teammate feed
+  (`GET /v1/team/changes`, §7.4).
+- Because revs are server-wide, a user's feed has gaps where other users' or
+  other tenants' rows took revs; clients MUST NOT assume consecutive revs.
 
 ```json
 {
@@ -317,7 +420,7 @@ rows took revs; clients MUST NOT assume consecutive revs.
               "created_at": "2026-12-04T22:41:05Z", "updated_at": "2026-12-04T22:41:05Z"}},
     {"type": "annotation", "id": "e01a…", "rev": 1044, "deleted": true, "data": {"book_id": "8c1d…"}}
   ],
-  "cursor": "aTprM0o5OjEwNDQ",
+  "cursor": "aTprM0o5OjlmMWEyYjNjLTRkNWUtNmY3MC04MTkyLWEzYjRjNWQ2ZTdmODoxMDQ0",
   "epoch": "k3J9",
   "has_more": false,
   "head_rev": 1044
@@ -333,32 +436,39 @@ rows took revs; clients MUST NOT assume consecutive revs.
 - `epoch` is returned in every pull response. The client stores it **with
   the cursor, in the same local transaction**, and sends that stored value
   on push (§7.3). It never takes the epoch from anywhere else.
-- **Two cursor kinds**, both opaque to clients (URL-safe base64 of the
-  internal form) and both embedding `sync_state.epoch`:
+- **Two cursor kinds**, both opaque to clients (URL-safe base64 without
+  padding of the internal form) and both embedding `sync_state.epoch` and
+  `caller.tenant_id`:
 
 | Kind | Form (internal) | Issued when | Validated against |
 | --- | --- | --- | --- |
-| incremental | `i:<epoch>:<rev>` | `has_more=false` (any mode): `rev` = this snapshot's `head_rev`. `has_more=true` in incremental mode: `rev` = max rev returned. | epoch; `min_valid_rev ≤ rev ≤ head_rev` |
-| snapshot | `s:<epoch>:<rev>` | `has_more=true` in snapshot mode (pull started without a cursor): `rev` = max rev returned | epoch; `rev ≤ head_rev`. **Not** `min_valid_rev`: a full resync needs no tombstones, because it deletes unseen rows (§9). |
+| incremental | `i:<epoch>:<tenant_id>:<rev>` | `has_more=false` (any mode): `rev` = this snapshot's `head_rev`. `has_more=true` in incremental mode: `rev` = max rev returned. | epoch; tenant_id; `min_valid_rev ≤ rev ≤ head_rev` |
+| snapshot | `s:<epoch>:<tenant_id>:<rev>` | `has_more=true` in snapshot mode (pull started without a cursor): `rev` = max rev returned | epoch; tenant_id; `rev ≤ head_rev`. **Not** `min_valid_rev`: a full resync needs no tombstones, because it deletes unseen rows (§9). |
 
+- Passing a malformed cursor or a teammate-feed cursor (`ti:` / `ts:`) to
+  `/v1/sync/changes` returns `400 bad_request`.
 - So the final page of every pull ends at `head_rev`, never behind
   `min_valid_rev`, and a full resync cannot loop on `410`.
-- `410 cursor_expired` if the check above fails, with a `reason` that tells
-  the client how to reconcile (§9):
+- `410 cursor_expired` if the check above fails (evaluated in order below),
+  with a `reason` that tells the client how to reconcile (§9):
 
-| Failed check | `reason` |
-| --- | --- |
-| cursor epoch ≠ `sync_state.epoch` | `epoch_changed` |
-| cursor rev > `head_rev` (restored without `reset-epoch`) | `epoch_changed` |
-| incremental cursor rev < `min_valid_rev` | `pruned` |
+| Failed check | `reason` | Client reconciliation |
+| --- | --- | --- |
+| cursor epoch ≠ `sync_state.epoch`, cursor rev > `head_rev` (restored without `reset-epoch`), or legacy 3-part pre-tenant cursor | `epoch_changed` | Full snapshot pull without deleting unsynced local rows (§9). |
+| cursor `tenant_id` ≠ `caller.tenant_id` (user left a team or joined a new tenant) | `tenant_changed` | Full snapshot pull (`GET /v1/sync/changes` with no cursor): apply all returned rows (including payload-free tombstones on old team books), then delete locally cached books (and their cached EPUBs/covers) and synced rows absent from the new tenant's snapshot; store the new cursor and `epoch`, and resync the teammate feed (§7.4). |
+| incremental cursor rev < `min_valid_rev` | `pruned` | Full snapshot pull and delete synced local rows unseen in the snapshot (§9). |
 
-  `pruned` is used for that one case only, because it is the one reason that
-  makes a client delete local rows.
+  `pruned` and `tenant_changed` are the reasons that make a client sweep
+  unseen local rows; `epoch_changed` never deletes local rows. Note that
+  `tenant_changed` reconciles cached old books on team leave (whose `books`
+  rows were not tombstoned because the old team still owns them) and also
+  delivers all pre-existing books of a team when a user joins it even though
+  those books' `rev`s precede the user's old cursor.
 - After the read transaction, a separate short transaction sets
   `devices.last_pull_rev = GREATEST(COALESCE(last_pull_rev, 0), <cursor rev>)`
-  (incremental cursors with a matching epoch only) and bumps `last_seen_at`.
-  Pulls have no other side effects; **an acknowledgement is simply the next
-  pull's cursor.**
+  (incremental cursors with matching `epoch` and `tenant_id` only) and bumps
+  `last_seen_at`. Pulls have no other side effects; **an acknowledgement is
+  simply the next pull's cursor.**
 
 ### 7.3 Push
 
@@ -412,9 +522,16 @@ Unknown keys in an operation envelope, its `fields`, book reference or author
 objects are rejected with `unknown_field`, as are library/annotation REST write
 bodies (HTTP 422), while opaque Locator and `client_data` members remain lossless.
 
-Books are created only by upload (section 10). Any user may `book/update`
-any book in the library; positions, book states and annotations are always
-the caller's own. `base_rev` is the row `rev` the client last saw (0 if never).
+Books are created only by upload (section 10). Any member of a tenant may
+`book/update` any book in that tenant's library; a `book_id` not belonging to
+`caller.tenant_id` returns `gone`, and `"book": {"sha256": "…"}` resolves only
+within `caller.tenant_id` (returning `retry` with `book_not_found` if absent,
+even if another tenant holds that blob). Positions, book states and annotations
+are always resolved in the caller's own `user_id` namespace — there is no
+teammate write operation, and an annotation UUID that exists only for a
+teammate is treated as unknown to the caller (preserving unknown-ID create and
+delete semantics without ever modifying the teammate's row). `base_rev` is the
+row `rev` the client last saw (0 if never).
 
 Response, one result per op, in order:
 
@@ -470,14 +587,126 @@ Echo: pushed changes appear again in the pusher's next pull. The client
 compares `rev` with what it recorded from the push result and skips rows it
 already has. No origin filtering is needed.
 
+### 7.4 Teammate feed
+
+`GET /v1/team/changes?cursor=<opaque>&limit=500` (scope `read`; omit `cursor`
+for a full teammate snapshot). A **separate, strictly read-only change feed**
+for teammates' annotations and current reading positions in `caller.tenant_id`,
+so teammate rows never mix with the caller's writable rows in
+`/v1/sync/changes` and clients do not need to poll per-book REST endpoints.
+
+Runs in a `REPEATABLE READ` read-only transaction (one snapshot for rows,
+`tenants.team_reseed_epoch`, and `sync_state.head_rev`), returning up to
+`limit` (max 1000) items ordered by `rev`:
+
+- **Eligible teammates:** users with `users.tenant_id = caller.tenant_id`,
+  `users.id != caller.id`, `users.share_with_team = true`, and
+  `users.disabled_at IS NULL`. Never includes the caller's own rows,
+  `book_states` (`favorite`), or `device_positions`.
+- **Incremental mode** (with `ti:` cursor): returns rows with `rev > cursor.rev`
+  from eligible teammates' `positions` and `annotations` (both live rows and
+  tombstones) on `books` where `books.tenant_id = caller.tenant_id`, PLUS
+  `team_visibility_tombstones` where `tenant_id = caller.tenant_id`,
+  `user_id != caller.id`, and `rev > cursor.rev`.
+- **Snapshot mode** (no `cursor`, or `ts:` cursor): returns live
+  (`deleted_at IS NULL`) `positions` and `annotations` of eligible teammates on
+  non-purged `books` of `caller.tenant_id` with `rev > cursor.rev` (`0` when
+  `cursor` is omitted), PLUS `team_visibility_tombstones` where
+  `tenant_id = caller.tenant_id`, `user_id != caller.id`, and
+  `rev > cursor.rev` (so a teammate who turns off sharing, is disabled, or
+  leaves mid-snapshot still evicts any rows emitted on an earlier snapshot
+  page).
+
+Entity types in `/v1/team/changes`:
+
+| `type` | `id` | `user_id` | Local cache key | Meaning |
+| --- | --- | --- | --- | --- |
+| `team_position` | `book_id` | teammate's `user_id` | `(user_id, book_id)` | Teammate's current position (`deleted: true` on book purge). Live `data`: `book_id`, `user_id`, `locator`, `total_progression`, `file_sha256`, `updated_at`. Deleted `data`: `{"book_id": "…", "user_id": "…"}`. |
+| `team_annotation` | annotation `id` | teammate's `user_id` | `(user_id, id)` | Teammate's highlight/note/bookmark (`deleted: true` on delete or book purge). Live `data`: `book_id`, `user_id`, `kind`, `locator`, `total_progression`, `file_sha256`, `color`, `style`, `note`, `title`, `client_created_at`, `created_at`, `updated_at` (omits `created_device_id` and `client_data`). Deleted `data`: `{"book_id": "…", "user_id": "…"}`. |
+| `team_member` | teammate's `user_id` | teammate's `user_id` | `user_id` | Visibility tombstone (`deleted: true`, `data: {"user_id": "…"}`). Client MUST evict all locally cached `team_position` and `team_annotation` rows authored by `user_id`. |
+
+Keying cached `team_annotation` rows by `(user_id, id)` guarantees that two
+teammates (or a teammate and the caller) using the same annotation UUID never
+overwrite one another in the client's local store.
+
+```json
+{
+  "changes": [
+    {"type": "team_position", "id": "8c1d…", "user_id": "b4e8…", "rev": 1082, "deleted": false,
+     "data": {"book_id": "8c1d…", "user_id": "b4e8…",
+              "locator": {"href": "OEBPS/chapter05.xhtml", "type": "application/xhtml+xml",
+                          "locations": {"progression": 0.18, "totalProgression": 0.274}},
+              "total_progression": 0.274, "file_sha256": "9f86d0…",
+              "updated_at": "2026-12-05T19:10:22Z"}},
+    {"type": "team_annotation", "id": "9a01…", "user_id": "b4e8…", "rev": 1083, "deleted": false,
+     "data": {"book_id": "8c1d…", "user_id": "b4e8…", "kind": "highlight",
+              "locator": {"…": "…"}, "total_progression": 0.271, "file_sha256": "9f86d0…",
+              "color": "yellow", "style": null, "note": "Great parallel to ch. 2", "title": null,
+              "client_created_at": "2026-12-05T19:09:10Z",
+              "created_at": "2026-12-05T19:09:12Z", "updated_at": "2026-12-05T19:09:12Z"}},
+    {"type": "team_member", "id": "c7f2…", "user_id": "c7f2…", "rev": 1090, "deleted": true,
+     "data": {"user_id": "c7f2…"}}
+  ],
+  "cursor": "dGk6azNKOTo5ZjFhMmIzYy00ZDVlLTZmNzAtODE5Mi1hM2I0YzVkNmU3Zjg6MjoxMDkw",
+  "has_more": false,
+  "head_rev": 1090
+}
+```
+
+**Teammate cursors** (URL-safe base64 without padding, opaque to clients)
+embed `sync_state.epoch`, `caller.tenant_id`, and `tenants.team_reseed_epoch`:
+
+| Kind | Form (internal) | Issued when | Validated against |
+| --- | --- | --- | --- |
+| incremental | `ti:<epoch>:<tenant_id>:<team_reseed_epoch>:<rev>` | `has_more=false` (any mode): `rev` = snapshot `head_rev`. `has_more=true` in incremental mode: `rev` = max rev returned. | epoch; tenant_id; team_reseed_epoch; `min_valid_rev ≤ rev ≤ head_rev` |
+| snapshot | `ts:<epoch>:<tenant_id>:<team_reseed_epoch>:<rev>` | `has_more=true` in snapshot mode: `rev` = max rev returned. | epoch; tenant_id; team_reseed_epoch; `rev ≤ head_rev` (not `min_valid_rev`) |
+
+Passing an own-feed cursor (`i:` / `s:`) or malformed cursor returns
+`400 bad_request`. Validation failures return `410 cursor_expired` (checked in
+order):
+
+| Failed check | `reason` |
+| --- | --- |
+| cursor epoch ≠ `sync_state.epoch` or cursor rev > `head_rev` | `epoch_changed` |
+| cursor `tenant_id` ≠ `caller.tenant_id` or cursor `team_reseed_epoch` ≠ `tenants.team_reseed_epoch` | `team_changed` |
+| incremental cursor rev < `min_valid_rev` | `pruned` |
+
+On any `410 cursor_expired` from `/v1/team/changes`, recovery is identical and
+safe because the teammate cache is strictly read-only: perform a full snapshot
+pull (`GET /v1/team/changes` without `cursor`) to `has_more: false`, replace
+the local teammate cache with the rows returned in that snapshot (evicting any
+unseen cached teammate rows), refresh `GET /v1/team`, and store the new cursor.
+
+**Visibility transitions and reseed mechanics** (why a plain `rev > cursor`
+filter is insufficient):
+
+| Event | Server action (under `sync_state` lock) | Effect on teammates' `/v1/team/changes` | Effect on acting user's `/v1/team/changes` |
+| --- | --- | --- | --- |
+| **Flag-off** (`share_with_team`: `true → false`) | Set `share_with_team = false`; upsert `team_visibility_tombstones (tenant_id, user_id, rev = next_rev)`. No-op if already `false`. | Incremental (and in-flight snapshot) pulls receive `team_member` `deleted: true` and evict all cached rows of that user; no further rows of that user are emitted. | Unchanged (user still sees teammates who share). |
+| **Flag-on** (`share_with_team`: `false → true`) | Set `share_with_team = true`; delete `(tenant_id, user_id)` from `team_visibility_tombstones`; increment `tenants.team_reseed_epoch`. No-op if already `true`. | Existing cursors carry the old `team_reseed_epoch` → `410 cursor_expired` (`reason: "team_changed"`) → snapshot pull exposes **all** of the user's live annotations and positions even though their `rev`s precede the old cursor. | Unchanged. |
+| **Member disabled** (`disabled_at` set) | Upsert `team_visibility_tombstones (tenant_id, user_id, rev = next_rev)`. | Same as flag-off: teammates receive `team_member` `deleted: true` and evict cached rows. | User's tokens get `401 user_disabled`. |
+| **Member re-enabled** (`disabled_at` cleared) | Delete `(tenant_id, user_id)` from `team_visibility_tombstones`; if `share_with_team = true`, increment `tenants.team_reseed_epoch`. | If `share_with_team = true`, teammates get `410` (`team_changed`) and reseed. | Resumes normal sync on next login. |
+| **Member joins team** (`user add --tenant` / `team add`) | Delete any stale `(target_tenant, user_id)` from `team_visibility_tombstones`; increment `target_tenant.team_reseed_epoch`. | Existing teammates get `410` (`team_changed`) and refresh roster/snapshot. | Joiner's old cursor embeds old `tenant_id` → `410` (`team_changed`) → snapshot pull exposes all existing teammates' shared rows even with `rev`s preceding the joiner's old cursor. |
+| **Member leaves / removed** (`team remove`) | Move user to new solo tenant; upsert `team_visibility_tombstones (old_tenant, user_id, rev = next_rev)`; tombstone leaver's live per-user rows on old team's books (§3.1). | Former teammates receive `team_member` `deleted: true` and evict all cached rows of the leaver. | Leaver's cursor embeds `old_tenant` ≠ new solo tenant → `410` (`team_changed`) → empty snapshot evicts all cached rows of former teammates. |
+| **Teammate delete or book purge** | Normal row tombstone with new `rev`. | Eligible teammates' deleted rows appear as `team_annotation` / `team_position` with `deleted: true`. | Same via caller's own feed (§7.2). |
+
+`GET /v1/team/changes` does **not** update `devices.last_pull_rev` (it may bump
+`devices.last_seen_at`), and it does not return a push `epoch` (push `epoch`
+comes exclusively from `GET /v1/sync/changes`, §7.2–§7.3).
+
 ## 8. Conflict rules
 
 Definitions: an incoming write to field *f* of row *r* from device *d* with
 `base_rev` *b* is **concurrent** if `field_meta[f].rev > b` and
 `field_meta[f].device != d`. A field with no `field_meta` entry has rev 0
-(§5). Devices of different users are different devices, so two users
-editing one book's metadata are concurrent like two devices of one user. Same-device writes are never concurrent with each other (the device's
-own outbox orders them). No rule reads client clocks.
+(§5). Devices of different team members are different devices, so two teammates
+editing one book's metadata are concurrent like two devices of one user.
+Same-device writes are never concurrent with each other (the device's own
+outbox orders them). No rule reads client clocks.
+
+All book operations are scoped to `caller.tenant_id`, and all position,
+book-state and annotation operations are scoped to `caller.user_id`. There is
+no teammate write rule because teammate rows are read-only.
 
 | Entity / case | Rule | Result status |
 | --- | --- | --- |
@@ -487,22 +716,23 @@ own outbox orders them). No rule reads client clocks.
 | **Position**, `positions.rev == base_rev` or last writer is this device | Replace current position. | `applied` |
 | **Position**, another device moved it after `base_rev` | Keep current position. Return it as `entity`. The client keeps its own position and offers the other one to the user (§16.6). | `conflict` |
 | Position for a removed book | Apply normally (removal is reversible). | per rules above |
-| Position for a purged book | Ignored. | `gone` |
-| **Annotation create** (`id` unknown, `base_rev` 0) | Insert; `field_meta` set for every provided field. Two devices highlighting the same passage create two highlights; the server does not dedupe by locator. | `applied` |
-| Annotation `upsert`, `id` unknown, `base_rev` > 0 | The client saw this row once, so its tombstone was pruned. Never re-insert. | `gone` |
-| Annotation create whose `id` exists | Treated as an update with `base_rev` as given. | per field |
+| Position for a purged or cross-tenant book | Ignored. | `gone` |
+| **Annotation create** (`(caller.user_id, id)` unknown, `base_rev` 0) | Insert for `caller.user_id`; `field_meta` set for every provided field. Two devices highlighting the same passage create two highlights; the server does not dedupe by locator. A teammate's annotation with the same `id` is in a separate `(user_id, id)` namespace and is never touched. | `applied` |
+| Annotation `upsert`, `(caller.user_id, id)` unknown, `base_rev` > 0 | The client saw this row once, so its tombstone was pruned (or `id` belongs only to a teammate). Never re-insert or modify another user's row. | `gone` |
+| Annotation create whose `(caller.user_id, id)` exists | Treated as an update with `base_rev` as given. | per field |
 | Change to `kind`, `book_id` or `client_created_at` | Immutable. | `rejected` (`immutable_field`) |
 | **Annotation `locator`, `color`, `style`, `title`, `client_data`**, concurrent | Server value kept. | `conflict` |
 | **Annotation `note`**, concurrent, values differ | Never lose text. If either side is null or empty, keep the non-empty one (a concurrent clear never deletes text). Else if one contains the other, keep the longer. Else `server + "\n\n" + incoming`. Inputs are capped at 64 KiB, so a merged note is at most 128 KiB (Q1, §18). | `merged` |
-| **Annotation delete** | Always wins over concurrent edits. Tombstone gets a new `rev`. Deleting a tombstone: no-op. | `applied` |
-| Annotation delete, `id` unknown | No-op, no tombstone (created and deleted locally before ever syncing). | `applied` |
+| **Annotation delete** | Scoped to `(caller.user_id, id)`. Always wins over concurrent edits. Tombstone gets a new `rev`. Deleting a tombstone: no-op. | `applied` |
+| Annotation delete, `(caller.user_id, id)` unknown | No-op, no tombstone (created and deleted locally before ever syncing, or ID belongs only to a teammate). | `applied` |
 | Update to tombstoned annotation | Ignored. Tombstones are never resurrected; a client wanting it back creates a new UUID. | `gone` |
 | **Book metadata** scalar fields, concurrent | Server value kept. | `conflict` |
 | **Book `tags`**, concurrent | Union of server and incoming sets. | `merged` |
 | **Book state** `favorite` | Inserts the row if missing; otherwise like a book scalar field (concurrent → server value kept). Applies to a removed book. | `applied` / `conflict` |
-| **Book `removed`** | Ordinary shared field: any user's remove hides the book from everyone's library and search. Soft and reversible: no position, book state or annotation of any user is touched. Removing goes through this rule from push and from `DELETE /v1/books/{id}` alike, so it always records `field_meta.removed`; removing a removed book is a no-op. Un-removing (any user, by `removed=false` or by re-uploading the same bytes through either upload path, which writes `removed=false` with a new `rev` and `field_meta.removed`) brings the book back for everyone with every user's position, book state and annotations as they were. | per field |
-| **Book purge** (`DELETE /v1/books/{id}?purge=true`, REST only, any user with a `device`-kind token) | Tombstones the book and **every user's** position, book state and annotations on it (each its own consecutive `rev`), deletes their `device_positions` and the `book_files`; blob GC removes unreferenced blobs. Irreversible. Re-uploading the same bytes later creates a new `book_id`. | – |
-| Any op referencing a purged book | Ignored. | `gone` |
+| **Book `removed`** | Ordinary tenant-library field: any member of the tenant removing the book hides it from that tenant's library and search (never affecting other tenants). Soft and reversible: no position, book state or annotation of any member is touched. Removing goes through this rule from push and from `DELETE /v1/books/{id}` alike, so it always records `field_meta.removed`; removing a removed book is a no-op. Un-removing (any member of the tenant, by `removed=false` or by re-uploading the same bytes through either upload path, which writes `removed=false` with a new `rev` and `field_meta.removed`) brings the book back for the tenant with every member's position, book state and annotations as they were. | per field |
+| **Book purge** (`DELETE /v1/books/{id}?purge=true`, REST only, any member of the tenant with a `device`-kind token) | Scoped to `caller.tenant_id` (`404 not_found` for a cross-tenant book). Tombstones the book and every live (`deleted_at IS NULL`) position, book state and annotation on it in that tenant (each its own consecutive `rev`), deletes their `device_positions` and the book's `book_files`; global blob GC removes the EPUB and cover blobs only when unreferenced by any `book_files` row or `books.cover_sha256` across **all** tenants. Irreversible. Re-uploading the same bytes later creates a new `book_id`. | – |
+| **Team leave / removal** (`booksync team remove`, CLI only) | Moves the departing user to a new solo tenant without touching the old team's books or other members' rows. Tombstones all live (`deleted_at IS NULL`) positions, book states and annotations of the departing user on the old team's books (payload columns nulled, distinct consecutive `rev`s, delivered to the departing user via §7.2), deletes their `device_positions` on those books, and emits a `team_visibility_tombstones` entry for the old team (§7.4). | – |
+| Any op referencing a purged or cross-tenant `book_id` | Ignored. (A `"book": {"sha256": "…"}` absent from `caller.tenant_id` returns `retry` with `book_not_found`, §4.) | `gone` |
 
 Why this converges: the server applies ops in one serialized order;
 every outcome is a deterministic function of the current row and the op; every
@@ -531,15 +761,20 @@ optional `sha256` (hex, verified if given). One encoding only, e.g.
 
 Server steps: stream to a temp file under `data_dir` while hashing → verify
 the digest if supplied (`422 checksum_mismatch`) → validate EPUB → extract
-metadata and cover → atomic rename into the blob store (if the blob already
-exists, discard the temp file) → **one short transaction holding the
-`sync_state` lock** (§7.1): dedup against the library, insert `blobs` rows
-with `ON CONFLICT DO NOTHING`, then either create the book (`201`) or return
-the existing one (`200`, `deduplicated`, un-removing it if removed, §4) →
-allocate rev → commit → queue search indexing. Taking the lock before the
-dedup check means two users uploading the same new file at once get one
-book, not a unique-constraint error, and a concurrent purge cannot
-interleave.
+metadata and cover → atomic rename into the global blob store (if the blob
+already exists on disk, discard the temp file) → **one short transaction
+holding the `sync_state` lock** (§7.1): dedup against the **caller's tenant
+library** (`book_files` with `tenant_id = caller.tenant_id`), insert `blobs`
+rows with `ON CONFLICT DO NOTHING`, then either create the book in
+`caller.tenant_id` (`201`, `"deduplicated": false`) or return the caller's
+tenant's existing one (`200`, `"deduplicated": true`, un-removing it if
+removed, §4) → allocate rev → commit → queue search indexing. If only *another*
+tenant already holds the blob, the server reuses the global `blobs` row
+internally while still creating a new `book_id` in `caller.tenant_id` and
+returning `201`, `"deduplicated": false`, so no tenant can learn another
+tenant's books exist. Taking the lock before the dedup check means two members
+of the same tenant uploading the same new file at once get one book, not a
+unique-constraint error, and a concurrent purge cannot interleave.
 
 EPUB validation (`422 invalid_epub`), shared by every code path that opens a
 zip (validation, metadata, covers, text extraction):
@@ -565,18 +800,21 @@ A minimal tus-like protocol, no extra dependency.
 
 | Request | Response |
 | --- | --- |
-| `POST /v1/uploads` `{"sha256": "9f86d0…", "size": 482113, "filename": "lhod.epub"}` | `201 {"id": "u-…", "offset": 0, "expires_at": "…", "chunk_size": 8388608}`, or `200 {"status": "exists", "book": {…}}` if the library already has these bytes. If that book is removed, the server first un-removes it as §4 says (under the `sync_state` lock: new `rev`, `field_meta.removed` = this device), so `book` carries `removed: false` and the new `rev`. |
+| `POST /v1/uploads` `{"sha256": "9f86d0…", "size": 482113, "filename": "lhod.epub"}` | `200 {"status": "exists", "book": {…}}` **only** if the **caller's tenant library** already has a non-purged book with these bytes (if that book is removed, the server first un-removes it as §4 says under the `sync_state` lock: new `rev`, `field_meta.removed` = this device, so `book` carries `removed: false` and the new `rev`). Otherwise returns `201 {"id": "u-…", "offset": 0, "expires_at": "…", "chunk_size": 8388608}`, starting a normal upload session just as for an unseen hash — even if another tenant already holds that blob. |
 | `HEAD /v1/uploads/{id}` | `204`, `Upload-Offset: <n>` |
 | `PATCH /v1/uploads/{id}` with `Upload-Offset: <n>`, `Content-Type: application/offset+octet-stream`, body = next chunk | `204` + new `Upload-Offset`; `409 upload_offset_mismatch` (with current offset) if `n` ≠ stored offset |
-| final `PATCH` (offset reaches `size`) | Server re-hashes the assembled file, then proceeds as 10.1: `201 {"book": …}`, `200 {"book": …, "deduplicated": true}` if the same bytes reached the library during the upload (un-removed if removed), or `422 checksum_mismatch` (upload discarded) |
+| final `PATCH` (offset reaches `size`) | Server re-hashes the assembled file, then proceeds as 10.1 (scoped to `caller.tenant_id`): `201 {"book": …, "deduplicated": false}` (even if another tenant already held the blob), `200 {"book": …, "deduplicated": true}` if the same bytes reached the caller's tenant library during the upload (un-removed if removed), or `422 checksum_mismatch` (upload discarded) |
 | `DELETE /v1/uploads/{id}` | `204`, abandons |
 
-Upload sessions belong to the user who started them (another user's upload
-id is `404`). Uploads expire after 24 h idle; a job deletes them.
+Upload sessions belong to `(caller.user_id, caller.tenant_id)` (another user's
+upload id, or a session from a prior tenant after a tenant move, is
+`404 not_found`). Uploads expire after 24 h idle; a job deletes them.
 
 ### 10.3 Download
 
-`GET /v1/books/{id}/file` (scope `read`; any user, any book in the library):
+`GET /v1/books/{id}/file` (scope `read`; any member of the caller's tenant,
+any non-purged book in `caller.tenant_id`; cross-tenant or purged book IDs
+return `404 not_found`, never `403`):
 
 - `200`, or `206` for `Range: bytes=…` (single range); `416` if unsatisfiable.
 - Headers: `ETag: "sha256:<hex>"`, `Content-Digest: sha-256=:<base64>:`
@@ -589,9 +827,11 @@ id is `404`). Uploads expire after 24 h idle; a job deletes them.
 - The client resumes with `Range` + `If-Range`, then MUST verify the sha256 of
   the complete file against the book's `file.sha256` before using it.
 
-`GET /v1/books/{id}/cover` returns the extracted cover image (`ETag` = its
-sha256, `X-Content-Type-Options: nosniff`, the stored raster type), `404
-no_cover` if none.
+`GET /v1/books/{id}/cover` (scope `read`; resolved strictly inside
+`caller.tenant_id`) returns the extracted cover image (`ETag` = its sha256,
+`X-Content-Type-Options: nosniff`, the stored raster type), `404 not_found` if
+the book does not exist in `caller.tenant_id` (including cross-tenant IDs), or
+`404 no_cover` if the book exists in `caller.tenant_id` without a cover.
 
 ## 11. Library and annotation REST API
 
@@ -603,36 +843,177 @@ all-or-nothing:** if any field would conflict, nothing is written (the
 transaction rolls back) and the response is `409 precondition_failed` with the
 current row. Only `/v1/sync/push` does per-field partial application.
 
+**Tenant and ownership scoping:** every book route resolves `books` strictly
+within `caller.tenant_id` (`404 not_found` for cross-tenant or purged book
+IDs). Caller annotation routes (`GET/PATCH/DELETE /v1/annotations/{id}`) look
+up `(caller.user_id, id)` and return `404 not_found` for a teammate-only or
+other-user ID. There is no teammate write route. All `GET` endpoints require
+`read` scope; write endpoints require `write` scope (plus `device`-kind token
+where noted in §3.1).
+
 | Method and path | Purpose |
 | --- | --- |
-| `GET /v1/books?q=&tag=&removed=false&sort=title\|added\|recent&limit=&page_token=` | List the shared library. `q` matches title, author, series. `sort=recent` uses the caller's positions. |
-| `GET /v1/books/{id}` | One book, with the caller's `position` and `favorite` embedded (`favorite: false` when the caller has no book state row). |
-| `PATCH /v1/books/{id}` | Edit metadata (any user). A `favorite` field in the body writes the caller's book state in the same transaction (last-writer-wins: `If-Match` applies to the book row only); changing both the book and the book state allocates two consecutive revs. The response embeds `favorite` like `GET`. `409 precondition_failed` with the current row when `If-Match` is stale and a field conflicts. |
-| `DELETE /v1/books/{id}` | Soft remove for everyone: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed. `?purge=true` purges, including every user's positions, book states and annotations; requires a `device`-kind token (`403 forbidden`). |
-| `GET /v1/books/{id}/positions` | The caller's current position plus each of the caller's devices' last reported position (for "furthest read"). |
-| `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `?format=markdown` exports. |
-| `POST /v1/books/{id}/annotations` | Create; `id` optional (server generates). |
-| `GET/PATCH/DELETE /v1/annotations/{id}` | Read, edit, delete. |
-| `GET /v1/annotations?q=&limit=` | Search the user's highlight text and notes across books. |
+| `GET /v1/me` | Caller's `user`, `tenant_id`, `share_with_team`, `device`, and `scopes` (scope `read`). |
+| `PATCH /v1/me` | Update caller's `share_with_team` flag (scope `write`; allows both `device`- and `api`-kind tokens, Q18, §18, owner-may-flip). Unknown keys → `422 unknown_field`. Returns the updated `/v1/me` object. |
+| `GET /v1/team` | Caller's tenant info and active members (`id`, `username`, `initial`, `color_slot`, `current`; scope `read`). Omits `disabled_at` users. |
+| `GET /v1/books?q=&tag=&removed=false&sort=title\|added\|recent&limit=&page_token=` | List the caller's tenant library. `q` matches title, author, series. `sort=recent` uses the caller's positions. |
+| `GET /v1/books/{id}` | One book in the caller's tenant, with the caller's `position` and `favorite` embedded (`favorite: false` when the caller has no book state row). |
+| `PATCH /v1/books/{id}` | Edit metadata (any member of the tenant). A `favorite` field in the body writes the caller's book state in the same transaction (last-writer-wins: `If-Match` applies to the book row only); changing both the book and the book state allocates two consecutive revs. The response embeds `favorite` like `GET`. `409 precondition_failed` with the current row when `If-Match` is stale and a field conflicts. |
+| `DELETE /v1/books/{id}` | Soft remove for the caller's tenant: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed. `?purge=true` purges within the caller's tenant, tombstoning every live position, book state and annotation on it in that tenant (with global blob GC across all tenants); requires a `device`-kind token (`403 forbidden`). |
+| `GET /v1/books/{id}/positions` | The caller's current position plus each of the caller's devices' last reported position (for "furthest read"). Caller-only. |
+| `GET /v1/books/{id}/team/positions` | Read-only current positions of eligible teammates (`user_id != caller.id`, `share_with_team = true`, `disabled_at IS NULL`) on this book (scope `read`). |
+| `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `?format=markdown` exports. Caller-only. |
+| `GET /v1/books/{id}/team/annotations?kind=&limit=&page_token=` | Read-only live annotations of eligible teammates on this book, tagged with `user_id`, in reading order `total_progression NULLS LAST, created_at, user_id, id`, using §11 pagination (scope `read`). Omits users with `share_with_team = false` or `disabled_at` set. Incremental changes use `GET /v1/team/changes` (§7.4). |
+| `POST /v1/books/{id}/annotations` | Create a caller-owned annotation; `id` optional (server generates). |
+| `GET/PATCH/DELETE /v1/annotations/{id}` | Read, edit, delete the caller's own annotation `(caller.user_id, id)`; returns `404 not_found` for a teammate-only ID. |
+| `GET /v1/annotations?q=&limit=` | Search the caller's own highlight text and notes across books in their tenant. |
+
+**Account and team shapes:**
+
+```http
+GET /v1/me
+
+200 OK
+{
+  "user": {"id": "a1d2…", "username": "eli"},
+  "tenant_id": "9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8",
+  "share_with_team": true,
+  "device": {"id": "5f0c…", "name": "Eli's iPhone", "platform": "ios"},
+  "scopes": ["read", "write"]
+}
+```
+
+```http
+PATCH /v1/me
+{"share_with_team": false}
+
+200 OK
+{
+  "user": {"id": "a1d2…", "username": "eli"},
+  "tenant_id": "9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8",
+  "share_with_team": false,
+  "device": {"id": "5f0c…", "name": "Eli's iPhone", "platform": "ios"},
+  "scopes": ["read", "write"]
+}
+```
+
+```http
+GET /v1/team
+
+200 OK
+{
+  "tenant_id": "9f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8",
+  "name": "household",
+  "members": [
+    {"id": "a1d2…", "username": "eli", "initial": "E", "color_slot": 1, "current": true},
+    {"id": "b4e8…", "username": "sarah", "initial": "S", "color_slot": 4, "current": false}
+  ]
+}
+```
+
+Members in `GET /v1/team` are active (`disabled_at IS NULL`) users in
+`caller.tenant_id`, ordered by `username ASC, id ASC` (a solo user gets a
+one-element `members` array containing themselves). **Display derivation
+(default, owner-may-flip; Q20, §18 — no stored display fields):**
+
+- **`initial`:** the first Unicode alphanumeric code point in `username`
+  (falling back to the first non-whitespace code point if none are
+  alphanumeric), uppercased (e.g. `"eli"` → `"E"`, `"42reader"` → `"4"`).
+- **`color_slot`:** stable integer `0..7` derived from the user's UUID:
+  `int.from_bytes(sha256(str(user_id).lower().encode("utf-8"))[:4], "big") % 8`.
+  Canonical 8-slot reference palette (clients may adapt shades to light/dark/sepia
+  themes while keeping slot indices stable):
+
+| `color_slot` | Name | Reference hex |
+| --- | --- | --- |
+| `0` | amber | `#D97706` |
+| `1` | blue | `#2563EB` |
+| `2` | green | `#16A34A` |
+| `3` | coral | `#EA580C` |
+| `4` | purple | `#9333EA` |
+| `5` | teal | `#0D9488` |
+| `6` | rose | `#E11D48` |
+| `7` | indigo | `#4F46E5` |
+
+```http
+GET /v1/books/8c1d…/team/positions
+
+200 OK
+{
+  "book_id": "8c1d…",
+  "positions": [
+    {
+      "user_id": "b4e8…",
+      "locator": {"href": "OEBPS/chapter05.xhtml", "type": "application/xhtml+xml",
+                  "locations": {"progression": 0.18, "totalProgression": 0.274}},
+      "total_progression": 0.274,
+      "file_sha256": "9f86d0…",
+      "updated_at": "2026-12-05T19:10:22Z"
+    }
+  ]
+}
+```
+
+Ordered by `user_id ASC`.
+
+```http
+GET /v1/books/8c1d…/team/annotations?limit=50
+
+200 OK
+{
+  "annotations": [
+    {
+      "id": "9a01…",
+      "book_id": "8c1d…",
+      "user_id": "b4e8…",
+      "kind": "highlight",
+      "locator": {"…": "…"},
+      "total_progression": 0.271,
+      "file_sha256": "9f86d0…",
+      "color": "yellow",
+      "style": null,
+      "note": "Great parallel to ch. 2",
+      "title": null,
+      "client_created_at": "2026-12-05T19:09:10Z",
+      "created_at": "2026-12-05T19:09:12Z",
+      "updated_at": "2026-12-05T19:09:12Z"
+    }
+  ],
+  "next_page_token": null
+}
+```
+
+Teammate annotations omit `created_device_id` and `client_data`, matching
+`GET /v1/team/changes` (§7.4).
 
 ## 12. Search
 
 Full-text search inside books, Postgres FTS, no external engine.
 
-**Indexing.** After a book file is stored, an in-process worker (polling
-`book_files.index_state = 'pending'`, also re-swept at startup) extracts text
-per spine item in reading order, splitting at block elements into chunks of
-about 2 000 characters. Each chunk stores `href`, `spine_index`, `char_start`
-(offset in that spine item's extracted text) and a `tsvector`. Text is
-indexed once per blob. **Every book uses the Postgres `english` text search
-configuration** (Q5, §18): one `tsvector` column, one GIN index, no
-per-book language detection. Non-English books therefore get English
-stemming and stop words, which the owner accepts. (The `english` parser does
-not segment unspaced CJK text either; that is a known v1 limit.)
+**Indexing.** After a book file is stored, `book_files.index_state` starts as
+`pending`. An in-process worker (polling `book_files.index_state = 'pending'`,
+also re-swept at startup) extracts text per spine item in reading order,
+splitting at block elements into chunks of about 2 000 characters. Each chunk
+stores `href`, `spine_index`, `char_start` (offset in that spine item's
+extracted text) and a `tsvector`. `book_text` is global content-addressed
+storage keyed by `(blob_sha256, seq)` without `tenant_id` or duplicate chunks:
+if the worker picks up a `book_files` row whose `blob_sha256` is already
+indexed (e.g. another tenant's `book_files` row for that blob is already
+`ready`), it marks the row `ready` without re-extracting or duplicating chunks
+(and chunk writes use `ON CONFLICT (blob_sha256, seq) DO NOTHING`). **Every
+book uses the Postgres `english` text search configuration** (Q5, §18): one
+`tsvector` column, one GIN index, no per-book language detection. Non-English
+books therefore get English stemming and stop words, which the owner accepts.
+(The `english` parser does not segment unspaced CJK text either; that is a
+known v1 limit.)
 
 **Query.** `GET /v1/search?q=<text>&book_id=<optional>&limit=20&page_token=`
 (scope `read`). `q` uses `websearch_to_tsquery` syntax (quotes, `or`, `-`).
-Every non-removed book in the shared library is searched. One query,
+Every non-removed, non-purged book in the **caller's tenant library** is
+searched via a tenant-scoped join (`book_text` → `book_files` → `books` on
+`books.tenant_id = caller.tenant_id`). If `book_id` is supplied and does not
+resolve to a non-purged book in `caller.tenant_id` (including cross-tenant
+IDs), the server returns `404 not_found`. One query,
 `tsv @@ websearch_to_tsquery('english', :q)` ranked by `ts_rank`, uses the
 GIN index.
 
@@ -653,11 +1034,14 @@ GIN index.
 
 `locations.progression` is approximate (character ratio within the spine
 item); the client lands precisely by searching `text.highlight` with Readium.
-`index_pending` lists library books not yet searchable.
+`index_pending` lists only non-removed, non-purged books in `caller.tenant_id`
+whose `book_files.index_state = 'pending'` (never another tenant's pending
+books).
 
 Agents can also fetch text: `GET /v1/books/{id}/text?href=<href>` returns the
 extracted plain text of one spine item, and `GET /v1/books/{id}/toc` the
-navigation document as JSON. (Phase 3 unless trivial.)
+navigation document as JSON, both resolved strictly within `caller.tenant_id`
+(`404 not_found` for cross-tenant IDs). (Phase 3 unless trivial.)
 
 ## 13. Later phases (sketch)
 
@@ -707,24 +1091,25 @@ RFC 9457 `application/problem+json`, with a stable machine-readable `code`:
 
 | HTTP | `code` | When |
 | --- | --- | --- |
-| 400 | `bad_request` | Malformed JSON, bad header |
+| 400 | `bad_request` | Malformed JSON, bad header, malformed cursor, or wrong-feed cursor prefix (`ti:`/`ts:` on `/v1/sync/changes` or `i:`/`s:` on `/v1/team/changes`) |
 | 401 | `unauthenticated`, `invalid_token`, `token_revoked`, `token_expired`, `invalid_credentials`, `user_disabled` | |
-| 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token |
-| 404 | `not_found`, `no_cover` | Also for other users' per-user resources: devices, tokens, uploads, annotations (never 403, so ids don't leak). Books are shared, so never 404 for being another user's. |
+| 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token (`PATCH /v1/me` requires `write` scope only, not a device token) |
+| 404 | `not_found`, `no_cover` | Also for cross-tenant resources (books, files, covers, search `book_id`, `/team/positions`, `/team/annotations`, `/text`, `/toc`) and other users' per-user resources (devices, tokens, uploads — including sessions from a prior tenant — and annotations, including teammate-only annotation IDs on `/v1/annotations/{id}`); never `403`, so IDs never leak across tenants or users. Books within the caller's own tenant are shared among teammates. `no_cover` is returned only when the book exists in the caller's tenant without a cover. |
 | 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken` | |
-| 410 | `cursor_expired` (`reason`: `pruned` or `epoch_changed`, per the §7.2 table), `gone` | |
+| 410 | `cursor_expired` (`reason`: `pruned`, `epoch_changed`, `tenant_changed` per §7.2, or `team_changed` per §7.4), `gone` | |
 | 413 | `payload_too_large` | |
 | 415 | `unsupported_media_type` | |
 | 416 | `range_not_satisfiable` | |
-| 422 | `validation_failed`, `invalid_locator`, `invalid_epub`, `checksum_mismatch` | |
+| 422 | `validation_failed`, `unknown_field`, `invalid_locator`, `invalid_epub`, `checksum_mismatch` | |
 | 426 | `client_too_old` | |
 | 429 | `rate_limited` | With `Retry-After` |
 | 500/503 | `internal`, `unavailable` | Clients back off exponentially (1 s → 5 min, jitter) |
 
 Inside a push response, per-op errors use the same problem object under
 `error`; the HTTP status of the push itself is 200. Per-op codes include
-`validation_failed`, `invalid_locator`, `immutable_field`, `op_id_reused`
-(all `rejected`) and `book_not_found` (`retry`).
+`validation_failed`, `unknown_field`, `invalid_locator`, `immutable_field`,
+`op_id_reused` (all `rejected`) and `book_not_found` (`retry`, when
+`"book": {"sha256": "…"}` does not resolve in `caller.tenant_id`).
 
 ## 16. Client obligations
 
@@ -823,21 +1208,34 @@ From `FACTORY-REVIEW.md` (the review of the VReader client).
 
 ## 18. Decisions
 
-The open questions of earlier drafts, answered by the owner on 2026-12-05.
-The reviewer (Antigravity, PR #3) had given an opinion on each.
+The open questions of earlier drafts, answered by the owner on 2026-12-05 and
+amended on 2026-12-06 for tenants, teams and teammate visibility. The reviewer
+(Antigravity, PR #3) had given an opinion on Q1–Q8. Defaults marked
+**(owner-may-flip)** are conservative v1 defaults the owner has not yet locked
+in.
 
-| # | Question | Owner's decision (2026-12-05) |
+| # | Question | Decision |
 | --- | --- | --- |
-| Q1 | Concurrent edits to an annotation's note: server-side concatenation, or keep the server's text and report a conflict for the client to resolve? | **Spec default.** Concatenate (never lose text), with the empty/containment rules and 64 KiB cap in §8. |
-| Q2 | Position conflicts: prompt the user (Kindle style), or have the server auto-adopt whichever position is furthest (`totalProgression`)? | **Spec default.** The server keeps the current position; the client keeps its own and prompts via an offer (§16.6). Furthest-wins would ignore deliberate jumps back. |
-| Q3 | Same book, different bytes (new download, fixed edition): separate books, or let the user merge them into one logical book and re-anchor annotations by text quote? | **Spec default.** Separate books in v1; the schema allows merging later. |
-| Q4 | Household: separate libraries per user, or a shared family library with per-user positions and annotations? | **Changed: one shared household library.** Books, files, blobs, covers, metadata (incl. `tags`, `removed`) and full-text search are shared by every user; positions (incl. `device_positions` and offers), annotations and reading sessions are per user. Any user can add, edit, remove or purge any book; no per-book ACLs. Dedup is library-wide (§4). One server-wide rev counter, epoch and `min_valid_rev`; each pull returns all book rows plus the caller's own rows (§7). Removal is shared and touches nobody's annotations; purge tombstones every user's (§8). Collections, when they come, are shared (§13). The "copy book to another user" helper is unnecessary. |
-| Q5 | Search stemming: language-aware configurations per book, or one configuration everywhere? | **Changed: English stemming everywhere.** Every book is indexed and queried with the `english` configuration: one `tsvector` column, one GIN index, one query (§12). Non-English books get English stemming, which is acceptable. |
-| Q6 | Tombstone retention: is 180 days right for devices that may sit unused for months? | **Spec default.** 180 days (`BOOKSYNC_TOMBSTONE_RETENTION_DAYS`). |
-| Q7 | Auth: username + password only in v1, or also OIDC / passkeys? | **Spec default.** Password + tokens; OIDC later if asked. |
-| Q8 | Should the server keep an append-only history of positions beyond `device_positions`, or derive reading history from reading sessions in Phase 3? | **Spec default.** Derive from reading sessions (§13); start simple. |
-| Q9 | With a shared library, is `favorite` shared or per user? | **Per user** (coordinator default, owner may flip; 2026-12-05). A per-user `book_states` row, synced like positions as feed type `book_state` with a `book_state/update` op; v1 holds only `favorite` (§5, §7, §8). |
-| Q10 | Who may purge a book, given it destroys every user's annotations on it? | **Device-kind tokens only** (coordinator default, owner may flip; 2026-12-05), like credential management. Agent/API tokens can remove but not purge (§3.1, §11). |
+| Q1 | Concurrent edits to an annotation's note: server-side concatenation, or keep the server's text and report a conflict for the client to resolve? | **Spec default (2026-12-05).** Concatenate (never lose text), with the empty/containment rules and 64 KiB cap in §8. |
+| Q2 | Position conflicts: prompt the user (Kindle style), or have the server auto-adopt whichever position is furthest (`totalProgression`)? | **Spec default (2026-12-05).** The server keeps the current position; the client keeps its own and prompts via an offer (§16.6). Furthest-wins would ignore deliberate jumps back. |
+| Q3 | Same book, different bytes (new download, fixed edition): separate books, or let the user merge them into one logical book and re-anchor annotations by text quote? | **Spec default (2026-12-05).** Separate books in v1; the schema allows merging later. |
+| Q4 | Household vs. multi-tenant libraries: separate libraries per user, one shared household library, or tenants and teams? | **Superseded (owner decision, 2026-12-06): one isolated library per tenant; a team *is* a tenant.** Replaces the 2026-12-05 single-household-per-server decision. Libraries are fully separate per tenant by default (books, files, covers, metadata, tags, removed state, search, positions, annotations). A solo user is a tenant of one; users added to a team share one tenant library while keeping their own positions, book states and annotations, with read-only teammate visibility of annotations and current positions by default (§3, §4, §5, §7.4, §11). Global content-addressed `blobs` and `book_text` remain shared internally behind tenant-scoped joins, with cross-tenant blob GC. One server-wide rev counter stays (leaks gaps only, acceptable in v1, §7.1). Existing single-household installs migrate into one default `"household"` tenant (§5.1). |
+| Q5 | Search stemming: language-aware configurations per book, or one configuration everywhere? | **Changed (2026-12-05): English stemming everywhere.** Every book is indexed and queried with the `english` configuration: one `tsvector` column, one GIN index, one query (§12). Non-English books get English stemming, which is acceptable. |
+| Q6 | Tombstone retention: is 180 days right for devices that may sit unused for months? | **Spec default (2026-12-05).** 180 days (`BOOKSYNC_TOMBSTONE_RETENTION_DAYS`). |
+| Q7 | Auth: username + password only in v1, or also OIDC / passkeys? | **Spec default (2026-12-05).** Password + tokens; OIDC later if asked. |
+| Q8 | Should the server keep an append-only history of positions beyond `device_positions`, or derive reading history from reading sessions in Phase 3? | **Spec default (2026-12-05).** Derive from reading sessions (§13); start simple. |
+| Q9 | With a shared library, is `favorite` shared or per user? | **Per user** (coordinator default, **owner-may-flip**; 2026-12-05). A per-user `book_states` row, synced like positions as feed type `book_state` with a `book_state/update` op; v1 holds only `favorite` (§5, §7, §8). |
+| Q10 | Who may purge a book, given it destroys every team member's annotations on it? | **Device-kind tokens only** (coordinator default, **owner-may-flip**; 2026-12-05), like credential management. Agent/API tokens can remove but not purge (§3.1, §11). |
+| Q11 | Can a user be on several teams? | **No — one tenant per user in v1** (default, **owner-may-flip**; 2026-12-06). `users.tenant_id` is a single non-null FK (§3.1, §5). |
+| Q12 | Who can add or remove team members? | **Server admin via CLI only; no invite API in v1** (default, **owner-may-flip**; 2026-12-06). Managed with `booksync tenant add`, `booksync user add [--tenant]`, `booksync team add`, and `booksync team remove` (§3.1). |
+| Q13 | Teammate visibility opt-out granularity? | **One per-user `share_with_team` flag, `true` by default** (default, **owner-may-flip**; 2026-12-06). Not per-book or per-teammate; toggled via `PATCH /v1/me` (§3.1, §7.4, §11). |
+| Q14 | Can note text be hidden while highlight position stays visible? | **No — all or nothing** (default, **owner-may-flip**; 2026-12-06). `share_with_team` covers annotations (including note text) and current reading positions together (§3.1, §7.4, §11). |
+| Q15 | Leaving a team: does a leaver keep a copy of the books? | **No — move the user to a new solo tenant without copying books** (default, **owner-may-flip**; 2026-12-06). Former teammates lose visibility of their rows via `team_visibility_tombstones` (§7.4); the leaver's own positions, book states and annotations on the old team's books are tombstoned (payload-free, deliverable via `user_id` scoping in §7.2), and cached old books are reconciled via `410 cursor_expired` (`reason: "tenant_changed"`). |
+| Q16 | Do teammates see each other's `favorite` / book states? | **No** (default, **owner-may-flip**; 2026-12-06). `book_states` (and `device_positions`) are never exposed via `/v1/team/*` (§5, §7.4, §11). |
+| Q17 | What happens to teammate visibility for a `disabled_at` user? | **Hidden from teammates** (default, **owner-may-flip**; 2026-12-06). Disabling a user emits a `team_visibility_tombstones` entry and omits them from `GET /v1/team` and `/v1/team/*` without destroying their rows; re-enabling reseeds teammates if `share_with_team = true` (§3.1, §7.4, §11). |
+| Q18 | Does `PATCH /v1/me` (`share_with_team`) require a `device`-kind token? | **No — requires `write` scope, allows both `device`- and `api`-kind tokens** (default, **owner-may-flip**; 2026-12-06; §3.1, §11). |
+| Q19 | What happens when `booksync team add` targets a user whose prior solo tenant already has books? | **Reject with a clear CLI error** (default, **owner-may-flip**; 2026-12-06). No implicit book transfer or library merge (§3.1). |
+| Q20 | Are teammate display initials and avatar colors stored on `users` or derived? | **Derived deterministically without stored display fields** (default, **owner-may-flip**; 2026-12-06): initial from `username`, stable 8-slot `color_slot` from `sha256(user.id)` (§11). |
 
 ## 19. Changes after review
 
