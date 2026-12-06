@@ -4,6 +4,7 @@ import resource
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import textwrap
@@ -88,6 +89,14 @@ def no_host_process_sweep(monkeypatch):
     return sweep
 
 
+@pytest.fixture(autouse=True)
+def peer_check(monkeypatch):
+    # In-process clients share the worker's PID namespace, so would be refused.
+    check = converter._peer_is_outside_namespace
+    monkeypatch.setattr(converter, "_peer_is_outside_namespace", lambda peer: True)
+    return check
+
+
 def test_process_sweep_refuses_host_namespace(no_host_process_sweep, monkeypatch):
     monkeypatch.setattr(converter.os, "getpid", lambda: 123)
 
@@ -106,10 +115,13 @@ def test_escaped_descendants_die_before_next_job(worker, tmp_path, mode):
         pytest.skip("Set BOOKSYNC_TEST_CONVERTER_IMAGE to test private PID namespace")
     script = textwrap.dedent(r"""
         import json, os, pathlib, resource, socket, subprocess, threading
+        from booksync import converter
         from booksync.config import Settings
         from booksync.converter import ConversionServer, _read_line
 
         assert os.getpid() == 1
+        # This test's client is PID 1 itself, which the real check refuses.
+        converter._peer_is_outside_namespace = lambda connection: True
         os.environ['PATH'] = '/case:' + os.environ['PATH']
         # Match the host descendant test: test UID's host-wide thread count can
         # exceed RLIMIT_NPROC=128; Docker still enforces its own pids limit.
@@ -789,3 +801,152 @@ def test_dead_clients_inputs_are_removed_before_staging(worker, tmp_path, monkey
         convert_with(SocketConverter(worker), tmp_path, b"next")
     assert seen == [[b"next"]]
     assert not abandoned.exists()
+
+
+@pytest.mark.parametrize("sender", ["alive", "exited"])
+def test_connection_from_inside_the_worker_namespace_is_refused(
+    worker, monkeypatch, peer_check, sender
+):
+    monkeypatch.setattr(converter, "_peer_is_outside_namespace", peer_check)
+    ran = []
+    monkeypatch.setattr(converter, "run_conversion", lambda *args: ran.append(args))
+    # A wrongly accepted request's thread may outlive the server: don't let it
+    # take the missing socket for a replaced one and exit the test process.
+    monkeypatch.setattr(ConversionServer, "verify_socket", lambda self: None)
+    job = make_job(worker)
+    message = json.dumps({"job": job.name, "ext": "mobi"}) + "\n"
+    path = str(worker.convert_spool_dir / "converter.sock")
+    with ConversionServer(worker) as server:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(5)
+            if sender == "alive":
+                client.connect(path)
+                client.sendall(message.encode())
+            else:
+                # Queue the request from a process that is gone before the
+                # worker accepts it, like a parser killed by the sweep.
+                script = (
+                    "import socket, sys\n"
+                    "s = socket.socket(socket.AF_UNIX)\n"
+                    "s.connect(sys.argv[1])\n"
+                    "s.sendall(sys.argv[2].encode())\n"
+                )
+                subprocess.run(
+                    [sys.executable, "-c", script, path, message], check=True
+                )
+            server.handle_request()
+            if sender == "alive":
+                # Closed without a reply (reset, as our request was unread).
+                try:
+                    assert client.recv(1024) == b""
+                except ConnectionResetError:
+                    pass
+        assert server.slots.acquire(blocking=False), "refusal held the job slot"
+    assert ran == []
+
+
+def test_peer_check_accepts_only_pid_zero(peer_check):
+    def peer(pid):
+        return SimpleNamespace(
+            getsockopt=lambda *args: struct.pack("3i", pid, 999, 999)
+        )
+
+    assert peer_check(peer(0))
+    assert not peer_check(peer(1))
+    assert not peer_check(peer(42))
+
+
+def test_peer_in_another_container_is_accepted_and_own_is_refused(tmp_path):
+    image = os.environ.get("BOOKSYNC_TEST_CONVERTER_IMAGE")
+    if not image:
+        pytest.skip("Set BOOKSYNC_TEST_CONVERTER_IMAGE to test PID namespaces")
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    # A malformed job is enough: any reply at all means the peer was accepted.
+    client = textwrap.dedent(r"""
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect('/case/spool/converter.sock')
+        try:
+            s.sendall(b'{}\n')
+            reply = s.recv(1024)
+        except (BrokenPipeError, ConnectionResetError):
+            reply = b''
+        print('accepted' if reply else 'refused')
+    """)
+    worker_script = textwrap.dedent(r"""
+        import subprocess, sys, threading, time
+        from booksync.config import Settings
+        from booksync.converter import ConversionServer
+
+        server = ConversionServer(Settings(convert_spool_dir='/case/spool'))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        subprocess.run([sys.executable, '-c', sys.argv[1]], check=True)
+        open('/case/ready', 'w').close()
+        time.sleep(30)
+    """)
+    docker = [
+        "docker",
+        "run",
+        "--rm",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--entrypoint=python",
+        "--env=PYTHONPATH=/source",
+        "--volume",
+        f"{tmp_path}:/case",
+        "--volume",
+        f"{Path.cwd() / 'src'}:/source:ro",
+    ]
+    name = f"booksync-peer-{uuid4()}"
+    server = subprocess.Popen(
+        [*docker, "--name", name, image, "-c", worker_script, client],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not (tmp_path / "ready").exists():
+            assert server.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        outside = subprocess.run(
+            [*docker, image, "-c", client],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        assert outside.stdout == "accepted\n"
+    finally:
+        subprocess.run(["docker", "rm", "--force", name], capture_output=True)
+        inside, _ = server.communicate(timeout=30)
+    assert inside == "refused\n"
+
+
+def test_parser_leftovers_are_removed_without_following_links(worker, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("keep")
+    spool = worker.convert_spool_dir
+    with serving(worker):
+        (spool / "junk").write_bytes(b"x")
+        (spool / ".hidden").mkdir()
+        (spool / ".hidden" / "link").symlink_to(outside)
+        (spool / "dirlink").symlink_to(outside)
+        (spool / "filelink").symlink_to(outside / "keep")
+        os.mkfifo(spool / "fifo")
+        convert_with(SocketConverter(worker), tmp_path, b"input")
+        assert os.listdir(spool) == ["converter.sock"]
+    assert (outside / "keep").read_text() == "keep"
+
+
+def test_spool_without_a_socket_keeps_unrelated_files(worker, tmp_path):
+    unrelated = worker.convert_spool_dir / "unrelated"
+    unrelated.write_text("keep")
+    with pytest.raises(converter.ConverterUnavailable):
+        convert_with(SocketConverter(worker), tmp_path, b"input")
+    assert unrelated.read_text() == "keep"

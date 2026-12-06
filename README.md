@@ -60,7 +60,10 @@ is fixed at 1: a higher `BOOKSYNC_CONVERT_CONCURRENCY` is clamped with a warning
 because a compromised parser could read other jobs in the spool. The app and CLI
 imports take turns through a lock file in the data directory, so they must share
 it. An upload that cannot get a turn within a second returns `503`; an import
-waits longer. The process timeout is
+waits longer. The worker refuses connections from inside its own PID namespace,
+so a parser cannot queue jobs for itself; the app must not share that namespace.
+The spool directory must be used for nothing else, as its other contents are
+deleted. The process timeout is
 `BOOKSYNC_CONVERT_TIMEOUT_S` (120 seconds), and the shared spool cap is
 `BOOKSYNC_CONVERT_SPOOL_MB` (1024 MiB). Output is also bounded by
 `BOOKSYNC_MAX_UPLOAD_MB`. A full spool returns `503`; conversion failures return

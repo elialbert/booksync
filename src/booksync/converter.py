@@ -13,6 +13,7 @@ import signal
 import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -126,15 +127,28 @@ def _remove_job(spool_fd: int, job: str) -> None:
             logger.exception("Could not clean converter job %s", job)
 
 
-def _remove_leftover_jobs(spool_fd: int) -> None:
-    """Delete inputs of clients that died. Call only while holding the lock."""
+def _is_job_name(name: str) -> bool:
+    try:
+        return str(UUID(name)) == name
+    except ValueError:
+        return False
+
+
+def _remove_leftovers(spool_fd: int) -> None:
+    """Delete dead clients' inputs and anything a parser left in the spool.
+
+    Call only while holding the lock.
+    """
+    try:
+        info = os.stat("converter.sock", dir_fd=spool_fd, follow_symlinks=False)
+        # Without the worker's socket this may be a misconfigured directory
+        # with files of its own: then remove only what is certainly a job.
+        dedicated = stat.S_ISSOCK(info.st_mode)
+    except FileNotFoundError:
+        dedicated = False
     for name in os.listdir(spool_fd):
-        try:
-            if str(UUID(name)) != name:
-                continue
-        except ValueError:
-            continue
-        _remove_job(spool_fd, name)
+        if name != "converter.sock" and (dedicated or _is_job_name(name)):
+            _remove_job(spool_fd, name)
 
 
 class SocketConverter:
@@ -221,7 +235,7 @@ class SocketConverter:
         job = str(uuid4())
         created = False
         try:
-            _remove_leftover_jobs(spool_fd)
+            _remove_leftovers(spool_fd)
             space = os.fstatvfs(spool_fd)
             if space.f_bavail * space.f_frsize < 3 * source.stat().st_size:
                 raise ApiError(
@@ -437,6 +451,19 @@ def _sweep_processes() -> None:
         os._exit(1)
 
 
+def _peer_is_outside_namespace(connection: socket.socket) -> bool:
+    """Whether the peer connected from outside our PID namespace.
+
+    The kernel records the peer at connect() and reports its pid as seen from
+    our namespace: 0 for the app's container (or the host), non-zero for
+    anything in this container, even if it has since exited.
+    """
+    size = struct.calcsize("3i")
+    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
+    pid, _uid, _gid = struct.unpack("3i", credentials)
+    return pid == 0
+
+
 class ConversionServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
@@ -470,6 +497,15 @@ class ConversionServer(socketserver.ThreadingUnixStreamServer):
             pass
         logger.error("Converter socket was replaced; terminating")
         os._exit(1)
+
+    def verify_request(self, request, client_address):
+        # A parser shares our uid, so it can connect to the socket and queue a
+        # job to run after its own is swept, among the next client's files.
+        # Checked at accept time, before the request can wait for the slot.
+        if _peer_is_outside_namespace(request):
+            return True
+        logger.warning("Refused a connection from inside the converter")
+        return False
 
     def process_request(self, request, client_address):
         # Acquire before spawning a thread: queued sockets do not create an
