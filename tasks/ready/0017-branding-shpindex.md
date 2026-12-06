@@ -40,8 +40,9 @@ vreader task 0017 reuses for the app icon.
    - **Paired with Shpindle:** the iOS reader at
      github.com/elialbert/shpindle (Eli's fork of VReader). Why they go
      together: your books and reading state live on a server you run, with no
-     vendor account and no telemetry; positions follow you between devices,
-     and a household can share a library. Upstream VReader has no self-hosted
+     vendor account and no telemetry; positions can follow you between devices,
+     and a household can share a library. Note that Shpindle's sync client is
+     still planned, not built. Upstream VReader has no self-hosted
      sync of that kind.
    - **Status:** public, but built for Eli's personal use right now. No
      stability promises, and the protocol may change.
