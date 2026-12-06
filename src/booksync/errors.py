@@ -29,6 +29,7 @@ class Problem(BaseModel):
     detail: str
     errors: list[FieldProblem] = Field(default_factory=list)
     reason: str | None = None
+    entity: dict | None = None
 
 
 class ApiError(Exception):
@@ -42,6 +43,7 @@ class ApiError(Exception):
         *,
         reason: str | None = None,
         headers: dict[str, str] | None = None,
+        entity: dict | None = None,
     ) -> None:
         super().__init__(detail)
         self.status = status
@@ -51,6 +53,7 @@ class ApiError(Exception):
         self.errors = errors or []
         self.reason = reason
         self.headers = headers
+        self.entity = entity
 
 
 def problem_response(error: ApiError) -> JSONResponse:
@@ -61,6 +64,7 @@ def problem_response(error: ApiError) -> JSONResponse:
         detail=error.detail,
         errors=error.errors,
         reason=error.reason,
+        entity=error.entity,
     )
     return JSONResponse(
         status_code=error.status,

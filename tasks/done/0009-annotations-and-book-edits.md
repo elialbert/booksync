@@ -1,10 +1,10 @@
 ---
 id: 0009
 title: Annotations (highlights, notes, bookmarks), book metadata edits and per-user book state
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: 0008
 spec: docs/specs/sync-protocol.md §5 (annotations, book_states, field_meta), §7.3, §8, §11
-branch:
+branch: task/0009-annotations-and-book-edits
 ---
 
 # 0009 — Annotations and book edits

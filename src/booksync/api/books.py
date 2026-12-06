@@ -8,12 +8,12 @@ from starlette.concurrency import run_in_threadpool
 from booksync.auth.dependencies import Principal, require_scope
 from booksync.db import get_session
 from booksync.errors import ApiError
-from booksync.library.books import get_book, list_books, remove_book
+from booksync.library.books import get_book, list_books
 from booksync.library.download import download_book
-from booksync.library.serialize import rest_book
+from booksync.library.edits import book_detail, edit_book
 from booksync.library.upload import import_book, receive_upload
 from booksync.storage import BlobStore, IncomingBlob
-from booksync.sync.positions import book_positions, current_position
+from booksync.sync.positions import book_positions
 
 router = APIRouter(prefix="/books", tags=["books"])
 Read = Annotated[Principal, Depends(require_scope("read"))]
@@ -73,7 +73,7 @@ async def upload_endpoint(
 def list_endpoint(
     principal: Read,
     session: Db,
-    q: Annotated[str | None, Query(max_length=1024)] = None,
+    q: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
     tag: str | None = None,
     removed: bool = False,
     sort: Literal["title", "added", "recent"] = "title",
@@ -94,11 +94,20 @@ def list_endpoint(
 
 @router.get("/{book_id}")
 def get_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
-    return {
-        **rest_book(get_book(session, book_id)),
-        "position": current_position(session, principal.user.id, book_id),
-        "favorite": False,
-    }
+    return book_detail(session, get_book(session, book_id), principal.user.id)
+
+
+@router.patch("/{book_id}")
+def patch_endpoint(
+    book_id: UUID,
+    fields: dict,
+    principal: Write,
+    session: Db,
+    if_match: Annotated[str | None, Header()] = None,
+) -> dict:
+    return edit_book(
+        session, book_id, principal.user.id, principal.device.id, fields, if_match
+    )
 
 
 @router.delete("/{book_id}", status_code=204)
@@ -111,7 +120,14 @@ def delete_endpoint(
 ) -> None:
     if purge:
         raise ApiError(400, "bad_request", "Bad request", "Purge is not yet supported")
-    remove_book(session, book_id, principal.device.id, if_match)
+    edit_book(
+        session,
+        book_id,
+        principal.user.id,
+        principal.device.id,
+        {"removed": True},
+        if_match,
+    )
 
 
 @router.get("/{book_id}/file")

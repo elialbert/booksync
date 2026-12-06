@@ -10,7 +10,7 @@ from booksync.api.pagination import decode_page_token, encode_page_token
 from booksync.errors import ApiError
 from booksync.library.serialize import rest_book
 from booksync.models import Book, Position
-from booksync.sync.revisions import allocate_rev, lock_sync_state
+from booksync.sync.revisions import allocate_rev
 
 
 def get_book(session: Session, book_id: UUID) -> Book:
@@ -33,34 +33,6 @@ def set_removed(session: Session, book: Book, removed: bool, device_id: UUID) ->
         **book.field_meta,
         "removed": {"rev": book.rev, "device": str(device_id)},
     }
-
-
-def remove_book(
-    session: Session, book_id: UUID, device_id: UUID, if_match: str | None
-) -> None:
-    lock_sync_state(session)
-    book = get_book(session, book_id)
-    if if_match is not None:
-        try:
-            if not if_match.startswith('"') or not if_match.endswith('"'):
-                raise ValueError
-            base_rev = int(if_match[1:-1])
-            if base_rev < 0:
-                raise ValueError
-        except ValueError as exc:
-            raise ApiError(
-                400, "bad_request", "Bad request", "Invalid If-Match revision"
-            ) from exc
-        removed_rev = book.field_meta.get("removed", {}).get("rev", 0)
-        if book.removed_at is None and removed_rev > base_rev:
-            raise ApiError(
-                409,
-                "precondition_failed",
-                "Precondition failed",
-                "Book removal changed",
-            )
-    set_removed(session, book, True, device_id)
-    session.commit()
 
 
 def list_books(
