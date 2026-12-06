@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 
 from booksync.api.books import Db, Read
+from booksync.auth.dependencies import tenant_read_snapshot
 from booksync.errors import ApiError
 from booksync.team import (
     book_team_annotations,
@@ -20,7 +21,8 @@ Kind = Literal["highlight", "note", "bookmark"]
 
 @router.get("/team")
 def team_endpoint(principal: Read, session: Db) -> dict:
-    return team_roster(session, principal.user)
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return team_roster(session, tenant_id, principal.user_id)
 
 
 @router.get("/team/changes")
@@ -43,7 +45,8 @@ def team_changes_endpoint(
 
 @router.get("/books/{book_id}/team/positions")
 def team_positions_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
-    return book_team_positions(session, principal.tenant_id, principal.user.id, book_id)
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return book_team_positions(session, tenant_id, principal.user_id, book_id)
 
 
 @router.get("/books/{book_id}/team/annotations")
@@ -55,12 +58,13 @@ def team_annotations_endpoint(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> dict:
-    return book_team_annotations(
-        session,
-        principal.tenant_id,
-        principal.user.id,
-        book_id,
-        kind=kind,
-        limit=limit,
-        page_token=page_token,
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return book_team_annotations(
+            session,
+            tenant_id,
+            principal.user_id,
+            book_id,
+            kind=kind,
+            limit=limit,
+            page_token=page_token,
+        )

@@ -136,6 +136,8 @@ def persist_merge(
         values["total_progression"] = validate_locator(values["locator"])
     if "title" in values and isinstance(row, Book):
         values["sort_title"] = values["title"]
+    if isinstance(row, BookState) and row.deleted_at is not None:
+        values["deleted_at"] = None
     creating = row.rev is None
     changed = write_fields(session, row, values)
     provenance = (
@@ -310,8 +312,6 @@ def apply_edit(
         if row is None:
             row = BookState(user_id=user_id, book_id=book.id, field_meta={})
     if book is None or book.purged_at is not None:
-        return {"op_id": str(op.op_id), "status": "gone"}
-    if isinstance(row, BookState) and row.deleted_at is not None:
         return {"op_id": str(op.op_id), "status": "gone"}
     status, conflicts = persist_merge(
         session, row, fields, op, device_id, tags=op.type == "book"

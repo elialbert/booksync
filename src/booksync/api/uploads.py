@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy.orm import Session
 
-from booksync.auth.dependencies import Principal, require_scope
+from booksync.auth.dependencies import Principal, require_scope, tenant_read_snapshot
 from booksync.db import get_session
 from booksync.library.resumable import (
     create_upload,
@@ -38,9 +38,8 @@ def create_upload_endpoint(
     payload, status_code = create_upload(
         session,
         data_dir=settings.data_dir,
-        user_id=principal.user.id,
-        tenant_id=principal.tenant_id,
-        device_id=principal.device.id,
+        user_id=principal.user_id,
+        device_id=principal.device_id,
         sha256=body.sha256,
         size=body.size,
         filename=body.filename,
@@ -57,9 +56,8 @@ def head_upload_endpoint(
     principal: Write,
     session: Db,
 ) -> Response:
-    offset = get_upload_offset(
-        session, upload_id, principal.user.id, principal.tenant_id
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        offset = get_upload_offset(session, upload_id, principal.user_id, tenant_id)
     return Response(status_code=204, headers={"Upload-Offset": str(offset)})
 
 
@@ -95,9 +93,8 @@ async def patch_upload_endpoint(
         session,
         data_dir=settings.data_dir,
         upload_id=upload_id,
-        user_id=principal.user.id,
-        tenant_id=principal.tenant_id,
-        device_id=principal.device.id,
+        user_id=principal.user_id,
+        device_id=principal.device_id,
     )
     if book is None:
         return Response(status_code=204, headers={"Upload-Offset": str(new_offset)})
@@ -119,6 +116,5 @@ def delete_upload_endpoint(
         session,
         request.app.state.settings.data_dir,
         upload_id,
-        principal.user.id,
-        principal.tenant_id,
+        principal.user_id,
     )

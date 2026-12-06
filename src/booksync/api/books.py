@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from booksync.auth.dependencies import Principal, require_scope
+from booksync.auth.dependencies import Principal, require_scope, tenant_read_snapshot
 from booksync.db import get_session
 from booksync.errors import ApiError
 from booksync.library.books import get_book, list_books
@@ -85,24 +85,26 @@ def list_endpoint(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> dict:
-    return list_books(
-        session,
-        tenant_id=principal.tenant_id,
-        user_id=principal.user.id,
-        q=q,
-        tag=tag,
-        removed=removed,
-        sort=sort,
-        limit=limit,
-        page_token=page_token,
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return list_books(
+            session,
+            tenant_id=tenant_id,
+            user_id=principal.user_id,
+            q=q,
+            tag=tag,
+            removed=removed,
+            sort=sort,
+            limit=limit,
+            page_token=page_token,
+        )
 
 
 @router.get("/{book_id}")
 def get_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
-    return book_detail(
-        session, get_book(session, principal.tenant_id, book_id), principal.user.id
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return book_detail(
+            session, get_book(session, tenant_id, book_id), principal.user_id
+        )
 
 
 @router.patch("/{book_id}")
@@ -156,13 +158,14 @@ def download_endpoint(
     if_range: Annotated[str | None, Header()] = None,
     if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
-    return download_book(
-        BlobStore(request.app.state.settings.data_dir),
-        get_book(session, principal.tenant_id, book_id),
-        range_header,
-        if_range,
-        if_none_match,
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return download_book(
+            BlobStore(request.app.state.settings.data_dir),
+            get_book(session, tenant_id, book_id),
+            range_header,
+            if_range,
+            if_none_match,
+        )
 
 
 @router.get("/{book_id}/cover")
@@ -173,14 +176,16 @@ def cover_endpoint(
     session: Db,
     if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
-    book = get_book(session, principal.tenant_id, book_id)
-    cover = session.get(Blob, book.cover_sha256) if book.cover_sha256 else None
-    return download_cover(
-        BlobStore(request.app.state.settings.data_dir), cover, if_none_match
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        book = get_book(session, tenant_id, book_id)
+        cover = session.get(Blob, book.cover_sha256) if book.cover_sha256 else None
+        return download_cover(
+            BlobStore(request.app.state.settings.data_dir), cover, if_none_match
+        )
 
 
 @router.get("/{book_id}/positions")
 def positions_endpoint(book_id: UUID, principal: Read, session: Db) -> dict:
-    get_book(session, principal.tenant_id, book_id)
-    return book_positions(session, principal.user.id, book_id)
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        get_book(session, tenant_id, book_id)
+        return book_positions(session, principal.user_id, book_id)

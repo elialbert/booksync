@@ -55,8 +55,8 @@ def color_slot(user_id: UUID) -> int:
     return int.from_bytes(digest[:4], "big") % 8
 
 
-def team_roster(session: Session, user: User) -> dict:
-    tenant = session.get(Tenant, user.tenant_id)
+def team_roster(session: Session, tenant_id: UUID, user_id: UUID) -> dict:
+    tenant = session.get(Tenant, tenant_id)
     members = session.scalars(
         select(User)
         .where(User.tenant_id == tenant.id, User.disabled_at.is_(None))
@@ -71,7 +71,7 @@ def team_roster(session: Session, user: User) -> dict:
                 "username": member.username,
                 "initial": initial(member.username),
                 "color_slot": color_slot(member.id),
-                "current": member.id == user.id,
+                "current": member.id == user_id,
             }
             for member in members
         ],

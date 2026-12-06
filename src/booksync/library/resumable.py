@@ -13,13 +13,14 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from booksync.auth.dependencies import tenant_read_snapshot
 from booksync.errors import ApiError
 from booksync.jobs import expire_uploads
 from booksync.library.books import set_removed
 from booksync.library.filenames import safe_filename
 from booksync.library.serialize import _time, rest_book
 from booksync.library.upload import import_book
-from booksync.models import BookFile, Upload
+from booksync.models import BookFile, Upload, User
 from booksync.storage import CHUNK_SIZE, BlobStore, upload_path
 from booksync.sync.revisions import locked_tenant_id
 
@@ -43,6 +44,10 @@ def _offset_mismatch(current_offset: int) -> ApiError:
         headers={"Upload-Offset": str(current_offset)},
         offset=current_offset,
     )
+
+
+def _current_tenant(user_id: UUID):
+    return select(User.tenant_id).where(User.id == user_id).scalar_subquery()
 
 
 def _get_active_upload(
@@ -119,7 +124,6 @@ def create_upload(
     *,
     data_dir: Path,
     user_id: UUID,
-    tenant_id: UUID,
     device_id: UUID,
     sha256: str,
     size: int,
@@ -134,29 +138,23 @@ def create_upload(
     normalized_sha = sha256.lower()
     clean_name = safe_filename(filename)
 
+    # Lock and refresh membership before both the hash lookup and session
+    # creation, holding the sync_state lock through commit so a concurrent
+    # team move cannot leave an upload bound to the former tenant.
+    tenant_id = locked_tenant_id(session, user_id)
     file = session.scalar(
         select(BookFile).where(
             BookFile.tenant_id == tenant_id, BookFile.blob_sha256 == normalized_sha
         )
     )
-    if file is not None:
-        # Re-read under the lock: a team move may have committed since auth.
-        tenant_id = locked_tenant_id(session, user_id)
-        session.expire_all()
-        file = session.scalar(
-            select(BookFile).where(
-                BookFile.tenant_id == tenant_id, BookFile.blob_sha256 == normalized_sha
-            )
-        )
-        if file is not None and file.book.purged_at is None:
-            book = file.book
-            if book.removed_at is not None:
-                set_removed(session, book, False, device_id)
-                session.flush()
-            result = rest_book(book)
-            session.commit()
-            return {"status": "exists", "book": result}, 200
-        session.rollback()
+    if file is not None and file.book.purged_at is None:
+        book = file.book
+        if book.removed_at is not None:
+            set_removed(session, book, False, device_id)
+            session.flush()
+        result = rest_book(book)
+        session.commit()
+        return {"status": "exists", "book": result}, 200
 
     expires_at = datetime.now(UTC) + UPLOAD_TTL
     upload = Upload(
@@ -170,6 +168,12 @@ def create_upload(
     )
     session.add(upload)
     session.flush()
+    payload = {
+        "id": str(upload.id),
+        "offset": upload.offset,
+        "expires_at": _time(upload.expires_at),
+        "chunk_size": chunk_size,
+    }
     path = upload_path(data_dir, upload.id)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -179,12 +183,7 @@ def create_upload(
         session.rollback()
         path.unlink(missing_ok=True)
         raise
-    return {
-        "id": str(upload.id),
-        "offset": upload.offset,
-        "expires_at": _time(upload.expires_at),
-        "chunk_size": chunk_size,
-    }, 201
+    return payload, 201
 
 
 def get_upload_offset(
@@ -195,29 +194,36 @@ def get_upload_offset(
 
 
 def delete_upload(
-    session: Session, data_dir: Path, upload_id: UUID, user_id: UUID, tenant_id: UUID
+    session: Session, data_dir: Path, upload_id: UUID, user_id: UUID
 ) -> None:
-    upload = _get_active_upload(session, upload_id, user_id, tenant_id)
-    session.delete(upload)
+    deleted = session.scalar(
+        delete(Upload)
+        .where(
+            Upload.id == upload_id,
+            Upload.user_id == user_id,
+            Upload.tenant_id == _current_tenant(user_id),
+            Upload.expires_at > datetime.now(UTC),
+        )
+        .returning(Upload.id)
+    )
+    if deleted is None:
+        raise ApiError(404, "not_found", "Upload not found", "Upload not found")
     session.commit()
     upload_path(data_dir, upload_id).unlink(missing_ok=True)
 
 
 def _read_upload_snapshot(
-    session: Session, upload_id: UUID, user_id: UUID, tenant_id: UUID
+    session: Session, upload_id: UUID, user_id: UUID
 ) -> tuple[int, int, str, str]:
-    try:
+    with tenant_read_snapshot(session, user_id) as tenant_id:
         upload = _get_active_upload(session, upload_id, user_id, tenant_id)
         return upload.offset, upload.size, upload.sha256, upload.filename
-    finally:
-        session.rollback()
 
 
 def _advance_upload_offset(
     session: Session,
     upload_id: UUID,
     user_id: UUID,
-    tenant_id: UUID,
     expected_offset: int,
     new_offset: int,
 ) -> None:
@@ -226,7 +232,7 @@ def _advance_upload_offset(
         .where(
             Upload.id == upload_id,
             Upload.user_id == user_id,
-            Upload.tenant_id == tenant_id,
+            Upload.tenant_id == _current_tenant(user_id),
             Upload.expires_at > datetime.now(UTC),
         )
         .with_for_update()
@@ -249,7 +255,6 @@ def _finalize_upload(
     data_dir: Path,
     upload_id: UUID,
     user_id: UUID,
-    tenant_id: UUID,
     device_id: UUID,
     total_size: int,
     expected_sha256: str,
@@ -261,7 +266,7 @@ def _finalize_upload(
         select(Upload.id).where(
             Upload.id == upload_id,
             Upload.user_id == user_id,
-            Upload.tenant_id == tenant_id,
+            Upload.tenant_id == _current_tenant(user_id),
         )
     )
     session.rollback()
@@ -319,7 +324,6 @@ async def patch_upload(
     data_dir: Path,
     upload_id: UUID,
     user_id: UUID,
-    tenant_id: UUID,
     device_id: UUID,
 ) -> tuple[dict | None, bool, int]:
     media_type, _ = parse_options_header(request.headers.get("content-type"))
@@ -343,7 +347,7 @@ async def patch_upload(
     # End auth's read transaction before reading the upload row or body.
     await run_in_threadpool(session.rollback)
     current_offset, total_size, _, _ = await run_in_threadpool(
-        _read_upload_snapshot, session, upload_id, user_id, tenant_id
+        _read_upload_snapshot, session, upload_id, user_id
     )
     if client_offset != current_offset:
         raise _offset_mismatch(current_offset)
@@ -359,7 +363,7 @@ async def patch_upload(
     handle = await run_in_threadpool(_open_and_lock, path)
     try:
         current_offset, total_size, expected_sha256, filename = await run_in_threadpool(
-            _read_upload_snapshot, session, upload_id, user_id, tenant_id
+            _read_upload_snapshot, session, upload_id, user_id
         )
         if client_offset != current_offset:
             raise _offset_mismatch(current_offset)
@@ -399,7 +403,6 @@ async def patch_upload(
                 session,
                 upload_id,
                 user_id,
-                tenant_id,
                 current_offset,
                 new_offset,
             )
@@ -411,7 +414,6 @@ async def patch_upload(
             data_dir=data_dir,
             upload_id=upload_id,
             user_id=user_id,
-            tenant_id=tenant_id,
             device_id=device_id,
             total_size=total_size,
             expected_sha256=expected_sha256,

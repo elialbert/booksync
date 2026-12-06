@@ -14,8 +14,26 @@ from booksync.sync.rest import base_revision, rest_write
 from booksync.sync.revisions import locked_tenant_id
 
 
-def get_annotation(session: Session, user_id: UUID, annotation_id: UUID) -> Annotation:
-    row = session.get(Annotation, (user_id, annotation_id))
+def get_annotation(
+    session: Session,
+    user_id: UUID,
+    annotation_id: UUID,
+    *,
+    tenant_id: UUID | None = None,
+) -> Annotation:
+    if tenant_id is not None:
+        row = session.scalar(
+            select(Annotation)
+            .join(Book, Book.id == Annotation.book_id)
+            .where(
+                Annotation.user_id == user_id,
+                Annotation.id == annotation_id,
+                Annotation.deleted_at.is_(None),
+                Book.tenant_id == tenant_id,
+            )
+        )
+    else:
+        row = session.get(Annotation, (user_id, annotation_id))
     if row is None or row.deleted_at is not None:
         raise ApiError(404, "not_found", "Not found", "Annotation not found")
     return row

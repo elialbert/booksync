@@ -8,12 +8,15 @@ import base64
 import hashlib
 import io
 from types import SimpleNamespace
-from uuid import uuid4
+from typing import Annotated
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import func, select, text
+from fastapi import Depends
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 from test_cli import cli_database as _cli_database
 from test_migrations import ALEMBIC_INI
@@ -23,17 +26,22 @@ from test_search import upload as search_upload
 from test_sync import operation, pull, push, upload
 from test_tombstones import annotation
 
+from booksync.auth.dependencies import _bearer, current_principal
 from booksync.auth.tokens import mint_token
 from booksync.cli import main
+from booksync.db import get_session
 from booksync.models import (
+    Annotation,
+    BookState,
     Device,
     Position,
     TeamVisibilityTombstone,
     Tenant,
+    Upload,
     User,
 )
 from booksync.sync.prune import prune
-from booksync.tenants import remove_member
+from booksync.tenants import add_member, remove_member
 
 cli_database = _cli_database
 search_epub = _search_epub
@@ -617,6 +625,356 @@ def test_team_remove_evicts_leaver_both_ways(client, db_engine, tenants, epub_fa
         assert live == 0
 
 
+def test_concurrent_removal_after_auth_never_exposes_former_tenant(
+    client, db_engine, tenants, search_epub
+):
+    """P1: a removal committed after auth never serves the former tenant's data,
+    including books created in the former tenant after removal."""
+    a0 = tenants.a0
+    before_book = search_upload(client, a0, search_epub(title="Before removal"))
+    sweep(client, db_engine)
+    applied(push(client, a0, operation(before_book, progress=0.2)))
+    applied(push(client, a0, annotation_op(before_book, note="alpha note")))
+    after_book = None
+
+    def run_with_removal_after_auth(name, call):
+        nonlocal after_book
+        with Session(db_engine) as session:
+            probe = make_reader(session, session.get(Tenant, tenants.alpha), name)
+            session.commit()
+        applied(push(client, probe, operation(before_book, progress=0.3)))
+        probe_note = annotation_op(before_book, note=f"{name} note")
+        applied(push(client, probe, probe_note))
+        # Warm up token timestamps so auth does not commit and expire User.
+        assert client.get("/v1/me", headers=probe.headers).status_code == 200
+
+        def intercept(
+            credentials: Annotated[
+                HTTPAuthorizationCredentials | None, Depends(_bearer)
+            ],
+            session: Annotated[Session, Depends(get_session)],
+        ):
+            principal = current_principal(credentials, session)
+            if principal.user_id == probe.user_id:
+                with Session(db_engine) as other:
+                    remove_member(
+                        other, other.get(Tenant, tenants.alpha), probe.user_id
+                    )
+                    other.commit()
+                nonlocal after_book
+                if after_book is None:
+                    after_book = search_upload(
+                        client, a0, search_epub(title="Created after removal")
+                    )
+                    sweep(client, db_engine)
+            return principal
+
+        client.app.dependency_overrides[current_principal] = intercept
+        try:
+            return call(probe, probe_note)
+        finally:
+            client.app.dependency_overrides.pop(current_principal, None)
+
+    books_resp = run_with_removal_after_auth(
+        "probe-books", lambda p, _: client.get("/v1/books", headers=p.headers)
+    )
+    assert books_resp.status_code == 200
+    assert books_resp.json()["items"] == []
+    assert after_book is not None
+
+    for idx, path_fn in enumerate(
+        (
+            lambda _p, _n: f"/v1/books/{before_book['id']}",
+            lambda _p, _n: f"/v1/books/{after_book['id']}",
+            lambda _p, _n: f"/v1/books/{before_book['id']}/file",
+            lambda _p, _n: f"/v1/books/{after_book['id']}/file",
+            lambda _p, _n: f"/v1/books/{before_book['id']}/cover",
+            lambda _p, _n: f"/v1/books/{after_book['id']}/cover",
+            lambda _p, _n: f"/v1/books/{before_book['id']}/positions",
+            lambda _p, _n: f"/v1/books/{before_book['id']}/annotations",
+            lambda _p, n: f"/v1/annotations/{n['id']}",
+            lambda _p, _n: f"/v1/books/{before_book['id']}/team/positions",
+            lambda _p, _n: f"/v1/books/{before_book['id']}/team/annotations",
+        )
+    ):
+        resp = run_with_removal_after_auth(
+            f"probe-404-{idx}",
+            lambda p, n, fn=path_fn: client.get(fn(p, n), headers=p.headers),
+        )
+        assert resp.status_code == 404, (idx, resp.text)
+        assert resp.json()["code"] == "not_found", (idx, resp.text)
+
+    ann_resp = run_with_removal_after_auth(
+        "probe-anns", lambda p, _: client.get("/v1/annotations", headers=p.headers)
+    )
+    assert ann_resp.status_code == 200
+    assert ann_resp.json()["items"] == []
+
+    search_resp = run_with_removal_after_auth(
+        "probe-search",
+        lambda p, _: client.get(
+            "/v1/search", headers=p.headers, params={"q": "running"}
+        ),
+    )
+    assert search_resp.status_code == 200
+    assert search_resp.json()["hits"] == []
+    assert search_resp.json()["index_pending"] == []
+
+    team_resp = run_with_removal_after_auth(
+        "probe-team", lambda p, _: client.get("/v1/team", headers=p.headers)
+    )
+    assert team_resp.status_code == 200
+    team_body = team_resp.json()
+    assert team_body["tenant_id"] != str(tenants.alpha)
+    assert [m["username"] for m in team_body["members"]] == ["probe-team"]
+
+    me_resp = run_with_removal_after_auth(
+        "probe-me", lambda p, _: client.get("/v1/me", headers=p.headers)
+    )
+    assert me_resp.status_code == 200
+    assert me_resp.json()["tenant_id"] != str(tenants.alpha)
+
+
+def test_rejoin_permits_fresh_position_and_favorite_writes_keeping_erasure(
+    client, db_engine, tenants, epub_factory
+):
+    """P2a: remove -> rejoin keeps payload erasure while permitting fresh
+    position and favorite writes on authorized live books."""
+    a0, a1 = tenants.a0, tenants.a1
+    book1 = upload(client, a0, epub_factory, "Rejoin One")
+    book2 = upload(client, a0, epub_factory, "Rejoin Two")
+    old_note = annotation_op(book1, note="erased on leave")
+    applied(
+        push(
+            client,
+            a1,
+            operation(book1, progress=0.4),
+            {
+                "op_id": str(uuid4()),
+                "type": "book_state",
+                "action": "update",
+                "book_id": book1["id"],
+                "base_rev": 0,
+                "fields": {"favorite": True},
+            },
+            {
+                "op_id": str(uuid4()),
+                "type": "book_state",
+                "action": "update",
+                "book_id": book2["id"],
+                "base_rev": 0,
+                "fields": {"favorite": True},
+            },
+            old_note,
+        )
+    )
+
+    with Session(db_engine) as session:
+        remove_member(session, session.get(Tenant, tenants.alpha), a1.user_id)
+        session.commit()
+
+    # While removed, writes targeting the old team's books are gone.
+    away = push(
+        client,
+        a1,
+        operation(book1, progress=0.5),
+        {
+            "op_id": str(uuid4()),
+            "type": "book_state",
+            "action": "update",
+            "book_id": book1["id"],
+            "base_rev": 0,
+            "fields": {"favorite": True},
+        },
+    ).json()["results"]
+    assert [r["status"] for r in away] == ["gone", "gone"]
+
+    # Rejoin alpha.
+    with Session(db_engine) as session:
+        add_member(session, session.get(Tenant, tenants.alpha), a1.user_id)
+        session.commit()
+
+    # Payload erasure is preserved before any fresh write.
+    detail = client.get(f"/v1/books/{book1['id']}", headers=a1.headers).json()
+    assert detail["favorite"] is False
+    assert detail["position"] is None
+    positions = client.get(
+        f"/v1/books/{book1['id']}/positions", headers=a1.headers
+    ).json()
+    assert positions == {"position": None, "device_positions": []}
+    assert (
+        client.get(
+            f"/v1/books/{book1['id']}/team/positions", headers=a0.headers
+        ).json()["positions"]
+        == []
+    )
+    with Session(db_engine) as session:
+        pos = session.get(Position, (a1.user_id, UUID(book1["id"])))
+        state = session.get(BookState, (a1.user_id, UUID(book1["id"])))
+        ann = session.get(Annotation, (a1.user_id, UUID(old_note["id"])))
+        assert pos.deleted_at is not None and pos.locator is None
+        assert state.deleted_at is not None and state.favorite is None
+        assert ann.deleted_at is not None and ann.note is None
+    # Old tombstoned annotation UUID remains non-resurrectable.
+    old_ann_update = {
+        "op_id": str(uuid4()),
+        "type": "annotation",
+        "action": "upsert",
+        "id": old_note["id"],
+        "base_rev": 0,
+        "fields": {"note": "try resurrect"},
+    }
+    assert push(client, a1, old_ann_update).json()["results"][0]["status"] == "gone"
+
+    # Fresh position and favorite writes now succeed via sync push and REST PATCH.
+    applied(
+        push(
+            client,
+            a1,
+            operation(book1, progress=0.75),
+            {
+                "op_id": str(uuid4()),
+                "type": "book_state",
+                "action": "update",
+                "book_id": book1["id"],
+                "base_rev": 0,
+                "fields": {"favorite": True},
+            },
+        )
+    )
+    patched = client.patch(
+        f"/v1/books/{book2['id']}", headers=a1.headers, json={"favorite": True}
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["favorite"] is True
+
+    detail = client.get(f"/v1/books/{book1['id']}", headers=a1.headers).json()
+    assert detail["favorite"] is True
+    assert detail["position"]["locator"]["locations"]["totalProgression"] == 0.75
+    team_pos = client.get(
+        f"/v1/books/{book1['id']}/team/positions", headers=a0.headers
+    ).json()["positions"]
+    assert len(team_pos) == 1 and team_pos[0]["total_progression"] == 0.75
+    snap = pull(client, a1)["changes"]
+    assert any(
+        c["type"] == "position"
+        and c["id"] == book1["id"]
+        and c["deleted"] is False
+        and c["data"]["locator"]["locations"]["totalProgression"] == 0.75
+        for c in snap
+    )
+    assert any(
+        c["type"] == "book_state"
+        and c["id"] == book1["id"]
+        and c["deleted"] is False
+        and c["data"]["favorite"] is True
+        for c in snap
+    )
+
+    # Purged books still reject position and favorite writes as gone.
+    assert (
+        client.delete(
+            f"/v1/books/{book2['id']}?purge=true", headers=a0.headers
+        ).status_code
+        == 204
+    )
+    purged_results = push(
+        client,
+        a1,
+        operation(book2, progress=0.8),
+        {
+            "op_id": str(uuid4()),
+            "type": "book_state",
+            "action": "update",
+            "book_id": book2["id"],
+            "base_rev": 0,
+            "fields": {"favorite": False},
+        },
+    ).json()["results"]
+    assert [r["status"] for r in purged_results] == ["gone", "gone"]
+
+
+def test_upload_initiation_locks_and_refreshes_membership_on_concurrent_move(
+    client, db_engine, tenants, epub_factory
+):
+    """P2b: POST /v1/uploads locks and refreshes membership before both hash
+    lookup and session creation so a concurrent move never binds a new upload
+    to the former tenant."""
+    a0, a1 = tenants.a0, tenants.a1
+    existing_bytes = epub_factory("Alpha existing")
+    existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+    assert (
+        client.post(
+            "/v1/books",
+            headers=a0.headers,
+            files={"file": ("existing.epub", existing_bytes, "application/epub+zip")},
+        ).status_code
+        == 201
+    )
+
+    def start_after_removal(reader, sha, size):
+        assert client.get("/v1/me", headers=reader.headers).status_code == 200
+
+        def intercept(
+            credentials: Annotated[
+                HTTPAuthorizationCredentials | None, Depends(_bearer)
+            ],
+            session: Annotated[Session, Depends(get_session)],
+        ):
+            principal = current_principal(credentials, session)
+            if principal.user_id == reader.user_id:
+                with Session(db_engine) as other:
+                    remove_member(
+                        other, other.get(Tenant, tenants.alpha), reader.user_id
+                    )
+                    other.commit()
+            return principal
+
+        client.app.dependency_overrides[current_principal] = intercept
+        try:
+            return client.post(
+                "/v1/uploads",
+                headers=reader.headers,
+                json={"sha256": sha, "size": size, "filename": "book.epub"},
+            )
+        finally:
+            client.app.dependency_overrides.pop(current_principal, None)
+
+    # Case 1: hash miss — must create upload bound to a1's new solo tenant.
+    unseen = epub_factory("Brand new book")
+    unseen_sha = hashlib.sha256(unseen).hexdigest()
+    created = start_after_removal(a1, unseen_sha, len(unseen))
+    assert created.status_code == 201, created.text
+    upload_id = UUID(created.json()["id"])
+    with Session(db_engine) as session:
+        a1_tenant = session.get(User, a1.user_id).tenant_id
+        upload_row = session.get(Upload, upload_id)
+        assert a1_tenant != tenants.alpha
+        assert upload_row is not None and upload_row.tenant_id == a1_tenant
+    assert client.head(f"/v1/uploads/{upload_id}", headers=a1.headers).status_code == (
+        204
+    )
+    assert (
+        client.delete(f"/v1/uploads/{upload_id}", headers=a1.headers).status_code == 204
+    )
+
+    # Case 2: hash exists in alpha — must not dedup against alpha or bind to it.
+    with Session(db_engine) as session:
+        a2 = make_reader(session, session.get(Tenant, tenants.alpha), "a2")
+        session.commit()
+    created2 = start_after_removal(a2, existing_sha, len(existing_bytes))
+    assert created2.status_code == 201, created2.text
+    upload_id2 = UUID(created2.json()["id"])
+    with Session(db_engine) as session:
+        a2_tenant = session.get(User, a2.user_id).tenant_id
+        upload_row2 = session.get(Upload, upload_id2)
+        assert a2_tenant != tenants.alpha
+        assert upload_row2 is not None and upload_row2.tenant_id == a2_tenant
+    assert client.head(f"/v1/uploads/{upload_id2}", headers=a2.headers).status_code == (
+        204
+    )
+
+
 def test_prune_drops_old_visibility_tombstones(client, db_engine, tenants):
     client.patch("/v1/me", headers=tenants.a0.headers, json={"share_with_team": False})
     with Session(db_engine) as session:
@@ -704,30 +1062,150 @@ def alembic_config(db_engine):
 
 
 def test_migration_backfills_household_and_guards_downgrade(db_engine):
+    """P3: populated household upgrade backfills all five tenant tables while
+    preserving global blobs/book_text, supports populated single-tenant
+    downgrade, and refuses multi-tenant downgrade."""
     config = alembic_config(db_engine)
+    eli_id, sam_id = uuid4(), uuid4()
+    book_id, file_id, upload_id, op_id = uuid4(), uuid4(), uuid4(), uuid4()
+    epub_sha, cover_sha, pending_sha = "a" * 64, "b" * 64, "c" * 64
     try:
         command.downgrade(config, "0008_book_text")
         with db_engine.begin() as connection:
-            for name in ("eli", "sam"):
+            epoch_before = connection.execute(
+                text("SELECT epoch FROM sync_state WHERE id = 1")
+            ).scalar_one()
+            for uid, name in ((eli_id, "eli"), (sam_id, "sam")):
                 connection.execute(
                     text(
                         "INSERT INTO users (id, username, password_hash) "
                         "VALUES (:id, :name, 'unused')"
                     ),
-                    {"id": uuid4(), "name": name},
+                    {"id": uid, "name": name},
                 )
+            for sha, size, media in (
+                (epub_sha, 4096, "application/epub+zip"),
+                (cover_sha, 1024, "image/jpeg"),
+            ):
+                connection.execute(
+                    text(
+                        "INSERT INTO blobs (sha256, size, media_type) "
+                        "VALUES (:sha, :size, :media)"
+                    ),
+                    {"sha": sha, "size": size, "media": media},
+                )
+            connection.execute(
+                text(
+                    "INSERT INTO books (id, rev, title, sort_title, cover_sha256) "
+                    "VALUES (:id, 1, 'Household Book', 'Household Book', :cover)"
+                ),
+                {"id": book_id, "cover": cover_sha},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO book_files "
+                    "(id, book_id, role, blob_sha256, filename, index_state) "
+                    "VALUES (:id, :book_id, 'epub', :sha, 'book.epub', 'ready')"
+                ),
+                {"id": file_id, "book_id": book_id, "sha": epub_sha},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO book_text "
+                    "(blob_sha256, seq, spine_index, href, char_start, text) "
+                    "VALUES (:sha, 0, 0, 'ch1.xhtml', 0, 'Shared household prose')"
+                ),
+                {"sha": epub_sha},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO uploads "
+                    '(id, user_id, sha256, size, "offset", filename, expires_at) '
+                    "VALUES (:id, :user_id, :sha, 256, 0, 'pending.epub', "
+                    "now() + interval '1 day')"
+                ),
+                {"id": upload_id, "user_id": eli_id, "sha": pending_sha},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO applied_ops "
+                    "(user_id, op_id, payload_hash, rev, result) "
+                    "VALUES (:user_id, :op_id, :digest, 1, "
+                    '\'{"status": "applied"}\'::jsonb)'
+                ),
+                {"user_id": eli_id, "op_id": op_id, "digest": b"\x11" * 32},
+            )
+
         command.upgrade(config, "head")
         with db_engine.connect() as connection:
-            tenants = connection.execute(text("SELECT id, name FROM tenants")).all()
+            tenants = connection.execute(
+                text("SELECT id, name, team_reseed_epoch FROM tenants")
+            ).all()
             assert len(tenants) == 1
-            owners = (
-                connection.execute(text("SELECT DISTINCT tenant_id FROM users"))
+            household = tenants[0]
+            assert household.name == "household"
+            assert household.team_reseed_epoch == 1
+            for table, expected_count in (
+                ("users", 2),
+                ("books", 1),
+                ("book_files", 1),
+                ("uploads", 1),
+                ("applied_ops", 1),
+            ):
+                rows = (
+                    connection.execute(text(f"SELECT tenant_id FROM {table}"))
+                    .scalars()
+                    .all()
+                )
+                assert rows == [household.id] * expected_count, table
+            shares = (
+                connection.execute(text("SELECT share_with_team FROM users"))
                 .scalars()
                 .all()
             )
-            assert owners == [tenants[0].id]
+            assert shares == [True, True]
+            # Global blobs and book_text are untouched and remain unscoped.
+            blob_shas = set(
+                connection.execute(text("SELECT sha256 FROM blobs")).scalars().all()
+            )
+            assert blob_shas == {epub_sha, cover_sha}
+            texts = connection.execute(
+                text("SELECT blob_sha256, text FROM book_text")
+            ).all()
+            assert texts == [(epub_sha, "Shared household prose")]
+            assert (
+                connection.execute(
+                    text("SELECT epoch FROM sync_state WHERE id = 1")
+                ).scalar_one()
+                == epoch_before
+            )
 
-        # Two tenants owning data: downgrading would merge them, so it refuses.
+        # Populated single-tenant downgrade succeeds and preserves all data.
+        command.downgrade(config, "0008_book_text")
+        with db_engine.connect() as connection:
+            tables = set(inspect(connection).get_table_names())
+            assert "tenants" not in tables
+            assert "team_visibility_tombstones" not in tables
+            for table, expected_count in (
+                ("users", 2),
+                ("books", 1),
+                ("book_files", 1),
+                ("uploads", 1),
+                ("applied_ops", 1),
+                ("blobs", 2),
+                ("book_text", 1),
+            ):
+                count = connection.execute(
+                    text(f"SELECT count(*) FROM {table}")
+                ).scalar_one()
+                assert count == expected_count, table
+            epoch_after_downgrade = connection.execute(
+                text("SELECT epoch FROM sync_state WHERE id = 1")
+            ).scalar_one()
+            assert epoch_after_downgrade != epoch_before
+
+        # Re-upgrade cleanly and verify multi-tenant downgrade refusal.
+        command.upgrade(config, "head")
         with db_engine.begin() as connection:
             other = uuid4()
             connection.execute(
@@ -742,5 +1220,14 @@ def test_migration_backfills_household_and_guards_downgrade(db_engine):
             command.downgrade(config, "0008_book_text")
     finally:
         with db_engine.begin() as connection:
-            connection.execute(text("DELETE FROM users"))
+            for table in (
+                "applied_ops",
+                "uploads",
+                "book_files",
+                "book_text",
+                "books",
+                "blobs",
+                "users",
+            ):
+                connection.execute(text(f"DELETE FROM {table}"))
         command.upgrade(config, "head")

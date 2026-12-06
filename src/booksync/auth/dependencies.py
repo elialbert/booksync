@@ -1,4 +1,5 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -6,7 +7,7 @@ from uuid import UUID
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import or_, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.orm import Session
 
 from booksync.auth.tokens import auth_error, resolve_token
@@ -22,19 +23,31 @@ class Principal:
     user: User
     device: Device
     token: Token
+    user_id: UUID
+    device_id: UUID
+    token_kind: str
+    scopes: list[str]
 
-    @property
-    def tenant_id(self) -> UUID:
-        """The one source of tenant scoping for every request (§4)."""
-        return self.user.tenant_id
 
-    @property
-    def token_kind(self) -> str:
-        return self.token.kind
+@contextmanager
+def tenant_read_snapshot(session: Session, user_id: UUID) -> Iterator[UUID]:
+    """Resolve `user_id`'s tenant and run reads in one REPEATABLE READ snapshot.
 
-    @property
-    def scopes(self) -> list[str]:
-        return self.token.scopes
+    Ends any prior READ COMMITTED auth transaction first so membership and all
+    queries in the block observe one consistent database snapshot: a removal
+    committed before this snapshot sees the new tenant, and a snapshot started
+    before removal cannot observe rows committed afterward.
+    """
+    if session.in_transaction():
+        session.rollback()
+    session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    tenant_id = session.execute(
+        select(User.tenant_id).where(User.id == user_id)
+    ).scalar_one()
+    try:
+        yield tenant_id
+    finally:
+        session.rollback()
 
 
 def current_principal(
@@ -44,6 +57,8 @@ def current_principal(
     if credentials is None:
         raise auth_error("unauthenticated")
     user, device, token = resolve_token(session, credentials.credentials)
+    user_id, device_id = user.id, device.id
+    token_kind, scopes = token.kind, list(token.scopes)
     now = datetime.now(UTC)
     cutoff = now - timedelta(minutes=1)
     touched = False
@@ -55,7 +70,7 @@ def current_principal(
                 update(type(entity))
                 .where(
                     type(entity).id == entity.id,
-                    type(entity).user_id == user.id,
+                    type(entity).user_id == user_id,
                     or_(column.is_(None), column <= cutoff),
                 )
                 .values({column.key: now})
@@ -63,7 +78,15 @@ def current_principal(
             touched = True
     if touched:
         session.commit()
-    return Principal(user=user, device=device, token=token)
+    return Principal(
+        user=user,
+        device=device,
+        token=token,
+        user_id=user_id,
+        device_id=device_id,
+        token_kind=token_kind,
+        scopes=scopes,
+    )
 
 
 def require_scope(scope: str) -> Callable[..., Principal]:

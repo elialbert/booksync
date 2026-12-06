@@ -11,11 +11,17 @@ from booksync.api.schemas.auth import (
     MeResult,
     UserInfo,
 )
-from booksync.auth.dependencies import Principal, current_principal, require_scope
+from booksync.auth.dependencies import (
+    Principal,
+    current_principal,
+    require_scope,
+    tenant_read_snapshot,
+)
 from booksync.auth.login import login
 from booksync.auth.rate_limit import client_ip
 from booksync.db import get_session
 from booksync.errors import ApiError
+from booksync.models import Device, User
 from booksync.sync.operations import reject_unknown
 from booksync.tenants import set_share_with_team
 
@@ -44,21 +50,25 @@ def logout_endpoint(
     session.commit()
 
 
-def _me(principal: Principal) -> MeResult:
+def _me(user: User, device: Device, scopes: list[str]) -> MeResult:
     return MeResult(
-        user=UserInfo.model_validate(principal.user),
-        tenant_id=principal.user.tenant_id,
-        share_with_team=principal.user.share_with_team,
-        device=DeviceInfo.model_validate(principal.device),
-        scopes=principal.scopes,
+        user=UserInfo.model_validate(user),
+        tenant_id=user.tenant_id,
+        share_with_team=user.share_with_team,
+        device=DeviceInfo.model_validate(device),
+        scopes=scopes,
     )
 
 
 @router.get("/me")
 def me_endpoint(
     principal: Annotated[Principal, Depends(require_scope("read"))],
+    session: Annotated[Session, Depends(get_session)],
 ) -> MeResult:
-    return _me(principal)
+    with tenant_read_snapshot(session, principal.user_id):
+        user = session.get(User, principal.user_id)
+        device = session.get(Device, principal.device_id)
+        return _me(user, device, principal.scopes)
 
 
 @router.patch("/me")
@@ -78,7 +88,8 @@ def patch_me_endpoint(
             "share_with_team must be a boolean",
             errors=[{"path": "share_with_team", "code": "invalid"}],
         )
-    set_share_with_team(session, principal.user.id, share)
+    user = set_share_with_team(session, principal.user_id, share)
+    device = session.get(Device, principal.device_id)
+    result = _me(user, device, principal.scopes)
     session.commit()
-    session.refresh(principal.user)
-    return _me(principal)
+    return result

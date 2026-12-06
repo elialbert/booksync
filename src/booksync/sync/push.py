@@ -102,19 +102,23 @@ def apply_position(
         )
     )
     row = session.get(Position, (user_id, book.id))
+    # A removal tombstone on an authorized live book (after rejoining the
+    # tenant) preserves payload erasure until a fresh write replaces it.
+    tombstoned = row is not None and row.deleted_at is not None
     status = position_status(
-        row.rev if row else None,
-        row.device_id if row else None,
+        None if tombstoned else (row.rev if row else None),
+        None if tombstoned else (row.device_id if row else None),
         op.base_rev,
         device_id,
-        deleted=row is not None and row.deleted_at is not None,
     )
     if status == "applied":
         if row is None:
             row = Position(user_id=user_id, book_id=book.id)
         # Writer identity is part of the stored position. Server receipt time
         # alone does not turn an identical report into a new feed revision.
-        write_fields(session, row, {**values, "device_id": device_id})
+        write_fields(
+            session, row, {**values, "device_id": device_id, "deleted_at": None}
+        )
         session.add(row)
         session.flush()
     result = {

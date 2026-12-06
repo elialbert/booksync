@@ -230,7 +230,6 @@ def test_resume_after_simulated_interruption(
                     data_dir=client.app.state.settings.data_dir,
                     upload_id=UUID(upload_id),
                     user_id=user.user_id,
-                    tenant_id=user.tenant_id,
                     device_id=user.device_id,
                 )
             )
@@ -325,7 +324,6 @@ def test_oversize_create_and_patch(client, db_engine, upload_users, epub_factory
                     data_dir=client.app.state.settings.data_dir,
                     upload_id=UUID(upload_id),
                     user_id=user.user_id,
-                    tenant_id=user.tenant_id,
                     device_id=user.device_id,
                 )
             )
