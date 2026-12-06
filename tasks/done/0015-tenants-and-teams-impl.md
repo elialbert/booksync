@@ -1,10 +1,10 @@
 ---
 id: 0015
 title: Tenants, teams and teammate read endpoints
-owner: unassigned
+owner: claude (coordinator t1b)
 depends-on: 0014 (merged spec)
 spec: docs/specs/sync-protocol.md (sections as amended by 0014)
-branch:
+branch: task/0015-tenants-and-teams-impl
 ---
 
 # 0015 — Tenants, teams and teammate read endpoints

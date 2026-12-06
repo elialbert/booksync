@@ -8,8 +8,11 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
+    Index,
     Numeric,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -39,7 +42,8 @@ class Book(Base):
     __tablename__ = "books"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
-    rev: Mapped[int] = mapped_column(BigInteger, index=True)
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"))
+    rev: Mapped[int] = mapped_column(BigInteger)
     title: Mapped[str | None] = mapped_column(Text)
     sort_title: Mapped[str | None] = mapped_column(Text)
     authors: Mapped[list[dict]] = mapped_column(JSONB, server_default=text("'[]'"))
@@ -63,14 +67,20 @@ class Book(Base):
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     files: Mapped[list["BookFile"]] = relationship(back_populates="book")
 
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id"),
+        Index("ix_books_tenant_id_rev", "tenant_id", "rev"),
+    )
+
 
 class BookFile(Base):
     __tablename__ = "book_files"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
-    book_id: Mapped[UUID] = mapped_column(ForeignKey("books.id"), index=True)
+    tenant_id: Mapped[UUID]
+    book_id: Mapped[UUID] = mapped_column(index=True)
     role: Mapped[str] = mapped_column(Text)
-    blob_sha256: Mapped[str] = mapped_column(ForeignKey("blobs.sha256"), unique=True)
+    blob_sha256: Mapped[str] = mapped_column(ForeignKey("blobs.sha256"), index=True)
     filename: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -80,6 +90,8 @@ class BookFile(Base):
     blob: Mapped[Blob] = relationship()
 
     __table_args__ = (
+        ForeignKeyConstraint(["tenant_id", "book_id"], ["books.tenant_id", "books.id"]),
+        UniqueConstraint("tenant_id", "blob_sha256"),
         CheckConstraint("role = 'epub'", name="role"),
         CheckConstraint(
             "index_state IN ('pending', 'ready', 'failed', 'skipped')",
@@ -93,6 +105,7 @@ class Upload(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"))
     sha256: Mapped[str] = mapped_column(CHAR(64))
     size: Mapped[int] = mapped_column(BigInteger)
     offset: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"))

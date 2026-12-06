@@ -18,7 +18,7 @@ from booksync.auth.tokens import mint_token
 from booksync.config import Settings
 from booksync.db import create_db_engine
 from booksync.main import create_app
-from booksync.models import Device, User
+from booksync.models import Device, Tenant, User
 
 
 @pytest.fixture(autouse=True)
@@ -151,8 +151,14 @@ def epub_factory():
 def library_users(db_engine):
     results = []
     with Session(db_engine) as session:
+        # One shared tenant: the existing suites exercise a household library.
+        tenant = Tenant(name="household", team_reseed_epoch=1)
+        session.add(tenant)
+        session.flush()
         for index in range(2):
-            user = User(username=f"reader-{index}", password_hash="unused")
+            user = User(
+                username=f"reader-{index}", password_hash="unused", tenant_id=tenant.id
+            )
             session.add(user)
             session.flush()
             device = Device(user_id=user.id, name=f"Phone {index}", platform="ios")
@@ -166,6 +172,7 @@ def library_users(db_engine):
                     user_id=user.id,
                     device_id=device.id,
                     token_id=token.id,
+                    tenant_id=tenant.id,
                 )
             )
         session.commit()

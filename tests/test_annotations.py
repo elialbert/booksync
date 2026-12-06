@@ -614,13 +614,18 @@ def test_mixed_feed_paging_states_tombstones_and_same_uuid_per_user(
         client.get(f"/v1/books/{book['id']}", headers=first.headers).json()["favorite"]
         is False
     )
+    # A fresh favorite write on a live book clears a prior removal tombstone.
     assert (
         send(
             client,
             first,
             edit(book, {"favorite": True}, kind="book_state", action="update"),
         )["status"]
-        == "gone"
+        == "applied"
+    )
+    assert (
+        client.get(f"/v1/books/{book['id']}", headers=first.headers).json()["favorite"]
+        is True
     )
     # Unknown book ids are gone for metadata too.
     missing_book = edit(

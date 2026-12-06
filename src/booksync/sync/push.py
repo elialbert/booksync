@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from booksync.errors import ApiError, Problem
 from booksync.models import (
+    Annotation,
     AppliedOp,
+    Book,
+    BookState,
     DevicePosition,
     Position,
     SyncState,
@@ -27,7 +30,7 @@ from booksync.sync.operations import (
     validation_failure,
 )
 from booksync.sync.positions import position_entity
-from booksync.sync.revisions import lock_sync_state
+from booksync.sync.revisions import locked_tenant_id
 from booksync.sync.rules import position_status
 from booksync.sync.writes import write_fields
 
@@ -73,11 +76,11 @@ def payload_hash(raw: dict) -> bytes:
 
 
 def apply_position(
-    session: Session, user_id: UUID, device_id: UUID, op: Operation
+    session: Session, user_id: UUID, tenant_id: UUID, device_id: UUID, op: Operation
 ) -> dict:
     if op.type != "position" or op.action != "set":
         raise invalid_op()
-    book = resolve_book(session, op)
+    book = resolve_book(session, tenant_id, op)
     if book is None or book.purged_at is not None:
         return {"op_id": str(op.op_id), "status": "gone"}
     fields = PositionFields.model_validate(op.fields)
@@ -99,19 +102,23 @@ def apply_position(
         )
     )
     row = session.get(Position, (user_id, book.id))
+    # A removal tombstone on an authorized live book (after rejoining the
+    # tenant) preserves payload erasure until a fresh write replaces it.
+    tombstoned = row is not None and row.deleted_at is not None
     status = position_status(
-        row.rev if row else None,
-        row.device_id if row else None,
+        None if tombstoned else (row.rev if row else None),
+        None if tombstoned else (row.device_id if row else None),
         op.base_rev,
         device_id,
-        deleted=row is not None and row.deleted_at is not None,
     )
     if status == "applied":
         if row is None:
             row = Position(user_id=user_id, book_id=book.id)
         # Writer identity is part of the stored position. Server receipt time
         # alone does not turn an identical report into a new feed revision.
-        write_fields(session, row, {**values, "device_id": device_id})
+        write_fields(
+            session, row, {**values, "device_id": device_id, "deleted_at": None}
+        )
         session.add(row)
         session.flush()
     result = {
@@ -132,7 +139,7 @@ def apply_position(
 
 
 def apply_operation(
-    session: Session, user_id: UUID, device_id: UUID, op: Operation
+    session: Session, user_id: UUID, tenant_id: UUID, device_id: UUID, op: Operation
 ) -> dict:
     field_schemas = {
         ("position", "set"): PositionFields.model_fields,
@@ -147,14 +154,63 @@ def apply_operation(
     if op.book is not None:
         reject_unknown(op.book, {"sha256"})
     if op.type == "position":
-        return apply_position(session, user_id, device_id, op)
-    return apply_edit(session, user_id, device_id, op)
+        return apply_position(session, user_id, tenant_id, device_id, op)
+    return apply_edit(session, user_id, tenant_id, device_id, op)
+
+
+ROW_MODELS = {"position": Position, "book_state": BookState, "annotation": Annotation}
+
+
+def replay_result(
+    session: Session, user_id: UUID, tenant_id: UUID, stored: AppliedOp
+) -> dict:
+    """Re-check tenant binding and authorization before replaying (§7.3).
+
+    The write is never re-executed. Results carrying a payload (`entity` or
+    `conflicts`) are returned only while their target is still visible to the
+    caller; anything else collapses to a payload-free `gone`.
+    """
+    gone = {"op_id": stored.result.get("op_id"), "status": "gone", "replayed": True}
+    if stored.tenant_id != tenant_id:
+        return gone
+    result = stored.result
+    if "entity" not in result and "conflicts" not in result:
+        return {**result, "replayed": True}
+    entity = result.get("entity")
+    if not isinstance(entity, dict):
+        return gone
+    try:
+        key = UUID(str(entity.get("id")))
+    except ValueError:
+        return gone
+    kind = entity.get("type")
+    if kind == "book":
+        book_id = key
+    elif kind in ROW_MODELS:
+        # Positions and book states are keyed by book, annotations by their id;
+        # either way the row must be the caller's own.
+        row = session.get(ROW_MODELS[kind], (user_id, key))
+        if row is None:
+            return gone
+        book_id = row.book_id
+    else:
+        return gone
+    live = session.scalar(
+        select(Book.id).where(
+            Book.id == book_id, Book.tenant_id == tenant_id, Book.purged_at.is_(None)
+        )
+    )
+    return gone if live is None else {**result, "replayed": True}
 
 
 def push_ops(
-    session: Session, user_id: UUID, device_id: UUID, epoch: str | None, ops: list
+    session: Session,
+    user_id: UUID,
+    device_id: UUID,
+    epoch: str | None,
+    ops: list,
 ) -> dict:
-    lock_sync_state(session)
+    tenant_id = locked_tenant_id(session, user_id)
     state = session.get(SyncState, 1)
     # Check the complete envelope before any op, including malformed ops whose
     # base_rev is nevertheless a valid integer from another timeline.
@@ -179,14 +235,15 @@ def push_ops(
                 if stored is not None:
                     if stored.payload_hash != digest:
                         raise invalid_op("op_id_reused")
-                    result = {**stored.result, "replayed": True}
+                    result = replay_result(session, user_id, tenant_id, stored)
                 else:
-                    result = apply_operation(session, user_id, device_id, op)
+                    result = apply_operation(session, user_id, tenant_id, device_id, op)
                     if result["status"] in {"applied", "merged", "conflict", "gone"}:
                         session.add(
                             AppliedOp(
                                 user_id=user_id,
                                 op_id=op.op_id,
+                                tenant_id=tenant_id,
                                 payload_hash=digest,
                                 rev=result.get("rev"),
                                 result=result,

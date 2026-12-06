@@ -40,6 +40,7 @@ class Position(Base):
             ["device_id", "user_id"], ["devices.id", "devices.user_id"]
         ),
         Index("ix_positions_user_id_rev", "user_id", "rev"),
+        Index("ix_positions_book_id", "book_id"),
     )
 
 
@@ -69,6 +70,7 @@ class AppliedOp(Base):
 
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
     op_id: Mapped[UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"))
     payload_hash: Mapped[bytes] = mapped_column(LargeBinary)
     rev: Mapped[int | None] = mapped_column(BigInteger)
     result: Mapped[dict] = mapped_column(JSONB)

@@ -1,6 +1,7 @@
 import logging
 
-from sqlalchemy import insert, select
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from booksync.config import Settings
@@ -36,6 +37,8 @@ def index_pending(session: Session, settings: Settings) -> None:
                     .where(BookText.blob_sha256 == file.blob_sha256)
                     .limit(1)
                 )
+                # book_text is global per blob: another tenant's copy of the
+                # same bytes may already have indexed it (or be doing so now).
                 if exists is None:
                     batch = []
                     for seq, chunk in enumerate(
@@ -52,10 +55,14 @@ def index_pending(session: Session, settings: Settings) -> None:
                             )
                         )
                         if len(batch) == 100:
-                            session.execute(insert(BookText), batch)
+                            session.execute(
+                                insert(BookText).on_conflict_do_nothing(), batch
+                            )
                             batch.clear()
                     if batch:
-                        session.execute(insert(BookText), batch)
+                        session.execute(
+                            insert(BookText).on_conflict_do_nothing(), batch
+                        )
                 file.index_state = "ready"
                 session.flush()
         except Exception:

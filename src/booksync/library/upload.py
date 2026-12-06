@@ -18,7 +18,7 @@ from booksync.library.books import set_removed
 from booksync.library.extract import extract_and_store, insert_cover_blob
 from booksync.library.filenames import safe_filename
 from booksync.library.serialize import rest_book
-from booksync.models import Blob, Book, BookFile, Upload
+from booksync.models import Blob, Book, BookFile, Upload, User
 from booksync.storage import CHUNK_SIZE, BlobStore, IncomingBlob
 from booksync.sync.revisions import allocate_rev, lock_sync_state
 
@@ -185,6 +185,7 @@ def import_book(
     sha256: str,
     filename: str,
     device_id: UUID,
+    user_id: UUID,
     upload_id: UUID | None = None,
 ) -> tuple[dict, bool]:
     title = validate_epub(path, filename)
@@ -193,13 +194,23 @@ def import_book(
     # under it prevents blob GC from unlinking an old orphan during a re-import.
     # Auth may already have opened a transaction; commit only this library write.
     lock_sync_state(session)
+    # Re-read under the lock: a team move may have committed since auth.
+    tenant_id = session.scalar(select(User.tenant_id).where(User.id == user_id))
     if upload_id is not None:
-        deleted = session.execute(delete(Upload).where(Upload.id == upload_id)).rowcount
+        deleted = session.execute(
+            delete(Upload).where(Upload.id == upload_id, Upload.tenant_id == tenant_id)
+        ).rowcount
         if not deleted:
             session.rollback()
             raise ApiError(404, "not_found", "Upload not found", "Upload not found")
     store.install(path, sha256)
-    file = session.scalar(select(BookFile).where(BookFile.blob_sha256 == sha256))
+    # Dedup is per tenant (§10): another tenant's copy of the same bytes only
+    # shares the global blob row, never the book.
+    file = session.scalar(
+        select(BookFile).where(
+            BookFile.tenant_id == tenant_id, BookFile.blob_sha256 == sha256
+        )
+    )
     deduplicated = file is not None
     if file is not None:
         book = file.book
@@ -219,8 +230,14 @@ def import_book(
         # Extracted metadata fills a new book only: a dedup hit keeps the
         # library's (possibly user-edited) row. Extracted fields get no
         # field_meta entry (§5: absent = rev 0).
-        book = Book(rev=allocate_rev(session), field_meta={}, **extracted.values(title))
+        book = Book(
+            tenant_id=tenant_id,
+            rev=allocate_rev(session),
+            field_meta={},
+            **extracted.values(title),
+        )
         file = BookFile(
+            tenant_id=tenant_id,
             role="epub",
             blob_sha256=sha256,
             filename=filename,

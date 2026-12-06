@@ -17,6 +17,7 @@ from booksync.models import (
     BookState,
     Position,
     SyncState,
+    TeamVisibilityTombstone,
 )
 from booksync.storage import BlobStore
 from booksync.sync.revisions import lock_sync_state
@@ -43,6 +44,7 @@ def prune(
         (BookState, BookState.deleted_at),
         (Position, Position.deleted_at),
         (Book, Book.purged_at),
+        (TeamVisibilityTombstone, TeamVisibilityTombstone.updated_at),
     ):
         revs = session.scalars(
             delete(model).where(column < cutoff).returning(model.rev)

@@ -122,10 +122,15 @@ def test_auth_migration_check_constraints(
 
     from sqlalchemy.orm import Session
 
-    from booksync.models import Device, Token, User
+    from booksync.models import Device, Tenant, Token, User
 
     with Session(db_engine) as session:
-        user = User(username="constraint-probe", password_hash="unused")
+        tenant = Tenant(name="constraint-probe", team_reseed_epoch=1)
+        session.add(tenant)
+        session.flush()
+        user = User(
+            username="constraint-probe", password_hash="unused", tenant_id=tenant.id
+        )
         session.add(user)
         session.flush()
         device = Device(user_id=user.id, name="Probe", platform="ios")

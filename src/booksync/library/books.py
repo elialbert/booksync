@@ -13,9 +13,12 @@ from booksync.models import Book, Position
 from booksync.sync.revisions import allocate_rev
 
 
-def get_book(session: Session, book_id: UUID) -> Book:
+def get_book(session: Session, tenant_id: UUID, book_id: UUID) -> Book:
+    """A live book of `tenant_id`; other tenants' ids are plain 404s."""
     book = session.scalar(
-        select(Book).where(Book.id == book_id, Book.purged_at.is_(None))
+        select(Book).where(
+            Book.id == book_id, Book.tenant_id == tenant_id, Book.purged_at.is_(None)
+        )
     )
     if book is None:
         raise ApiError(404, "not_found", "Book not found", "Book not found")
@@ -38,6 +41,7 @@ def set_removed(session: Session, book: Book, removed: bool, device_id: UUID) ->
 def list_books(
     session: Session,
     *,
+    tenant_id: UUID,
     user_id: UUID,
     q: str | None,
     tag: str | None,
@@ -46,7 +50,9 @@ def list_books(
     limit: int,
     page_token: str | None,
 ) -> dict:
-    statement = select(Book).where(Book.purged_at.is_(None))
+    statement = select(Book).where(
+        Book.tenant_id == tenant_id, Book.purged_at.is_(None)
+    )
     statement = statement.where(
         Book.removed_at.is_not(None) if removed else Book.removed_at.is_(None)
     )

@@ -10,7 +10,7 @@ from booksync import jobs
 from booksync.epub.safezip import UnsafeZip
 from booksync.epub.text import extract_text
 from booksync.main import create_app
-from booksync.models import Blob, Book, BookFile, BookText, Token
+from booksync.models import Blob, Book, BookFile, BookText, Tenant, Token
 from booksync.search.indexer import index_pending
 from booksync.search.query import SEARCH_SQL
 
@@ -463,10 +463,14 @@ def test_search_gin_plan_and_blob_cascade(db_engine):
     # forcing enable_seqscan off. EXPLAIN the actual endpoint query.
     with Session(db_engine) as session:
         session.add(Blob(sha256="a" * 64, size=0, media_type="application/epub+zip"))
-        book = Book(rev=1, title="Plan", sort_title="Plan")
+        tenant = Tenant(name="plan", team_reseed_epoch=1)
+        session.add(tenant)
+        session.flush()
+        book = Book(tenant_id=tenant.id, rev=1, title="Plan", sort_title="Plan")
         session.add(book)
         session.flush()
         file = BookFile(
+            tenant_id=tenant.id,
             book_id=book.id,
             role="epub",
             blob_sha256="a" * 64,
@@ -493,6 +497,7 @@ def test_search_gin_plan_and_blob_cascade(db_engine):
                 text("EXPLAIN " + SEARCH_SQL.format(book_filter="", cursor_filter="")),
                 {
                     "q": "uniqueneedle",
+                    "tenant_id": tenant.id,
                     "limit": 21,
                     "headline_options": (
                         "HighlightAll=true, StartSel=\x01, StopSel=\x02"
@@ -507,6 +512,7 @@ def test_search_gin_plan_and_blob_cascade(db_engine):
             text(SEARCH_SQL.format(book_filter="", cursor_filter="")),
             dict(
                 q="uniqueneedle",
+                tenant_id=tenant.id,
                 limit=21,
                 headline_options="HighlightAll=true, StartSel=\x01, StopSel=\x02",
             ),

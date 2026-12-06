@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Response
 
 from booksync.api.books import Db, Read, Write
+from booksync.auth.dependencies import tenant_read_snapshot
 from booksync.library.annotations import (
     create_annotation,
     edit_annotation,
@@ -29,15 +30,17 @@ def book_annotations_endpoint(
     page_token: PageToken = None,
     format: Literal["json", "markdown"] = "json",
 ) -> dict | Response:
-    result = list_annotations(
-        session,
-        principal.user.id,
-        book_id=book_id,
-        kind=kind,
-        limit=limit,
-        page_token=page_token,
-        markdown=format == "markdown",
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        result = list_annotations(
+            session,
+            principal.user_id,
+            tenant_id,
+            book_id=book_id,
+            kind=kind,
+            limit=limit,
+            page_token=page_token,
+            markdown=format == "markdown",
+        )
     return (
         Response(result, media_type="text/markdown")
         if isinstance(result, str)
@@ -54,7 +57,12 @@ def create_endpoint(
     if_match: IfMatch = None,
 ) -> dict:
     return create_annotation(
-        session, principal.user.id, principal.device.id, book_id, fields, if_match
+        session,
+        principal.user.id,
+        principal.device.id,
+        book_id,
+        fields,
+        if_match,
     )
 
 
@@ -66,14 +74,25 @@ def search_endpoint(
     limit: Limit = 100,
     page_token: PageToken = None,
 ) -> dict:
-    return list_annotations(
-        session, principal.user.id, q=q, limit=limit, page_token=page_token
-    )
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return list_annotations(
+            session,
+            principal.user_id,
+            tenant_id,
+            q=q,
+            limit=limit,
+            page_token=page_token,
+        )
 
 
 @router.get("/annotations/{annotation_id}")
 def get_endpoint(annotation_id: UUID, principal: Read, session: Db) -> dict:
-    return rest_annotation(get_annotation(session, principal.user.id, annotation_id))
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return rest_annotation(
+            get_annotation(
+                session, principal.user_id, annotation_id, tenant_id=tenant_id
+            )
+        )
 
 
 @router.patch("/annotations/{annotation_id}")
@@ -85,7 +104,12 @@ def patch_endpoint(
     if_match: IfMatch = None,
 ) -> dict:
     return edit_annotation(
-        session, principal.user.id, principal.device.id, annotation_id, fields, if_match
+        session,
+        principal.user.id,
+        principal.device.id,
+        annotation_id,
+        fields,
+        if_match,
     )
 
 

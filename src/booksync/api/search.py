@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from booksync.auth.dependencies import Principal, require_scope
+from booksync.auth.dependencies import Principal, require_scope, tenant_read_snapshot
 from booksync.db import get_session
 from booksync.search.query import search
 
@@ -20,4 +20,12 @@ def search_endpoint(
     limit: Annotated[int, Query(ge=1, le=500)] = 20,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> dict:
-    return search(session, q=q, book_id=book_id, limit=limit, page_token=page_token)
+    with tenant_read_snapshot(session, principal.user_id) as tenant_id:
+        return search(
+            session,
+            tenant_id=tenant_id,
+            q=q,
+            book_id=book_id,
+            limit=limit,
+            page_token=page_token,
+        )

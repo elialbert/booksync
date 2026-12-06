@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Request, Response
 from sqlalchemy.orm import Session
 
 from booksync.api.schemas.auth import (
@@ -11,10 +11,19 @@ from booksync.api.schemas.auth import (
     MeResult,
     UserInfo,
 )
-from booksync.auth.dependencies import Principal, current_principal, require_scope
+from booksync.auth.dependencies import (
+    Principal,
+    current_principal,
+    require_scope,
+    tenant_read_snapshot,
+)
 from booksync.auth.login import login
 from booksync.auth.rate_limit import client_ip
 from booksync.db import get_session
+from booksync.errors import ApiError
+from booksync.models import Device, User
+from booksync.sync.operations import reject_unknown
+from booksync.tenants import set_share_with_team
 
 router = APIRouter(tags=["auth"])
 
@@ -41,12 +50,46 @@ def logout_endpoint(
     session.commit()
 
 
+def _me(user: User, device: Device, scopes: list[str]) -> MeResult:
+    return MeResult(
+        user=UserInfo.model_validate(user),
+        tenant_id=user.tenant_id,
+        share_with_team=user.share_with_team,
+        device=DeviceInfo.model_validate(device),
+        scopes=scopes,
+    )
+
+
 @router.get("/me")
 def me_endpoint(
     principal: Annotated[Principal, Depends(require_scope("read"))],
+    session: Annotated[Session, Depends(get_session)],
 ) -> MeResult:
-    return MeResult(
-        user=UserInfo.model_validate(principal.user),
-        device=DeviceInfo.model_validate(principal.device),
-        scopes=principal.scopes,
-    )
+    with tenant_read_snapshot(session, principal.user_id):
+        user = session.get(User, principal.user_id)
+        device = session.get(Device, principal.device_id)
+        return _me(user, device, principal.scopes)
+
+
+@router.patch("/me")
+def patch_me_endpoint(
+    body: Annotated[dict, Body()],
+    principal: Annotated[Principal, Depends(require_scope("write"))],
+    session: Annotated[Session, Depends(get_session)],
+) -> MeResult:
+    """Toggle the caller's `share_with_team` flag (§3.1, §11; any token kind)."""
+    reject_unknown(body, {"share_with_team"})
+    share = body.get("share_with_team")
+    if not isinstance(share, bool):
+        raise ApiError(
+            422,
+            "validation_failed",
+            "Validation failed",
+            "share_with_team must be a boolean",
+            errors=[{"path": "share_with_team", "code": "invalid"}],
+        )
+    user = set_share_with_team(session, principal.user_id, share)
+    device = session.get(Device, principal.device_id)
+    result = _me(user, device, principal.scopes)
+    session.commit()
+    return result

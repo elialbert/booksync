@@ -43,9 +43,16 @@ def validation_failure(error: ValidationError) -> ApiError:
     return invalid_op()
 
 
-def resolve_book(session: Session, op: Operation) -> Book | None:
+def resolve_book(session: Session, tenant_id: UUID, op: Operation) -> Book | None:
+    """Resolve an op's book strictly inside the caller's tenant.
+
+    A `book_id` of another tenant returns None (reported as `gone`, the same as a
+    purged book), and a hash only matches the caller's tenant library.
+    """
     if op.book_id is not None:
-        return session.get(Book, op.book_id)
+        return session.scalar(
+            select(Book).where(Book.id == op.book_id, Book.tenant_id == tenant_id)
+        )
     if op.book is None:
         raise invalid_op()
     sha256 = op.book.get("sha256")
@@ -56,7 +63,13 @@ def resolve_book(session: Session, op: Operation) -> Book | None:
     ):
         raise invalid_op()
     book = session.scalar(
-        select(Book).join(BookFile).where(BookFile.blob_sha256 == sha256.lower())
+        select(Book)
+        .join(BookFile)
+        .where(
+            BookFile.tenant_id == tenant_id,
+            Book.tenant_id == tenant_id,
+            BookFile.blob_sha256 == sha256.lower(),
+        )
     )
     if book is None:
         raise ApiError(404, "book_not_found", "Book not found", "Upload the book first")
