@@ -9,9 +9,10 @@ from booksync.auth.dependencies import Principal, require_scope
 from booksync.db import get_session
 from booksync.errors import ApiError
 from booksync.library.books import get_book, list_books
-from booksync.library.download import download_book
+from booksync.library.download import download_book, download_cover
 from booksync.library.edits import book_detail, edit_book
 from booksync.library.upload import import_book, receive_upload
+from booksync.models import Blob
 from booksync.storage import BlobStore, IncomingBlob
 from booksync.sync.positions import book_positions
 
@@ -146,6 +147,21 @@ def download_endpoint(
         range_header,
         if_range,
         if_none_match,
+    )
+
+
+@router.get("/{book_id}/cover")
+def cover_endpoint(
+    book_id: UUID,
+    request: Request,
+    principal: Read,
+    session: Db,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Response:
+    book = get_book(session, book_id)
+    cover = session.get(Blob, book.cover_sha256) if book.cover_sha256 else None
+    return download_cover(
+        BlobStore(request.app.state.settings.data_dir), cover, if_none_match
     )
 
 

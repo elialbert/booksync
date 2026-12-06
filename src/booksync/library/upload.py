@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from booksync.epub.validate import validate_epub
 from booksync.errors import ApiError
 from booksync.library.books import set_removed
+from booksync.library.extract import extract_and_store, insert_cover_blob
 from booksync.library.filenames import safe_filename
 from booksync.library.serialize import rest_book
 from booksync.models import Blob, Book, BookFile
@@ -182,6 +183,7 @@ def import_book(
     device_id: UUID,
 ) -> tuple[dict, bool]:
     title = validate_epub(incoming.path, upload.filename)
+    extracted = extract_and_store(incoming.path, store.data_dir)
     store.install(incoming, upload.sha256)
     # Hashing, decompression and filesystem writes all precede this short lock.
     # Auth may already have opened a transaction; commit only this library write.
@@ -202,9 +204,11 @@ def import_book(
             )
             .on_conflict_do_nothing(index_elements=[Blob.sha256])
         )
-        book = Book(
-            rev=allocate_rev(session), title=title, sort_title=title, field_meta={}
-        )
+        insert_cover_blob(session, extracted.cover)
+        # Extracted metadata fills a new book only: a dedup hit keeps the
+        # library's (possibly user-edited) row. Extracted fields get no
+        # field_meta entry (§5: absent = rev 0).
+        book = Book(rev=allocate_rev(session), field_meta={}, **extracted.values(title))
         file = BookFile(
             role="epub",
             blob_sha256=upload.sha256,

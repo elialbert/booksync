@@ -16,6 +16,7 @@ from booksync.auth.passwords import hash_password
 from booksync.auth.users import create_user, find_user
 from booksync.config import Settings
 from booksync.db import create_db_engine
+from booksync.library.extract import reextract_books
 
 
 def _password(stdin: bool) -> str:
@@ -48,8 +49,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     token_add.add_argument("name")
     token_add.add_argument("--scope", choices=("read", "write"), action="append")
     token_add.add_argument("--expires-days", type=int)
+    books = commands.add_parser("books")
+    books_actions = books.add_subparsers(dest="action", required=True)
+    books_actions.add_parser(
+        "reextract", help="Re-run EPUB metadata and cover extraction"
+    )
     args = parser.parse_args(argv)
-    engine = create_db_engine(Settings())
+    settings = Settings()
+    engine = create_db_engine(settings)
+    if args.command == "books":
+        try:
+            summary = reextract_books(engine, settings.data_dir)
+        finally:
+            engine.dispose()
+        print(
+            f"Checked {summary.checked} books: {summary.changed} updated, "
+            f"{summary.failed} failed."
+        )
+        return 1 if summary.failed else 0
     secret = None
     try:
         with Session(engine) as session:
