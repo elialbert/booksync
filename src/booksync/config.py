@@ -1,9 +1,12 @@
+import logging
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -24,6 +27,15 @@ class Settings(BaseSettings):
     log_level: Literal["critical", "error", "warning", "info", "debug", "trace"] = (
         "info"
     )
+
+    @field_validator("convert_concurrency")
+    @classmethod
+    def clamp_convert_concurrency(cls, value: int) -> int:
+        # A compromised parser could read other jobs waiting in the spool.
+        if value > 1:
+            logger.warning("BOOKSYNC_CONVERT_CONCURRENCY=%d clamped to 1", value)
+            return 1
+        return value
 
     @field_validator("log_level", mode="before")
     @classmethod

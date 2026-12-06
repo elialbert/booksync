@@ -179,7 +179,10 @@ def if_match(rev: int | None) -> str | None:
     return None if rev is None else f'"{rev}"'
 
 
+# "/" is explicit: Starlette's slash redirect builds an absolute URL, which
+# says http:// behind a TLS proxy (we do not trust forwarded headers).
 @router.get("")
+@router.get("/")
 def index() -> Response:
     return redirect("/books")
 

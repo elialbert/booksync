@@ -22,10 +22,10 @@ from sqlalchemy.orm import Session
 
 from booksync.auth.users import find_user
 from booksync.config import Settings
-from booksync.converter import Converter, SocketConverter
+from booksync.converter import Converter, ConverterUnavailable, SocketConverter
 from booksync.epub.metadata import MAX_TEXT, EpubMetadata, extract_metadata
 from booksync.epub.safezip import ZIP_ERRORS, SafeZip
-from booksync.epub.validate import validate_epub
+from booksync.epub.validate import InvalidEpub, validate_epub
 from booksync.errors import ApiError
 from booksync.library.cleanup import clean_metadata, clean_title, dedupe_key
 from booksync.library.filenames import safe_filename
@@ -37,7 +37,7 @@ from booksync.library.upload import (
     open_regular_file_nofollow,
 )
 from booksync.models import Book, BookFile
-from booksync.storage import CHUNK_SIZE, BlobStore
+from booksync.storage import CHUNK_SIZE, BlobStore, IncomingBlob
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,94 @@ CLI_IMPORT_DEVICE_ID = uuid5(NAMESPACE_DNS, "booksync.cli.import")
 
 MAX_MOBI_RECORD0 = 1024 * 1024
 MAX_EXTH_RECORDS = 256
+CONVERTER_DOWN = "converter unavailable"
+
+
+class _ConverterDown(Exception):
+    """A conversion was not attempted because the converter already failed us."""
+
+
+class _StopWhenUnavailable:
+    """Send no more work to a converter after it first proves unavailable."""
+
+    def __init__(self, converter: Converter):
+        self.converter = converter
+        self.down = False
+
+    def convert(self, source: Path, output: IncomingBlob) -> None:
+        self._call(self.converter.convert, source, output)
+
+    def repair(self, source: Path, output: IncomingBlob) -> None:
+        self._call(self.converter.repair, source, output)
+
+    def _call(self, method, source: Path, output: IncomingBlob) -> None:
+        if self.down:
+            raise _ConverterDown(CONVERTER_DOWN)
+        try:
+            method(source, output)
+        except ConverterUnavailable:
+            self.down = True
+            raise
+
+
+def _repair_epub(
+    converter: Converter,
+    snapshot_path: Path,
+    *,
+    filename: str,
+    data_dir: Path,
+    max_upload_bytes: int,
+) -> tuple[int, str]:
+    """Normalize an invalid EPUB once; replace the snapshot only if now valid."""
+    with IncomingBlob(data_dir, max_upload_bytes) as repaired:
+        converter.repair(snapshot_path, repaired)
+        sha256 = repaired.finish()
+        validate_epub(repaired.path, filename)
+        # Reruns recognize a repaired book only by title/author (Calibre output
+        # is not byte-stable), and its placeholder title would merge strangers.
+        if (extract_metadata(repaired.path).title or "").casefold() == "unknown":
+            raise ApiError(
+                422, "invalid_epub", "Invalid EPUB", "Repaired EPUB has no title."
+            )
+        os.replace(repaired.path, snapshot_path)
+        return repaired.size, sha256
+
+
+def _validate_or_repair(
+    converter: Converter,
+    snapshot_path: Path,
+    *,
+    filename: str,
+    data_dir: Path,
+    max_upload_bytes: int,
+    dry_run: bool,
+) -> tuple[int, str] | None:
+    """None if the EPUB is valid as is; size and sha256 if it was repaired."""
+    try:
+        validate_epub(snapshot_path, filename)
+        return None
+    except InvalidEpub as invalid:
+        failure = f"EPUB validation failed: {invalid.check}"
+        if not dry_run:
+            try:
+                return _repair_epub(
+                    converter,
+                    snapshot_path,
+                    filename=filename,
+                    data_dir=data_dir,
+                    max_upload_bytes=max_upload_bytes,
+                )
+            except _ConverterDown:
+                raise
+            except Exception as error:
+                if isinstance(error, InvalidEpub):
+                    why = error.check
+                elif isinstance(error, ApiError):
+                    why = error.detail
+                else:
+                    why = str(error) or type(error).__name__
+                failure += f"; repair failed: {why}"
+        raise ApiError(422, "invalid_epub", "Invalid EPUB", failure) from invalid
 
 
 @dataclass(frozen=True)
@@ -61,6 +149,7 @@ class Candidate:
     has_isbn: bool
     key: tuple[str, str] | None
     snapshot_path: Path | None = None
+    repaired: bool = False
 
 
 @dataclass
@@ -85,6 +174,7 @@ class FileOutcome:
     status: Literal[
         "imported",
         "converted",
+        "repaired",
         "would_import",
         "would_convert",
         "duplicate",
@@ -106,6 +196,7 @@ class BulkImportSummary:
     dry_run: bool
     imported: int = 0
     converted: int = 0
+    repaired: int = 0
     duplicate: int = 0
     skipped: int = 0
     failed: int = 0
@@ -211,13 +302,14 @@ def extract_mobi_metadata(
 def select_winner(candidates: Sequence[Candidate]) -> Candidate:
     """Pick the best copy in a duplicate group.
 
-    Priority: native EPUB > Kindle, then has ISBN, then larger file size,
+    Priority: native EPUB > Kindle, then intact > repaired, has ISBN, larger size,
     then lexicographically first relative path for determinism.
     """
     return min(
         candidates,
         key=lambda c: (
             0 if c.format == "epub" else 1,
+            c.repaired,
             0 if c.has_isbn else 1,
             -c.size,
             c.rel_path,
@@ -476,6 +568,7 @@ def _format_progress(index: int, total: int, outcome: FileOutcome) -> str:
     label = {
         "imported": "IMPORTED",
         "converted": "CONVERTED",
+        "repaired": "REPAIRED",
         "would_import": "WOULD IMPORT",
         "would_convert": "WOULD CONVERT",
         "duplicate": "DUPLICATE",
@@ -483,7 +576,13 @@ def _format_progress(index: int, total: int, outcome: FileOutcome) -> str:
         "failed": "FAILED",
     }[outcome.status]
     detail = ""
-    if outcome.status in {"imported", "converted", "would_import", "would_convert"}:
+    if outcome.status in {
+        "imported",
+        "converted",
+        "repaired",
+        "would_import",
+        "would_convert",
+    }:
         title = outcome.title or "(untitled)"
         authors = _format_authors(outcome.authors)
         detail = f' -> "{title}"' + (f" by {authors}" if authors else "")
@@ -510,8 +609,10 @@ def _format_groups(groups: Sequence[DuplicateGroup]) -> list[str]:
 
 def _format_summary_line(summary: BulkImportSummary) -> str:
     prefix = "Dry run summary" if summary.dry_run else "Summary"
+    repaired = f", {summary.repaired} repaired" if summary.repaired else ""
     return (
-        f"{prefix}: {summary.imported} imported ({summary.converted} converted), "
+        f"{prefix}: {summary.imported} imported "
+        f"({summary.converted} converted{repaired}), "
         f"{summary.duplicate} duplicate, {summary.skipped} skipped, "
         f"{summary.failed} failed."
     )
@@ -526,6 +627,7 @@ def _report_dict(summary: BulkImportSummary) -> dict:
             "total": len(summary.outcomes),
             "imported": summary.imported,
             "converted": summary.converted,
+            "repaired": summary.repaired,
             "duplicate": summary.duplicate,
             "skipped": summary.skipped,
             "failed": summary.failed,
@@ -647,8 +749,10 @@ def bulk_import(
 
         max_upload_bytes = settings.max_upload_mb * 1024**2
         store = BlobStore(settings.data_dir)
-        active_converter = (
-            converter if converter is not None else SocketConverter(settings)
+        active_converter = _StopWhenUnavailable(
+            converter
+            if converter is not None
+            else SocketConverter(settings, wait_for_turn=True)
         )
 
         scratch = store.data_dir / "tmp"
@@ -669,6 +773,7 @@ def bulk_import(
                 book_format: Literal["epub", "kindle"] | None = None
                 snapshot_path: Path | None = None
                 keep_snapshot = False
+                repair: tuple[int, str] | None = None
                 try:
                     snapshot_path, size, sha256 = _snapshot_file(
                         rel_path,
@@ -696,7 +801,16 @@ def bulk_import(
                         )
                         continue
                     if book_format == "epub":
-                        validate_epub(snapshot_path, rel_path.name)
+                        repair = _validate_or_repair(
+                            active_converter,
+                            snapshot_path,
+                            filename=rel_path.name,
+                            data_dir=store.data_dir,
+                            max_upload_bytes=max_upload_bytes,
+                            dry_run=dry_run,
+                        )
+                        if repair is not None:
+                            size, sha256 = repair
                         meta = clean_metadata(
                             extract_metadata(snapshot_path), filename=rel_path.name
                         )
@@ -711,6 +825,14 @@ def bulk_import(
                         meta.title or clean_title(rel_path.stem), meta.authors
                     )
                     keep_snapshot = not dry_run
+                except _ConverterDown:
+                    pre_outcomes[rel_str] = FileOutcome(
+                        rel_path=rel_str,
+                        status="skipped",
+                        reason=CONVERTER_DOWN,
+                        format=book_format,
+                    )
+                    continue
                 except UnsafePathError as error:
                     pre_outcomes[rel_str] = FileOutcome(
                         rel_path=rel_str,
@@ -751,6 +873,7 @@ def bulk_import(
                         has_isbn=has_isbn,
                         key=key,
                         snapshot_path=snapshot_path if keep_snapshot else None,
+                        repaired=repair is not None,
                     )
                 )
 
@@ -848,6 +971,17 @@ def bulk_import(
                                     converter=active_converter,
                                     max_upload_bytes=max_upload_bytes,
                                 )
+                        except _ConverterDown:
+                            outcome = FileOutcome(
+                                rel_path=rel_str,
+                                status="skipped",
+                                reason=CONVERTER_DOWN,
+                                format=candidate.format,
+                                title=candidate.title,
+                                authors=candidate.authors,
+                                sha256=candidate.sha256,
+                            )
+                            summary.skipped += 1
                         except ApiError as error:
                             outcome = FileOutcome(
                                 rel_path=rel_str,
@@ -885,11 +1019,13 @@ def bulk_import(
                                 )
                                 summary.duplicate += 1
                             else:
-                                imported_status: Literal["imported", "converted"] = (
-                                    "converted"
-                                    if candidate.format == "kindle"
-                                    else "imported"
-                                )
+                                imported_status: Literal[
+                                    "imported", "converted", "repaired"
+                                ] = "imported"
+                                if candidate.format == "kindle":
+                                    imported_status = "converted"
+                                elif candidate.repaired:
+                                    imported_status = "repaired"
                                 outcome = FileOutcome(
                                     rel_path=rel_str,
                                     status=imported_status,
@@ -902,6 +1038,8 @@ def bulk_import(
                                 summary.imported += 1
                                 if candidate.format == "kindle":
                                     summary.converted += 1
+                                if candidate.repaired:
+                                    summary.repaired += 1
                             seen_sha256s.add(candidate.sha256)
                             if file_info := book.get("file"):
                                 if epub_sha := file_info.get("sha256"):

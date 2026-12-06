@@ -707,3 +707,24 @@ def test_static_css_and_no_management_routes(client: TestClient, web: Browser) -
     assert css.status_code == 200 and "text/css" in css.headers["content-type"]
     for path in ("/web/users", "/web/tenants", "/web/admin"):
         assert web.get(path).status_code == 404
+
+
+def test_trailing_slash_index_redirect_is_path_only(client: TestClient):
+    browser = Browser(client.app)
+    response = browser.get("/web/", headers={"X-Forwarded-Proto": "https"})
+    assert response.status_code == 303
+    assert response.headers["location"] == "/web/books"
+
+
+def test_upload_with_unknown_xml_encoding_is_422(
+    client: TestClient, users: None, epub_factory
+):
+    secret = rest_login(client, "eli")["token"]
+    opf = b'<?xml version="1.0" encoding="not-a-real-encoding"?><package/>'
+    response = client.post(
+        "/v1/books",
+        headers=bearer(secret),
+        files={"file": ("bad.epub", epub_factory(overrides={"OEBPS/book.opf": opf}))},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "invalid_epub"
