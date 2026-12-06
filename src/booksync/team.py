@@ -102,6 +102,10 @@ def team_annotation_data(row: Annotation) -> dict:
         "style": row.style,
         "note": row.note,
         "title": row.title,
+        "strokes": row.strokes,
+        "opacity": row.opacity,
+        "width": row.width,
+        "layout": row.layout,
         "client_created_at": _time(row.client_created_at)
         if row.client_created_at
         else None,

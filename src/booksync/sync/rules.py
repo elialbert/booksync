@@ -61,8 +61,19 @@ def merge_fields(
     *,
     note: bool = False,
     tags: bool = False,
+    atomic: bool = False,
 ) -> tuple[dict, list[dict], str]:
     """Decide each field independently, leaving persistence to the writer."""
+    if atomic and any(
+        field_is_concurrent(meta, base_rev, device_id) for meta in field_meta.values()
+    ):
+        conflicts = [
+            {"field": field, "server": current.get(field), "yours": value}
+            for field, value in incoming.items()
+            if current.get(field) != value
+        ]
+        if conflicts:
+            return {}, conflicts, "conflict"
     accepted, conflicts, statuses = {}, [], []
     for field, value in incoming.items():
         server = current.get(field)

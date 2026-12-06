@@ -1,6 +1,7 @@
 """Field-level annotation, shared metadata and private flag writes."""
 
 import json
+import math
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -50,7 +51,7 @@ LongText = Annotated[str, AfterValidator(bounded_long_text)]
 class AnnotationFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["highlight", "note", "bookmark"] | None = None
+    kind: Literal["highlight", "note", "bookmark", "ink"] | None = None
     book_id: UUID | None = None
     locator: dict | None = None
     file_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
@@ -58,8 +59,63 @@ class AnnotationFields(BaseModel):
     style: str | None = Field(default=None, max_length=32)
     note: str | None = None
     title: ShortText | None = None
+    strokes: list | None = None
+    opacity: object = None
+    width: object = None
+    layout: dict | None = None
     client_data: dict | None = None
     client_created_at: AwareDatetime | None = None
+
+
+def validate_json_size(value: object, limit: int) -> None:
+    encoded = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode()
+    if len(encoded) > limit:
+        raise invalid_op()
+
+
+def validate_strokes(strokes: object) -> None:
+    validate_json_size(strokes, 65536)
+    if not isinstance(strokes, list) or not strokes:
+        raise invalid_op()
+    points = 0
+    for stroke in strokes:
+        if not isinstance(stroke, list) or len(stroke) < 2 or len(stroke) % 2:
+            raise invalid_op()
+        if any(type(n) is not int or not 0 <= n <= 10000 for n in stroke):
+            raise invalid_op()
+        points += len(stroke) // 2
+    if points > 4000:
+        raise invalid_op()
+
+
+def validate_number(value: object, lower: float, upper: float) -> None:
+    if (
+        type(value) not in (int, float)
+        or not lower < value <= upper
+        or not math.isfinite(value)
+    ):
+        raise invalid_op()
+
+
+def validate_layout(layout: object) -> None:
+    if not isinstance(layout, dict):
+        raise invalid_op()
+    keys = {"aspect_ratio", "font_size", "layout_id"}
+    reject_unknown(layout, keys)
+    if layout.keys() != keys:
+        raise invalid_op()
+    validate_json_size(layout, 1024)
+    validate_number(layout["aspect_ratio"], 0.1, 10.0)
+    if layout["aspect_ratio"] == 10.0:
+        raise invalid_op()
+    validate_number(layout["font_size"], 0, 1000)
+    if (
+        not isinstance(layout["layout_id"], str)
+        or not 1 <= len(layout["layout_id"]) <= 128
+    ):
+        raise invalid_op()
 
 
 class Author(BaseModel):
@@ -125,6 +181,8 @@ def persist_merge(
         device_id,
         note=note,
         tags=tags,
+        atomic=isinstance(row, Annotation)
+        and (row.kind or fields.get("kind")) == "ink",
     )
     if tags and len(accepted.get("tags", [])) > BOOK_COLLECTION_LIMIT:
         raise invalid_op()
@@ -189,14 +247,40 @@ def annotation_patch(op: Operation, row: Annotation | None) -> dict:
         "highlight": {"color", "style", "note"},
         "note": {"note"},
         "bookmark": {"title"},
+        "ink": {"color", "strokes", "opacity", "width", "layout"},
     }
     if kind not in allowed:
         raise invalid_op()
-    for key in {"color", "style", "note", "title"} - allowed[kind]:
+    kind_fields = {
+        "color",
+        "style",
+        "note",
+        "title",
+        "strokes",
+        "opacity",
+        "width",
+        "layout",
+    }
+    for key in kind_fields - allowed[kind]:
         if key in fields:
             raise invalid_op()
     if row is None and ("kind" not in fields or "locator" not in fields):
         raise invalid_op()
+    if kind == "ink":
+        if row is None:
+            if not {"color", "strokes", "width", "layout"} <= fields.keys():
+                raise invalid_op()
+            fields.setdefault("opacity", 0.35)
+        if "color" in fields and not fields["color"]:
+            raise invalid_op()
+        if "strokes" in fields:
+            validate_strokes(fields["strokes"])
+        if "opacity" in fields:
+            validate_number(fields["opacity"], 0, 1)
+        if "width" in fields:
+            validate_number(fields["width"], 0, 0.25)
+        if "layout" in fields:
+            validate_layout(fields["layout"])
     if kind == "note" and (
         row is None
         and "note" not in fields
@@ -205,7 +289,7 @@ def annotation_patch(op: Operation, row: Annotation | None) -> dict:
     ):
         raise invalid_op()
     if "locator" in fields:
-        validate_locator(fields["locator"])
+        validate_locator(fields["locator"], require_progression=kind == "ink")
         if kind == "highlight" and not isinstance(
             fields["locator"].get("text", {}).get("highlight"), str
         ):

@@ -14,7 +14,7 @@ from booksync.library.annotations import (
 from booksync.sync.entities import rest_annotation
 
 router = APIRouter(tags=["annotations"])
-Kind = Literal["highlight", "note", "bookmark"]
+Kind = Literal["highlight", "note", "bookmark", "ink"]
 Limit = Annotated[int, Query(ge=1, le=500)]
 PageToken = Annotated[str | None, Query(max_length=8192)]
 IfMatch = Annotated[str | None, Header()]

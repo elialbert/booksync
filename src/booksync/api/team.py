@@ -16,7 +16,7 @@ from booksync.team import (
 )
 
 router = APIRouter(tags=["team"])
-Kind = Literal["highlight", "note", "bookmark"]
+Kind = Literal["highlight", "note", "bookmark", "ink"]
 
 
 @router.get("/team")
