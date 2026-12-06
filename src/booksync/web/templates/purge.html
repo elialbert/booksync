@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Delete permanently{% endblock %}
+{% block content %}
+<h1>Delete “{{ book.title }}” permanently?</h1>
+<p class="error">This removes the book's file for everyone on your team. Your highlights, notes and positions for it are removed too. It cannot be undone.</p>
+<form method="post" action="/web/books/{{ book.id }}/purge" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="rev" value="{{ book.rev }}">
+<button type="submit" class="danger">Delete permanently</button>
+</form>
+<a href="/web/books/{{ book.id }}">Cancel</a>
+{% endblock %}

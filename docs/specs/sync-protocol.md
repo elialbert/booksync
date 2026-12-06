@@ -1304,6 +1304,7 @@ in.
 | Q18 | Does `PATCH /v1/me` (`share_with_team`) require a `device`-kind token? | **No — requires `write` scope, allows both `device`- and `api`-kind tokens** (default, **owner-may-flip**; 2026-12-06; §3.1, §11). |
 | Q19 | What happens when `booksync team add` targets a user whose prior solo tenant already has books? | **Reject with a clear CLI error** (default, **owner-may-flip**; 2026-12-06). No implicit book transfer or library merge (§3.1). |
 | Q20 | Are teammate display initials and avatar colors stored on `users` or derived? | **Derived deterministically without stored display fields** (default, **owner-may-flip**; 2026-12-06): initial from `username`, stable 8-slot `color_slot` from `sha256(user.id)` (§11). |
+| Q21 | How does the web UI authenticate, and what may it do? | **A cookie-held `device` token, CSRF-protected, thin over the service layer (owner-may-flip).** See §20. |
 
 ## 19. Changes after review
 
@@ -1390,3 +1391,42 @@ Cross-vendor review of PR #15 (task 0014). Blocking P2 findings fixed:
 | F2 | Re-enabling a disabled user with `share_with_team = false` deleted their visibility tombstone without bumping `team_reseed_epoch`, erasing undelivered evictions | Updated §7.4 transition table (and §3.1) so re-enabling deletes `team_visibility_tombstones` and increments `team_reseed_epoch` only when `share_with_team = true`; when `share_with_team = false`, the marker stays intact so teammates that have not polled still evict cached rows. |
 | F3 | Idempotency replay from `applied_ops` could return old-tenant `conflict`/`merged` payloads after `booksync team remove` | Added `tenant_id NOT NULL → tenants` to `applied_ops` (§5, §5.1) while keeping PK `(user_id, op_id)` for cross-tenant duplicate-write protection and `op_id_reused` checks; replay in §7.3 re-checks `applied_ops.tenant_id == caller.tenant_id` and current target authorization before returning stored payloads, returning `{"op_id": …, "status": "gone", "replayed": true}` without re-executing when unauthorized. |
 | F4 | When `epoch_changed` and `tenant_changed` coincided, `epoch_changed` won and its recovery copied old-team books into the new tenant | Added `tenant_id` to every `GET /v1/sync/changes` response (stored atomically with cursor and `epoch`), added `tenant_and_epoch_changed` before `epoch_changed` in §7.2 validation, and specified combined recovery in §9 (and §7.3, §15, §16.5) that reconciles membership and evicts old-tenant synced books/rows before rebuilding the outbox only for never-synced local books and seen rows—including when `epoch_changed` arrives from `POST /v1/sync/push`. |
+
+## 20. Web UI
+
+A small server-rendered UI under `/web/` (FastAPI + Jinja2, no JS framework) so
+users can browse and manage the library from a browser. It is a thin client of
+the service layer: every write calls the same function the REST route calls
+(`edit_book`, `purge_book`, `import_book`, `edit_annotation`,
+`set_share_with_team`, token and device management), so revs, tombstones and
+the change feed behave exactly as for REST writes. It adds no new data model
+and no protocol surface; `/v1` is unchanged.
+
+**Authentication (owner-may-flip, Q21).** `POST /web/login` takes the normal
+username and password and uses the same `login` function and rate limiter as
+`POST /v1/auth/login`, with a device of `platform: "web"`. The resulting
+`device` token secret is held in an `HttpOnly`, `SameSite=Lax` cookie scoped to
+`/web` (`Secure` when the request is HTTPS, directly or via a trusted proxy
+sending `X-Forwarded-Proto: https`). A second cookie remembers the web device
+id so logging in again from the same browser reuses that device. Only a
+`device` token of a `web` device is accepted from the cookie; a pasted API or app
+token is not a login. `POST /web/logout` revokes the token. Disabled users
+cannot log in, and an existing session of a user who is then disabled stops
+working like any token (§3.1). Every response is `Cache-Control: no-store`.
+
+**CSRF.** Every `POST` form carries a hidden `csrf` field that must match the
+session's token: an HMAC of the session token's server-side digest, so it is
+bound to the login, unguessable from another origin and never stored. The login
+form, which has no session yet, uses a double-submit cookie. The multipart
+upload form carries the field as a form part. A missing or wrong token is
+`403 csrf_failed`. `SameSite=Lax` and a restrictive Content-Security-Policy are
+defence in depth.
+
+**Scope.** The UI shows the caller's tenant library with the same tenant
+scoping as REST (another tenant's ids are plain 404s). It manages books
+(edit, favorite, remove/restore, permanent delete behind a confirm page, simple
+non-resumable upload, download), the caller's annotations (list, delete) and
+positions (read-only), devices and tokens (rename or remove a device, revoke a
+token, create an API token whose secret is shown once), and the team roster
+with the `share_with_team` toggle. There is no user, tenant or invite
+management (Q12) and no reader.

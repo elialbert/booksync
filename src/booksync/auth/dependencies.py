@@ -56,7 +56,12 @@ def current_principal(
 ) -> Principal:
     if credentials is None:
         raise auth_error("unauthenticated")
-    user, device, token = resolve_token(session, credentials.credentials)
+    return principal_for_secret(session, credentials.credentials)
+
+
+def principal_for_secret(session: Session, secret: str) -> Principal:
+    """Resolve a token secret to a principal, throttling last-used bookkeeping."""
+    user, device, token = resolve_token(session, secret)
     user_id, device_id = user.id, device.id
     token_kind, scopes = token.kind, list(token.scopes)
     now = datetime.now(UTC)

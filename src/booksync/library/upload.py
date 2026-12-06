@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
@@ -27,6 +27,7 @@ from booksync.sync.revisions import allocate_rev, lock_sync_state
 class UploadResult:
     filename: str
     sha256: str
+    fields: dict[str, str] = field(default_factory=dict)
 
 
 class _MultipartUpload:
@@ -43,6 +44,7 @@ class _MultipartUpload:
         self.checksum: bytes | None = None
         self.ended = False
         self.part_count = 0
+        self.fields: dict[str, str] = {}
 
     def on_part_begin(self) -> None:
         self.part_count += 1
@@ -117,6 +119,12 @@ class _MultipartUpload:
     def on_part_end(self) -> None:
         if self.name == b"sha256":
             self.checksum = bytes(self.value)
+        elif self.name != b"file":
+            # Small text fields (e.g. the web UI's CSRF token); first one wins.
+            self.fields.setdefault(
+                self.name.decode("utf-8", "replace"),
+                bytes(self.value).decode("utf-8", "replace"),
+            )
 
     def on_end(self) -> None:
         self.ended = True
@@ -173,7 +181,7 @@ async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResu
             raise ApiError(
                 422, "checksum_mismatch", "Validation failed", "Checksum mismatch"
             )
-    return UploadResult(handler.filename, sha256)
+    return UploadResult(handler.filename, sha256, handler.fields)
 
 
 def import_book(
