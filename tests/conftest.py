@@ -3,6 +3,7 @@ import secrets
 from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from xml.sax.saxutils import escape
 from zipfile import ZIP_STORED, ZipFile
 
@@ -11,10 +12,13 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, inspect, text
+from sqlalchemy.orm import Session
 
+from booksync.auth.tokens import mint_token
 from booksync.config import Settings
 from booksync.db import create_db_engine
 from booksync.main import create_app
+from booksync.models import Device, User
 
 
 @pytest.fixture(autouse=True)
@@ -141,3 +145,28 @@ def epub_factory():
         return output.getvalue()
 
     return make
+
+
+@pytest.fixture
+def library_users(db_engine):
+    results = []
+    with Session(db_engine) as session:
+        for index in range(2):
+            user = User(username=f"reader-{index}", password_hash="unused")
+            session.add(user)
+            session.flush()
+            device = Device(user_id=user.id, name=f"Phone {index}", platform="ios")
+            session.add(device)
+            session.flush()
+            secret, token = mint_token(session, user_id=user.id, device_id=device.id)
+            session.flush()
+            results.append(
+                SimpleNamespace(
+                    headers={"Authorization": f"Bearer {secret}"},
+                    user_id=user.id,
+                    device_id=device.id,
+                    token_id=token.id,
+                )
+            )
+        session.commit()
+    return results

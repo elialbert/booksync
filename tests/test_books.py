@@ -3,7 +3,6 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from threading import Barrier
-from types import SimpleNamespace
 from urllib.parse import unquote
 from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED
@@ -12,36 +11,10 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from booksync.auth.tokens import mint_token
 from booksync.library import upload
 from booksync.library.serialize import serialize_book
-from booksync.models import Blob, Book, BookFile, Device, SyncState, User
+from booksync.models import Blob, Book, BookFile, SyncState
 from booksync.storage import BlobStore
-
-
-@pytest.fixture
-def library_users(db_engine):
-    results = []
-    with Session(db_engine) as session:
-        for index in range(2):
-            user = User(username=f"reader-{index}", password_hash="unused")
-            session.add(user)
-            session.flush()
-            device = Device(user_id=user.id, name=f"Phone {index}", platform="ios")
-            session.add(device)
-            session.flush()
-            secret, token = mint_token(session, user_id=user.id, device_id=device.id)
-            session.flush()
-            results.append(
-                SimpleNamespace(
-                    headers={"Authorization": f"Bearer {secret}"},
-                    user_id=user.id,
-                    device_id=device.id,
-                    token_id=token.id,
-                )
-            )
-        session.commit()
-    return results
 
 
 def post_book(client, user, payload, filename="tiny.epub", **kwargs):

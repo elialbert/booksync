@@ -4,9 +4,10 @@ import re
 from fastapi import Response
 from fastapi.responses import StreamingResponse
 
+from booksync.epub.metadata import RASTER_TYPES
 from booksync.errors import ApiError
 from booksync.library.filenames import content_disposition
-from booksync.models import Book
+from booksync.models import Blob, Book
 from booksync.storage import BlobStore
 
 
@@ -28,6 +29,31 @@ def _range(value: str, size: int) -> tuple[int, int]:
     return start, end
 
 
+def _matches(if_none_match: str | None, etag: str) -> bool:
+    return if_none_match is not None and any(
+        value.strip().removeprefix("W/") in {etag, "*"}
+        for value in if_none_match.split(",")
+    )
+
+
+def download_cover(
+    store: BlobStore, cover: Blob | None, if_none_match: str | None
+) -> Response:
+    # Serve only the raster types extraction stores; never anything sniffable.
+    if cover is None or cover.media_type not in RASTER_TYPES:
+        raise ApiError(404, "no_cover", "No cover", "This book has no cover")
+    etag = f'"sha256:{cover.sha256}"'
+    headers = {"ETag": etag, "X-Content-Type-Options": "nosniff"}
+    if _matches(if_none_match, etag):
+        return Response(status_code=304, headers=headers)
+    headers["Content-Length"] = str(cover.size)
+    return StreamingResponse(
+        store.chunks(cover.sha256, 0, cover.size),
+        media_type=cover.media_type,
+        headers=headers,
+    )
+
+
 def download_book(
     store: BlobStore,
     book: Book,
@@ -46,10 +72,7 @@ def download_book(
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": content_disposition(file.filename),
     }
-    if if_none_match is not None and any(
-        value.strip().removeprefix("W/") in {etag, "*"}
-        for value in if_none_match.split(",")
-    ):
+    if _matches(if_none_match, etag):
         return Response(status_code=304, headers=headers)
     start, end = 0, size - 1
     status = 200
