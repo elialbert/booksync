@@ -15,6 +15,7 @@ from booksync.library.upload import import_book, receive_upload
 from booksync.models import Blob
 from booksync.storage import BlobStore, IncomingBlob
 from booksync.sync.positions import book_positions
+from booksync.sync.purge import purge_book
 
 router = APIRouter(prefix="/books", tags=["books"])
 Read = Annotated[Principal, Depends(require_scope("read"))]
@@ -75,7 +76,7 @@ def list_endpoint(
     principal: Read,
     session: Db,
     q: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
-    tag: str | None = None,
+    tag: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
     removed: bool = False,
     sort: Literal["title", "added", "recent"] = "title",
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
@@ -120,7 +121,10 @@ def delete_endpoint(
     if_match: Annotated[str | None, Header()] = None,
 ) -> None:
     if purge:
-        raise ApiError(400, "bad_request", "Bad request", "Purge is not yet supported")
+        if principal.token_kind != "device":
+            raise ApiError(403, "forbidden", "Forbidden", "A device token is required.")
+        purge_book(session, book_id, if_match)
+        return
     edit_book(
         session,
         book_id,

@@ -76,7 +76,9 @@ def test_one_task_per_job_and_interval() -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_app_manages_jobs(enabled: bool) -> None:
+def test_app_manages_jobs(enabled: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    # This test exercises task lifecycle without opening a database.
+    monkeypatch.setattr(jobs, "prune", lambda session, settings: None)
     ran = threading.Event()
     stopped = threading.Event()
 

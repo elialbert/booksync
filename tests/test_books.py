@@ -131,7 +131,8 @@ def test_remove_noop_and_reupload_restore(
         == 409
     )
     assert counts_and_rev(db_engine) == (1, 1, 1, 3)
-    assert client.delete(path + "?purge=true", headers=first.headers).status_code == 400
+    assert client.delete(path + "?purge=true", headers=first.headers).status_code == 204
+    assert counts_and_rev(db_engine) == (1, 1, 0, 4)
 
 
 def test_two_users_concurrent_uploads_converge(

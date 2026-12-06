@@ -33,6 +33,7 @@ from booksync.sync.writes import write_fields
 
 SHORT_TEXT_LIMIT = 1024
 LONG_TEXT_LIMIT = 64 * 1024
+BOOK_COLLECTION_LIMIT = 100
 ShortText = Annotated[str, Field(max_length=SHORT_TEXT_LIMIT)]
 
 
@@ -70,10 +71,10 @@ class Author(BaseModel):
 
 class BookFields(BaseModel):
     title: ShortText = Field(min_length=1)
-    authors: list[Author]
+    authors: list[Author] = Field(max_length=BOOK_COLLECTION_LIMIT)
     series: ShortText | None
     series_index: Decimal | None = Field(allow_inf_nan=False)
-    tags: list[ShortText]
+    tags: list[ShortText] = Field(max_length=BOOK_COLLECTION_LIMIT)
     removed: StrictBool
     language: ShortText | None
     description: LongText | None
@@ -124,6 +125,8 @@ def persist_merge(
         note=note,
         tags=tags,
     )
+    if tags and len(accepted.get("tags", [])) > BOOK_COLLECTION_LIMIT:
+        raise invalid_op()
     values = dict(accepted)
     if "removed" in values:
         removed = values.pop("removed")

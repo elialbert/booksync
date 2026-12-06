@@ -1,4 +1,4 @@
-"""Local-only user and token administration."""
+"""Local user/token administration and server-wide sync maintenance."""
 
 import argparse
 import getpass
@@ -17,6 +17,7 @@ from booksync.auth.users import create_user, find_user
 from booksync.config import Settings
 from booksync.db import create_db_engine
 from booksync.library.extract import reextract_books
+from booksync.sync.prune import prune, reset_epoch
 
 
 def _password(stdin: bool) -> str:
@@ -54,6 +55,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     books_actions.add_parser(
         "reextract", help="Re-run EPUB metadata and cover extraction"
     )
+    sync = commands.add_parser("sync")
+    sync_actions = sync.add_subparsers(dest="action", required=True)
+    sync_actions.add_parser("prune")
+    sync_actions.add_parser("reset-epoch")
     args = parser.parse_args(argv)
     settings = Settings()
     engine = create_db_engine(settings)
@@ -69,6 +74,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if summary.failed else 0
     secret = None
     try:
+        if args.command == "sync":
+            with Session(engine) as session:
+                if args.action == "prune":
+                    print(prune(session, settings))
+                else:
+                    reset_epoch(session)
+                    print("Sync epoch reset completed.")
+            return 0
         with Session(engine) as session:
             existing = find_user(
                 session, args.user if args.command == "token" else args.name
