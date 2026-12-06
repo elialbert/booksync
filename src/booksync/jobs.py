@@ -6,15 +6,20 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, delete
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from booksync.config import Settings
+from booksync.models import Upload
+from booksync.storage import upload_path
 from booksync.sync.prune import prune
 
 logger = logging.getLogger(__name__)
+EXPIRE_UPLOADS_INTERVAL = 900.0
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,22 @@ def register(name: str, interval: float, func: Callable[[], Awaitable[None]]) ->
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("Job interval must be finite and positive")
     _registry[name] = Job(name, interval, func)
+
+
+def expire_uploads(
+    engine: Engine, data_dir: Path, *, now: datetime | None = None
+) -> int:
+    cutoff = now if now is not None else datetime.now(UTC)
+    with Session(engine) as session:
+        expired_ids = list(
+            session.scalars(
+                delete(Upload).where(Upload.expires_at <= cutoff).returning(Upload.id)
+            )
+        )
+        session.commit()
+    for upload_id in expired_ids:
+        upload_path(data_dir, upload_id).unlink(missing_ok=True)
+    return len(expired_ids)
 
 
 async def _run(job: Job) -> None:
@@ -63,6 +84,13 @@ async def lifespan(
             await run_in_threadpool(prune_sync)
 
         registry["sync-prune"] = Job("sync-prune", 24 * 60 * 60, daily_prune)
+
+        async def expire_uploads_job() -> None:
+            await run_in_threadpool(expire_uploads, engine, settings.data_dir)
+
+        registry["expire-uploads"] = Job(
+            "expire-uploads", EXPIRE_UPLOADS_INTERVAL, expire_uploads_job
+        )
     tasks = (
         [asyncio.create_task(_run(job), name=job.name) for job in registry.values()]
         if enabled

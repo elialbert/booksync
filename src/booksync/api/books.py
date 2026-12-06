@@ -63,9 +63,11 @@ async def upload_endpoint(
             import_book,
             session,
             BlobStore(settings.data_dir),
-            incoming,
-            upload,
-            device_id,
+            path=incoming.path,
+            size=incoming.size,
+            sha256=upload.sha256,
+            filename=upload.filename,
+            device_id=device_id,
         )
     response.status_code = 200 if deduplicated else 201
     return {"book": book, "deduplicated": deduplicated}

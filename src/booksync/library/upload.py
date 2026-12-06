@@ -1,12 +1,13 @@
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import Request
 from python_multipart import MultipartParser
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -17,7 +18,7 @@ from booksync.library.books import set_removed
 from booksync.library.extract import extract_and_store, insert_cover_blob
 from booksync.library.filenames import safe_filename
 from booksync.library.serialize import rest_book
-from booksync.models import Blob, Book, BookFile
+from booksync.models import Blob, Book, BookFile, Upload
 from booksync.storage import CHUNK_SIZE, BlobStore, IncomingBlob
 from booksync.sync.revisions import allocate_rev, lock_sync_state
 
@@ -178,18 +179,27 @@ async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResu
 def import_book(
     session: Session,
     store: BlobStore,
-    incoming: IncomingBlob,
-    upload: UploadResult,
+    *,
+    path: Path,
+    size: int,
+    sha256: str,
+    filename: str,
     device_id: UUID,
+    upload_id: UUID | None = None,
 ) -> tuple[dict, bool]:
-    title = validate_epub(incoming.path, upload.filename)
-    extracted = extract_and_store(incoming.path, store.data_dir)
+    title = validate_epub(path, filename)
+    extracted = extract_and_store(path, store.data_dir)
     # Hashing, decompression and extraction precede this short lock. Installing
     # under it prevents blob GC from unlinking an old orphan during a re-import.
     # Auth may already have opened a transaction; commit only this library write.
     lock_sync_state(session)
-    store.install(incoming, upload.sha256)
-    file = session.scalar(select(BookFile).where(BookFile.blob_sha256 == upload.sha256))
+    if upload_id is not None:
+        deleted = session.execute(delete(Upload).where(Upload.id == upload_id)).rowcount
+        if not deleted:
+            session.rollback()
+            raise ApiError(404, "not_found", "Upload not found", "Upload not found")
+    store.install(path, sha256)
+    file = session.scalar(select(BookFile).where(BookFile.blob_sha256 == sha256))
     deduplicated = file is not None
     if file is not None:
         book = file.book
@@ -199,8 +209,8 @@ def import_book(
         session.execute(
             insert(Blob)
             .values(
-                sha256=upload.sha256,
-                size=incoming.size,
+                sha256=sha256,
+                size=size,
                 media_type="application/epub+zip",
             )
             .on_conflict_do_nothing(index_elements=[Blob.sha256])
@@ -212,8 +222,8 @@ def import_book(
         book = Book(rev=allocate_rev(session), field_meta={}, **extracted.values(title))
         file = BookFile(
             role="epub",
-            blob_sha256=upload.sha256,
-            filename=upload.filename,
+            blob_sha256=sha256,
+            filename=filename,
             index_state="pending",
         )
         book.files.append(file)
