@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Team{% endblock %}
+{% block content %}
+<h1>Team: {{ roster.name }}</h1>
+<table>
+<tr><th>Member</th></tr>
+{% for member in roster.members %}
+<tr><td>{{ member.username }}{% if member.current %} <span class="muted">(you)</span>{% endif %}</td></tr>
+{% endfor %}
+</table>
+<h2>Sharing</h2>
+<form method="post" action="/web/team/share">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<label><input type="checkbox" name="share_with_team" {% if share %}checked{% endif %}> Share my reading positions and annotations with my team</label>
+<p><button type="submit">Save</button></p>
+</form>
+{% endblock %}

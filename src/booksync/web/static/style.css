@@ -1,0 +1,28 @@
+:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fafafa; --muted: #6b6b70; --line: #d6d6da; --accent: #1f5fbf; --danger: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --fg: #ececec; --bg: #17171a; --muted: #9a9aa2; --line: #36363c; --accent: #6aa3ff; --danger: #ff7b72; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+header { border-bottom: 1px solid var(--line); padding: .5rem 1rem; display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
+header nav { display: flex; flex-wrap: wrap; gap: 1rem; flex: 1; }
+header form { margin: 0; display: inline; }
+main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+a { color: var(--accent); }
+h1 { font-size: 1.4rem; margin: .5rem 0 1rem; }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: .85rem; }
+label { display: block; margin: .6rem 0 .2rem; font-size: .9rem; color: var(--muted); }
+input[type=text], input[type=password], input[type=search], input[type=number], textarea, select { width: 100%; max-width: 36rem; padding: .4rem; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 4px; }
+textarea { min-height: 6rem; }
+button { font: inherit; padding: .35rem .8rem; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+button.danger { color: var(--danger); border-color: var(--danger); }
+form.inline { display: inline; margin: 0; }
+.muted { color: var(--muted); }
+.error { color: var(--danger); }
+.notice { border: 1px solid var(--line); border-radius: 4px; padding: .5rem .8rem; margin: 1rem 0; }
+.row { display: flex; gap: 1.5rem; flex-wrap: wrap; align-items: flex-start; }
+.cover { max-width: 12rem; max-height: 18rem; border: 1px solid var(--line); }
+.secret { font-family: monospace; word-break: break-all; padding: .5rem; border: 1px solid var(--line); }
+blockquote { margin: .2rem 0; padding-left: .8rem; border-left: 3px solid var(--line); }
+mark { background: #ffe38a; color: #000; }

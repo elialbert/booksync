@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Token created{% endblock %}
+{% block content %}
+<h1>Token “{{ token_name }}” created</h1>
+<p>Copy it now: this is the only time it is shown.</p>
+<p class="secret">{{ secret }}</p>
+<p class="muted">Scopes: {{ scopes | join(", ") }}</p>
+<p><a href="/web/devices">Back to devices</a></p>
+{% endblock %}

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Reading positions{% endblock %}
+{% block content %}
+<h1>My reading positions</h1>
+{% for book, positions in rows %}
+<h2><a href="/web/books/{{ book.id }}">{{ book.title }}</a></h2>
+<table>
+<tr><th>Device</th><th>Progress</th><th>Location</th><th>Last update</th></tr>
+{% if positions.position %}
+<tr><td><strong>Current</strong>{% if positions.position.device_name %} ({{ positions.position.device_name }}){% endif %}</td>
+<td>{{ positions.position.locator.locations.totalProgression | default(none) | percent }}</td>
+<td>{{ positions.position.locator.href }}</td>
+<td>{{ positions.position.updated_at | date }}</td></tr>
+{% endif %}
+{% for item in positions.device_positions %}
+<tr><td>{{ item.device_name or "unknown" }}</td>
+<td>{{ item.locator.locations.totalProgression | default(none) | percent }}</td>
+<td>{{ item.locator.href }}</td>
+<td>{{ item.received_at | date }}</td></tr>
+{% endfor %}
+</table>
+{% else %}
+<p class="muted">No reading positions yet.</p>
+{% endfor %}
+{% endblock %}

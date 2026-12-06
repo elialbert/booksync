@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}{{ error.title }}{% endblock %}
+{% block content %}
+<h1>{{ error.title }}</h1>
+<p class="error">{{ detail }}</p>
+<p><a href="/web/books">Back to the library</a></p>
+{% endblock %}

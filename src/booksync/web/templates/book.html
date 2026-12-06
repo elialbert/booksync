@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}{{ book.title }}{% endblock %}
+{% block content %}
+<p><a href="/web/books">&larr; Library</a></p>
+<h1>{{ book.title }}</h1>
+{% if book.removed %}<p class="notice">This book is removed.</p>{% endif %}
+<div class="row">
+{% if book.cover_url %}<img class="cover" src="/web/books/{{ book.id }}/cover" alt="Cover of {{ book.title }}">{% endif %}
+<div>
+<table>
+<tr><th>Authors</th><td>{{ book.authors | map(attribute="name") | join(", ") }}</td></tr>
+<tr><th>Series</th><td>{{ book.series or "" }}{% if book.series_index is not none %} #{{ book.series_index }}{% endif %}</td></tr>
+<tr><th>Tags</th><td>{{ book.tags | join(", ") }}</td></tr>
+<tr><th>Language</th><td>{{ book.language or "" }}</td></tr>
+<tr><th>Publisher</th><td>{{ book.publisher or "" }}</td></tr>
+<tr><th>Size</th><td>{{ book.file.size | filesize }}</td></tr>
+<tr><th>Added</th><td>{{ book.created_at | date }}</td></tr>
+<tr><th>Index</th><td>{{ book.search_index }}</td></tr>
+{% if book.position %}<tr><th>Position</th><td>{{ book.position.locator.locations.totalProgression | default(none) | percent }}</td></tr>{% endif %}
+</table>
+{% if book.description %}<p>{{ book.description }}</p>{% endif %}
+<p><a href="/web/books/{{ book.id }}/file">Download EPUB</a> · <a href="/web/annotations?book={{ book.id }}">Annotations</a></p>
+</div>
+</div>
+<h2>Edit</h2>
+<form method="post" action="/web/books/{{ book.id }}/edit">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="rev" value="{{ book.rev }}">
+<label for="title">Title</label>
+<input type="text" id="title" name="title" value="{{ book.title }}" required>
+<label for="authors">Authors (one per line)</label>
+<textarea id="authors" name="authors">{{ book.authors | map(attribute="name") | join("\n") }}</textarea>
+<label for="series">Series</label>
+<input type="text" id="series" name="series" value="{{ book.series or '' }}">
+<label for="series_index">Series number</label>
+<input type="number" id="series_index" name="series_index" step="any" value="{{ book.series_index if book.series_index is not none else '' }}">
+<label for="tags">Tags (comma separated)</label>
+<input type="text" id="tags" name="tags" value="{{ book.tags | join(', ') }}">
+<label for="language">Language</label>
+<input type="text" id="language" name="language" value="{{ book.language or '' }}">
+<label for="description">Description</label>
+<textarea id="description" name="description">{{ book.description or "" }}</textarea>
+<label><input type="checkbox" name="favorite" {% if book.favorite %}checked{% endif %}> Favorite</label>
+<p><button type="submit">Save</button></p>
+</form>
+<h2>Remove</h2>
+{% if book.removed %}
+<form method="post" action="/web/books/{{ book.id }}/restore" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="rev" value="{{ book.rev }}">
+<button type="submit">Restore</button>
+</form>
+{% else %}
+<form method="post" action="/web/books/{{ book.id }}/remove" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="rev" value="{{ book.rev }}">
+<button type="submit">Remove (reversible)</button>
+</form>
+{% endif %}
+<a href="/web/books/{{ book.id }}/purge">Delete permanently&hellip;</a>
+{% endblock %}

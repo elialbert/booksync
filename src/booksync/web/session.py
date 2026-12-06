@@ -1,0 +1,117 @@
+"""Cookie sessions for the web UI (§20): a `device` token held in an HttpOnly cookie."""
+
+import hashlib
+import hmac
+from dataclasses import dataclass
+from ipaddress import ip_address
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, Request, Response
+from sqlalchemy.orm import Session
+
+from booksync.auth.dependencies import Principal, principal_for_secret
+from booksync.auth.tokens import auth_error
+from booksync.db import get_session
+from booksync.errors import ApiError
+
+SESSION_COOKIE = "booksync_session"
+DEVICE_COOKIE = "booksync_device"
+LOGIN_CSRF_COOKIE = "booksync_login_csrf"
+WEB_PATH = "/web"
+DEVICE_COOKIE_MAX_AGE = 400 * 24 * 3600
+
+
+def is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    # Behind a trusted reverse proxy the app itself sees plain HTTP.
+    try:
+        peer = ip_address(request.client.host) if request.client else None
+    except ValueError:
+        return False
+    trusted = request.app.state.settings.trusted_proxies
+    return (
+        peer is not None
+        and any(peer in network for network in trusted)
+        and request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+
+
+def set_cookie(
+    request: Request,
+    response: Response,
+    name: str,
+    value: str,
+    max_age: int | None = None,
+) -> None:
+    response.set_cookie(
+        name,
+        value,
+        max_age=max_age,
+        path=WEB_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=is_https(request),
+    )
+
+
+def clear_cookie(response: Response, name: str) -> None:
+    response.delete_cookie(name, path=WEB_PATH)
+
+
+def session_csrf(token_hash: bytes) -> str:
+    """Per-session CSRF token, derived from the server-side token digest.
+
+    The digest never leaves the server (the cookie holds the secret), so a page
+    from another origin cannot compute it. It changes with every login.
+    """
+    return hmac.new(token_hash, b"booksync-web-csrf", hashlib.sha256).hexdigest()
+
+
+def csrf_matches(expected: str, supplied: str | None) -> bool:
+    return bool(supplied) and hmac.compare_digest(expected, supplied)
+
+
+def device_cookie_id(request: Request) -> UUID | None:
+    try:
+        return UUID(request.cookies.get(DEVICE_COOKIE, ""))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class WebSession:
+    principal: Principal
+    csrf: str
+    username: str
+
+    def check_csrf(self, supplied: str | None) -> None:
+        if not csrf_matches(self.csrf, supplied):
+            raise ApiError(
+                403,
+                "csrf_failed",
+                "Forbidden",
+                "The form's security token was missing or stale. "
+                "Go back, reload the page and try again.",
+            )
+
+
+def web_session(
+    request: Request, session: Annotated[Session, Depends(get_session)]
+) -> WebSession:
+    secret = request.cookies.get(SESSION_COOKIE)
+    if not secret:
+        raise auth_error("unauthenticated")
+    principal = principal_for_secret(session, secret)
+    # Only sessions this UI created: a pasted app or API token is not a login.
+    if principal.token_kind != "device" or principal.device.platform != "web":
+        raise auth_error("invalid_token")
+    return WebSession(
+        principal=principal,
+        csrf=session_csrf(bytes(principal.token.token_hash)),
+        username=principal.user.username,
+    )
+
+
+Web = Annotated[WebSession, Depends(web_session)]
