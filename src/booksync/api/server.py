@@ -22,7 +22,7 @@ class ServerInfo(BaseModel):
     sync_protocol: int = 1
     min_sync_protocol: int = MIN_SYNC_PROTOCOL
     limits: ServerLimits
-    features: list[str] = Field(default_factory=list)
+    features: list[str] = Field(default_factory=lambda: ["resumable_uploads"])
 
     model_config = {
         "json_schema_extra": {
@@ -39,7 +39,7 @@ class ServerInfo(BaseModel):
                         "pull_max_limit": 1000,
                         "upload_chunk_size": 8388608,
                     },
-                    "features": [],
+                    "features": ["resumable_uploads"],
                 }
             ]
         }

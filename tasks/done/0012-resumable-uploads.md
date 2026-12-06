@@ -1,10 +1,10 @@
 ---
 id: 0012
 title: Resumable book uploads
-owner: unassigned
+owner: agy (coordinator t1b)
 depends-on: 0006
 spec: docs/specs/sync-protocol.md §10.2
-branch:
+branch: task/0012-resumable-uploads
 ---
 
 # 0012 — Resumable uploads

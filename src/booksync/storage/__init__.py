@@ -7,10 +7,15 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
+from uuid import UUID
 
 from booksync.errors import ApiError
 
 CHUNK_SIZE = 64 * 1024
+
+
+def upload_path(data_dir: Path, upload_id: UUID) -> Path:
+    return data_dir / "uploads" / str(upload_id)
 
 
 class IncomingBlob:
@@ -57,17 +62,18 @@ class BlobStore:
             raise ValueError("Invalid blob digest")
         return self.data_dir / "blobs" / sha256[:2] / sha256[2:4] / sha256
 
-    def install(self, incoming: IncomingBlob, sha256: str) -> None:
+    def install(self, source: IncomingBlob | Path, sha256: str) -> None:
+        source_path = source.path if isinstance(source, IncomingBlob) else source
         target = self.path(sha256)
         target.parent.mkdir(parents=True, exist_ok=True)
         # rename() overwrites on POSIX. link + unlink is an atomic no-clobber
         # move on the same volume: readers see either no file or complete bytes.
         # In particular, a concurrent upload can never replace an existing blob.
         try:
-            os.link(incoming.path, target)
+            os.link(source_path, target)
         except FileExistsError:
             pass
-        incoming.path.unlink()
+        source_path.unlink()
 
     def open(self, sha256: str) -> BinaryIO:
         return self.path(sha256).open("rb")
