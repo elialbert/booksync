@@ -232,6 +232,37 @@ def _equals_filename_stem(raw_title: str | None, filename: str) -> bool:
     return norm_title in candidates
 
 
+def _author_matches_existing(
+    parsed_authors: Sequence[dict], existing_authors: Sequence[dict]
+) -> bool:
+    parsed_surname = first_author_surname(parsed_authors)
+    if not parsed_surname:
+        return False
+    existing_surnames = {
+        surname
+        for author in existing_authors
+        if (surname := first_author_surname([author]))
+    }
+    return parsed_surname in existing_surnames
+
+
+def _is_raw_filename_title(
+    raw_title: str, filename: str, parsed_authors: Sequence[dict]
+) -> bool:
+    """Return True when a title matching the filename has clear raw-filename cues."""
+    path = Path(filename)
+    norm_title = _collapse(_nfc(raw_title)).casefold()
+    if path.suffix and norm_title == _collapse(_nfc(path.name)).casefold():
+        return True
+    if _strip_junk(raw_title) != _nfc(raw_title):
+        return True
+    if _TRAILING_YEAR_PAREN_RE.search(_strip_junk(raw_title)):
+        return True
+    if any(author.get("sort_name") for author in parsed_authors):
+        return True
+    return False
+
+
 def clean_metadata(metadata: EpubMetadata, filename: str | None = None) -> EpubMetadata:
     """Clean extracted metadata in-place-safe fashion, with filename fallback."""
     cleaned_authors = [
@@ -241,18 +272,36 @@ def clean_metadata(metadata: EpubMetadata, filename: str | None = None) -> EpubM
     cleaned_sort_title = clean_title(metadata.sort_title)
 
     fell_back = False
-    if filename and (
-        cleaned_title is None or _equals_filename_stem(metadata.title, filename)
-    ):
-        parsed_title, parsed_authors = parse_filename(filename)
-        raw_stem = _collapse(_nfc(Path(filename).stem))
-        pattern_or_cleaned = bool(parsed_authors) or (
-            parsed_title is not None and parsed_title != raw_stem
-        )
-        if parsed_title and (cleaned_title is not None or pattern_or_cleaned):
-            fell_back = True
-            cleaned_title = parsed_title
-            if not cleaned_authors and parsed_authors:
+    if filename:
+        if cleaned_title is None:
+            parsed_title, parsed_authors = parse_filename(filename)
+            if (
+                cleaned_authors
+                and parsed_authors
+                and not _author_matches_existing(parsed_authors, cleaned_authors)
+            ):
+                fallback = clean_title(Path(filename).stem)
+                if fallback:
+                    fell_back = True
+                    cleaned_title = fallback
+            elif parsed_title:
+                fell_back = True
+                cleaned_title = parsed_title
+                if not cleaned_authors and parsed_authors:
+                    cleaned_authors = parsed_authors
+        elif (
+            not cleaned_authors
+            and metadata.title
+            and _equals_filename_stem(metadata.title, filename)
+        ):
+            parsed_title, parsed_authors = parse_filename(filename)
+            if (
+                parsed_title
+                and parsed_authors
+                and _is_raw_filename_title(metadata.title, filename, parsed_authors)
+            ):
+                fell_back = True
+                cleaned_title = parsed_title
                 cleaned_authors = parsed_authors
     if fell_back and (
         cleaned_sort_title is None

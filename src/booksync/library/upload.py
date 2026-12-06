@@ -1,7 +1,10 @@
+import errno
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 from uuid import UUID
 from zipfile import is_zipfile
 
@@ -187,14 +190,99 @@ async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResu
     return UploadResult(handler.filename, sha256, handler.fields)
 
 
-def detect_book_format(path: Path) -> Literal["epub", "kindle"] | None:
+class UnsafePathError(ValueError):
+    """Raised when a local import path is a symlink, non-regular, or escapes root."""
+
+
+def open_regular_file_nofollow(
+    source_path: Path, *, root: Path | None = None
+) -> BinaryIO:
+    """Open a regular file without following symlinks, enforcing `root` containment.
+
+    When `root` is given, every component under `root` is opened via `dir_fd`
+    with `O_NOFOLLOW` so symlinks or path traversal cannot escape `root`,
+    even under concurrent filesystem changes.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    file_flags = os.O_RDONLY | nofollow | nonblock
+
+    if root is not None:
+        root_resolved = root.resolve()
+        try:
+            rel = source_path.relative_to(root)
+        except ValueError:
+            try:
+                rel = source_path.relative_to(root_resolved)
+            except ValueError as exc:
+                raise UnsafePathError("resolves outside import root") from exc
+        parts = rel.parts
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            raise UnsafePathError("resolves outside import root")
+        cur_fd = os.open(root_resolved, os.O_RDONLY | o_directory)
+        try:
+            for part in parts[:-1]:
+                try:
+                    next_fd = os.open(
+                        part,
+                        os.O_RDONLY | o_directory | nofollow,
+                        dir_fd=cur_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise UnsafePathError("symlink") from exc
+                    if exc.errno == errno.ENOTDIR:
+                        try:
+                            if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
+                                raise UnsafePathError("symlink") from exc
+                        except OSError:
+                            pass
+                    raise
+                os.close(cur_fd)
+                cur_fd = next_fd
+            try:
+                file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise UnsafePathError("symlink") from exc
+                raise
+        finally:
+            os.close(cur_fd)
+    else:
+        try:
+            file_fd = os.open(source_path, file_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UnsafePathError("symlink") from exc
+            raise
+
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafePathError("not a regular file")
+    except Exception:
+        os.close(file_fd)
+        raise
+    return os.fdopen(file_fd, "rb")
+
+
+def detect_book_format(
+    path: Path, *, root: Path | None = None
+) -> Literal["epub", "kindle"] | None:
     """Detect EPUB or Kindle bytes by magic header, matching the upload path."""
-    with path.open("rb") as source:
+    source = (
+        open_regular_file_nofollow(path, root=root)
+        if root is not None
+        else path.open("rb")
+    )
+    with source:
         source.seek(60)
         if source.read(8) == b"BOOKMOBI":
             return "kindle"
-    if is_zipfile(path):
-        return "epub"
+        source.seek(0)
+        if is_zipfile(source):
+            return "epub"
     return None
 
 
@@ -204,6 +292,7 @@ def import_local_file(
     *,
     source_path: Path,
     filename: str | None = None,
+    root: Path | None = None,
     device_id: UUID,
     user_id: UUID,
     converter: Converter | None = None,
@@ -212,7 +301,7 @@ def import_local_file(
     """Stream a local file through the exact same ingest path as HTTP uploads."""
     safe_name = safe_filename(filename if filename is not None else source_path.name)
     with IncomingBlob(store.data_dir, max_upload_bytes) as incoming:
-        with source_path.open("rb") as source:
+        with open_regular_file_nofollow(source_path, root=root) as source:
             while chunk := source.read(CHUNK_SIZE):
                 incoming.write(chunk)
         sha256 = incoming.finish()

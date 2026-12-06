@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import struct
 import sys
 from collections.abc import Sequence
@@ -25,7 +26,12 @@ from booksync.epub.safezip import ZIP_ERRORS, SafeZip
 from booksync.epub.validate import validate_epub
 from booksync.errors import ApiError
 from booksync.library.cleanup import clean_metadata, clean_title, dedupe_key
-from booksync.library.upload import detect_book_format, import_local_file
+from booksync.library.upload import (
+    UnsafePathError,
+    detect_book_format,
+    import_local_file,
+    open_regular_file_nofollow,
+)
 from booksync.models import Book, BookFile
 from booksync.storage import CHUNK_SIZE, BlobStore
 
@@ -102,7 +108,7 @@ class BulkImportSummary:
     outcomes: list[FileOutcome] = field(default_factory=list)
 
 
-def extract_mobi_metadata(path: Path) -> EpubMetadata:
+def extract_mobi_metadata(path: Path, *, root: Path | None = None) -> EpubMetadata:
     """Best-effort bounded PalmDB/MOBI/EXTH metadata reader for pre-scan grouping.
 
     Never executes external tools or decompresses book content. Any malformed or
@@ -111,10 +117,10 @@ def extract_mobi_metadata(path: Path) -> EpubMetadata:
     """
     result = EpubMetadata()
     try:
-        file_size = path.stat().st_size
-        if file_size < 86:
-            return result
-        with path.open("rb") as source:
+        with open_regular_file_nofollow(path, root=root) as source:
+            file_size = os.fstat(source.fileno()).st_size
+            if file_size < 86:
+                return result
             header = source.read(78)
             if len(header) < 78 or header[60:68] != b"BOOKMOBI":
                 return result
@@ -306,9 +312,9 @@ def plan_dedupe(
     return DedupePlan(to_import=to_import, duplicates=duplicates, groups=groups)
 
 
-def _hash_file(path: Path) -> str:
+def _hash_file(path: Path, *, root: Path | None = None) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as source:
+    with open_regular_file_nofollow(path, root=root) as source:
         while chunk := source.read(CHUNK_SIZE):
             digest.update(chunk)
     return digest.hexdigest()
@@ -325,15 +331,42 @@ def _is_epub_mimetype(path: Path) -> bool:
         return False
 
 
-def _walk_files(root: Path) -> list[Path]:
-    files: list[Path] = []
+def _path_escape_reason(path: Path, root_resolved: Path) -> str | None:
+    """Return a skip reason if `path` is a symlink or escapes `root_resolved`."""
+    try:
+        if path.is_symlink():
+            return "symlink"
+        resolved = path.resolve()
+    except OSError:
+        return "resolves outside import root"
+    if not resolved.is_relative_to(root_resolved):
+        return "resolves outside import root"
+    return None
+
+
+def _walk_entries(root: Path, root_resolved: Path) -> list[tuple[Path, str | None]]:
+    """Walk `root` without following symlinks, returning `(path, skip_reason)` pairs."""
+    entries: list[tuple[Path, str | None]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
         filenames.sort()
         base = Path(dirpath)
+        kept_dirs: list[str] = []
+        dir_items: list[tuple[str, Path, str | None]] = []
+        for dname in dirnames:
+            dpath = base / dname
+            reason = _path_escape_reason(dpath, root_resolved)
+            if reason is not None:
+                dir_items.append((dname, dpath, reason))
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
         for name in filenames:
-            files.append(base / name)
-    return files
+            dir_items.append((name, base / name, None))
+        dir_items.sort(key=lambda item: item[0])
+        for _name, path, skip_reason in dir_items:
+            entries.append((path, skip_reason))
+    return entries
 
 
 def _load_existing_library(
@@ -549,20 +582,34 @@ def bulk_import(
     store = BlobStore(settings.data_dir)
     active_converter = converter if converter is not None else SocketConverter(settings)
 
-    files = _walk_files(directory)
+    root_resolved = directory.resolve()
+    entries = _walk_entries(directory, root_resolved)
     candidates: list[Candidate] = []
     pre_outcomes: dict[str, FileOutcome] = {}
 
-    for path in files:
+    for path, walk_skip_reason in entries:
         rel_path = path.relative_to(directory).as_posix()
+        if walk_skip_reason is not None:
+            pre_outcomes[rel_path] = FileOutcome(
+                rel_path=rel_path, status="skipped", reason=walk_skip_reason
+            )
+            continue
+        book_format: Literal["epub", "kindle"] | None = None
         try:
-            if not path.is_file():
+            escape_reason = _path_escape_reason(path, root_resolved)
+            if escape_reason is not None:
+                pre_outcomes[rel_path] = FileOutcome(
+                    rel_path=rel_path, status="skipped", reason=escape_reason
+                )
+                continue
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode):
                 pre_outcomes[rel_path] = FileOutcome(
                     rel_path=rel_path, status="skipped", reason="not a regular file"
                 )
                 continue
-            size = path.stat().st_size
-            book_format = detect_book_format(path)
+            size = st.st_size
+            book_format = detect_book_format(path, root=directory)
             if book_format is None:
                 pre_outcomes[rel_path] = FileOutcome(
                     rel_path=rel_path, status="skipped", reason="unsupported format"
@@ -589,21 +636,37 @@ def bulk_import(
                 validate_epub(path, path.name)
                 meta = clean_metadata(extract_metadata(path), filename=path.name)
             else:
-                meta = clean_metadata(extract_mobi_metadata(path), filename=path.name)
-            sha256 = _hash_file(path)
-        except ApiError as error:
+                meta = clean_metadata(
+                    extract_mobi_metadata(path, root=directory), filename=path.name
+                )
+            sha256 = _hash_file(path, root=directory)
+            has_isbn = any(ident.get("scheme") == "isbn" for ident in meta.identifiers)
+            key = dedupe_key(meta.title or clean_title(path.stem), meta.authors)
+        except UnsafePathError as error:
             pre_outcomes[rel_path] = FileOutcome(
-                rel_path=rel_path, status="failed", reason=error.detail
+                rel_path=rel_path,
+                status="skipped",
+                reason=str(error) or "symlink",
             )
             continue
-        except (OSError, ValueError) as error:
+        except ApiError as error:
             pre_outcomes[rel_path] = FileOutcome(
-                rel_path=rel_path, status="failed", reason=str(error) or "unreadable"
+                rel_path=rel_path,
+                status="failed",
+                reason=error.detail,
+                format=book_format,
+            )
+            continue
+        except Exception as error:
+            logger.warning("Scan failed for %s: %s", rel_path, error)
+            pre_outcomes[rel_path] = FileOutcome(
+                rel_path=rel_path,
+                status="failed",
+                reason=str(error) or type(error).__name__,
+                format=book_format,
             )
             continue
 
-        has_isbn = any(ident.get("scheme") == "isbn" for ident in meta.identifiers)
-        key = dedupe_key(meta.title or clean_title(path.stem), meta.authors)
         candidates.append(
             Candidate(
                 path=path,
@@ -631,8 +694,8 @@ def bulk_import(
     seen_sha256s = set(existing_sha256s)
     seen_keys = set(existing_keys)
 
-    total = len(files)
-    for index, path in enumerate(files, start=1):
+    total = len(entries)
+    for index, (path, _walk_skip_reason) in enumerate(entries, start=1):
         rel_path = path.relative_to(directory).as_posix()
         if rel_path in pre_outcomes:
             outcome = pre_outcomes[rel_path]
@@ -693,11 +756,20 @@ def bulk_import(
                             store,
                             source_path=candidate.path,
                             filename=candidate.path.name,
+                            root=directory,
                             device_id=CLI_IMPORT_DEVICE_ID,
                             user_id=user_id,
                             converter=active_converter,
                             max_upload_bytes=max_upload_bytes,
                         )
+                except UnsafePathError as error:
+                    outcome = FileOutcome(
+                        rel_path=rel_path,
+                        status="skipped",
+                        reason=str(error) or "symlink",
+                        format=candidate.format,
+                    )
+                    summary.skipped += 1
                 except ApiError as error:
                     outcome = FileOutcome(
                         rel_path=rel_path,

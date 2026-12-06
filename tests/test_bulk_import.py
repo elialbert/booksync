@@ -6,7 +6,8 @@ import json
 import struct
 from decimal import Decimal
 from pathlib import Path
-from zipfile import ZipFile
+from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 import pytest
 from epub_builders import OPF_PATH, opf
@@ -31,7 +32,9 @@ from booksync.library.cleanup import (
     dedupe_key,
     parse_filename,
 )
+from booksync.library.upload import UnsafePathError, import_local_file
 from booksync.models import Book, BookFile, SyncState
+from booksync.storage import BlobStore
 
 KINDLE_MINIMAL = bytes(60) + b"BOOKMOBI" + b"synthetic minimal kindle bytes"
 
@@ -238,6 +241,72 @@ def test_clean_metadata_fallback_and_preserves_series() -> None:
     # Does not invent a series when absent.
     assert cleaned2.series is None
     assert cleaned2.series_index is None
+
+
+def test_clean_metadata_preserves_valid_titles_and_plain_stem_fallback() -> None:
+    # Real metadata matching its filename must never be truncated.
+    stand_by_me = clean_metadata(
+        EpubMetadata(title="Stand by Me", authors=[{"name": "Stephen King"}]),
+        filename="Stand by Me.epub",
+    )
+    assert stand_by_me.title == "Stand by Me"
+    assert stand_by_me.authors == [{"name": "Stephen King"}]
+
+    # Even without an author, a clean title without raw-filename cues stays intact.
+    stand_by_me_no_author = clean_metadata(
+        EpubMetadata(title="Stand by Me", authors=[]),
+        filename="Stand by Me.epub",
+    )
+    assert stand_by_me_no_author.title == "Stand by Me"
+    assert stand_by_me_no_author.authors == []
+
+    title_subtitle_with_author = clean_metadata(
+        EpubMetadata(title="Title - Subtitle", authors=[{"name": "Ada Writer"}]),
+        filename="Title - Subtitle.epub",
+    )
+    assert title_subtitle_with_author.title == "Title - Subtitle"
+    assert title_subtitle_with_author.authors == [{"name": "Ada Writer"}]
+
+    title_subtitle_no_author = clean_metadata(
+        EpubMetadata(title="Title - Subtitle", authors=[]),
+        filename="Title - Subtitle.epub",
+    )
+    assert title_subtitle_no_author.title == "Title - Subtitle"
+    assert title_subtitle_no_author.authors == []
+
+    # Missing title with an extracted author preserves the full stem if filename
+    # parsing yields a conflicting author, and uses parsed title when it matches.
+    missing_title_conflict = clean_metadata(
+        EpubMetadata(title=None, authors=[{"name": "Stephen King"}]),
+        filename="Stand by Me.epub",
+    )
+    assert missing_title_conflict.title == "Stand by Me"
+    assert missing_title_conflict.authors == [{"name": "Stephen King"}]
+
+    missing_title_matching_author = clean_metadata(
+        EpubMetadata(title=None, authors=[{"name": "Stephen King"}]),
+        filename="Stephen King - Stand by Me.epub",
+    )
+    assert missing_title_matching_author.title == "Stand by Me"
+    assert missing_title_matching_author.authors == [{"name": "Stephen King"}]
+
+    # Missing title with a plain filename falls back to the cleaned stem ("My Book",
+    # not None / "My Book.epub") so storage matches the scan dedupe key.
+    plain_missing = clean_metadata(
+        EpubMetadata(title=None, authors=[]),
+        filename="My Book.epub",
+    )
+    assert plain_missing.title == "My Book"
+    assert plain_missing.authors == []
+
+    # Raw filename title that literally includes the extension still parses when no
+    # author is present.
+    raw_ext_title = clean_metadata(
+        EpubMetadata(title="Stephen King - Stand by Me.epub", authors=[]),
+        filename="Stephen King - Stand by Me.epub",
+    )
+    assert raw_ext_title.title == "Stand by Me"
+    assert raw_ext_title.authors == [{"name": "Stephen King"}]
 
 
 def test_dedupe_key_matches_real_world_duplicate_pairs() -> None:
@@ -665,3 +734,374 @@ def test_cli_bulk_import_errors(
 
     assert main(["books", "import", str(tmp_path), "--user", "nobody"]) == 1
     assert "User not found" in capsys.readouterr().err
+
+
+def test_http_upload_preserves_valid_titles_matching_filename(
+    client, library_users, epub_factory
+) -> None:
+    user = library_users[0]
+    stand_by_me = epub_factory(
+        overrides={
+            OPF_PATH: opf(
+                "<dc:title>Stand by Me</dc:title><dc:creator>Stephen King</dc:creator>"
+            )
+        }
+    )
+    r1 = client.post(
+        "/v1/books",
+        headers=user.headers,
+        files={"file": ("Stand by Me.epub", stand_by_me, "application/epub+zip")},
+    )
+    assert r1.status_code == 201, r1.text
+    assert r1.json()["book"]["title"] == "Stand by Me"
+    assert r1.json()["book"]["authors"] == [{"name": "Stephen King"}]
+
+    subtitle_with_author = epub_factory(
+        overrides={
+            OPF_PATH: opf(
+                "<dc:title>Title - Subtitle</dc:title>"
+                "<dc:creator>Ada Writer</dc:creator>"
+            )
+        }
+    )
+    r2 = client.post(
+        "/v1/books",
+        headers=user.headers,
+        files={
+            "file": (
+                "Title - Subtitle.epub",
+                subtitle_with_author,
+                "application/epub+zip",
+            )
+        },
+    )
+    assert r2.status_code == 201, r2.text
+    assert r2.json()["book"]["title"] == "Title - Subtitle"
+    assert r2.json()["book"]["authors"] == [{"name": "Ada Writer"}]
+
+    subtitle_no_author = epub_factory("Title - Subtitle")
+    r3 = client.post(
+        "/v1/books",
+        headers=user.headers,
+        files={
+            "file": (
+                "Title - Subtitle.epub",
+                subtitle_no_author,
+                "application/epub+zip",
+            )
+        },
+    )
+    assert r3.status_code == 201, r3.text
+    assert r3.json()["book"]["title"] == "Title - Subtitle"
+    assert r3.json()["book"]["authors"] == []
+
+
+def test_missing_title_fallback_dedupes_against_library(
+    client,
+    db_engine: Engine,
+    library_users,
+    epub_factory,
+    cli_env: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    user = library_users[0]
+    with Session(db_engine) as session:
+        from booksync.models import User
+
+        username = session.get(User, user.user_id).username
+
+    # First copy uploaded via HTTP without an embedded <dc:title>.
+    first_copy = epub_factory(
+        None,
+        overrides={
+            "OEBPS/chapter.xhtml": (
+                b'<html xmlns="http://www.w3.org/1999/xhtml">'
+                b"<body><p>First copy bytes.</p></body></html>"
+            )
+        },
+    )
+    upload = client.post(
+        "/v1/books",
+        headers=user.headers,
+        files={"file": ("My Book.epub", first_copy, "application/epub+zip")},
+    )
+    assert upload.status_code == 201, upload.text
+    book = upload.json()["book"]
+    assert book["title"] == "My Book"
+    assert book["sort_title"] == "My Book"
+
+    # Different-byte copy of the same titleless book in a bulk import directory
+    # must match the stored library key and be reported as a duplicate.
+    import_dir = tmp_path / "books"
+    import_dir.mkdir()
+    second_copy = epub_factory(
+        None,
+        overrides={
+            "OEBPS/chapter.xhtml": (
+                b'<html xmlns="http://www.w3.org/1999/xhtml">'
+                b"<body><p>Different copy bytes.</p></body></html>"
+            )
+        },
+    )
+    assert first_copy != second_copy
+    (import_dir / "My Book.epub").write_bytes(second_copy)
+
+    report = tmp_path / "dedupe-report.json"
+    code = main(
+        [
+            "books",
+            "import",
+            str(import_dir),
+            "--user",
+            username,
+            "--report",
+            str(report),
+        ]
+    )
+    capsys.readouterr()
+    assert code == 0
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["summary"]["imported"] == 0
+    assert data["summary"]["duplicate"] == 1
+    assert data["files"][0]["status"] == "duplicate"
+    assert data["files"][0]["reason"] == "already in library"
+    with Session(db_engine) as session:
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(Book)
+                .where(Book.tenant_id == user.tenant_id)
+            )
+            == 1
+        )
+
+
+def test_bulk_import_skips_symlinks_and_outside_paths(
+    db_engine: Engine,
+    epub_factory,
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with Session(db_engine) as session:
+        user = create_user(session, "eli@example.com", "password")
+        session.commit()
+        user_id = user.id
+        tenant_id = user.tenant_id
+
+    outside_dir = tmp_path / "outside"
+    outside_sub = outside_dir / "sub"
+    outside_sub.mkdir(parents=True)
+    secret_epub = outside_dir / "secret.epub"
+    secret_epub.write_bytes(epub_factory("External Secret"))
+    (outside_sub / "hidden.epub").write_bytes(epub_factory("Hidden Outside"))
+
+    import_dir = tmp_path / "import_root"
+    import_dir.mkdir()
+    valid_epub = import_dir / "valid.epub"
+    valid_epub.write_bytes(epub_factory("Valid Inside"))
+
+    # File symlinks (external, internal, broken) and a directory symlink.
+    (import_dir / "escape.epub").symlink_to(secret_epub)
+    (import_dir / "internal-link.epub").symlink_to(valid_epub)
+    (import_dir / "broken.epub").symlink_to(outside_dir / "missing.epub")
+    (import_dir / "escape-dir").symlink_to(outside_dir)
+
+    report = tmp_path / "symlink-report.json"
+    code = main(
+        [
+            "books",
+            "import",
+            str(import_dir),
+            "--user",
+            "eli@example.com",
+            "--report",
+            str(report),
+        ]
+    )
+    capsys.readouterr()
+    assert code == 0
+
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["summary"] == {
+        "total": 5,
+        "imported": 1,
+        "converted": 0,
+        "duplicate": 0,
+        "skipped": 4,
+        "failed": 0,
+    }
+    by_path = {entry["path"]: entry for entry in data["files"]}
+    assert by_path["valid.epub"]["status"] == "imported"
+    for link_name in ("escape.epub", "internal-link.epub", "broken.epub", "escape-dir"):
+        assert by_path[link_name]["status"] == "skipped"
+        assert by_path[link_name]["reason"] == "symlink"
+
+    with Session(db_engine) as session:
+        titles = session.scalars(
+            select(Book.title).where(Book.tenant_id == tenant_id)
+        ).all()
+        assert titles == ["Valid Inside"]
+
+    # Direct open/ingest protection rejects symlinks and paths outside root.
+    store = BlobStore(cli_env)
+    with Session(db_engine) as session:
+        with pytest.raises(UnsafePathError):
+            import_local_file(
+                session,
+                store,
+                source_path=import_dir / "escape.epub",
+                device_id=uuid4(),
+                user_id=user_id,
+            )
+        with pytest.raises(UnsafePathError):
+            import_local_file(
+                session,
+                store,
+                source_path=import_dir / "escape-dir" / "secret.epub",
+                root=import_dir,
+                device_id=uuid4(),
+                user_id=user_id,
+            )
+        with pytest.raises(UnsafePathError):
+            import_local_file(
+                session,
+                store,
+                source_path=import_dir / ".." / "outside" / "secret.epub",
+                root=import_dir,
+                device_id=uuid4(),
+                user_id=user_id,
+            )
+
+    # TOCTOU: swapping a scanned file for a symlink before ingest is still blocked
+    # and reported as skipped without importing the external file.
+    swap_dir = tmp_path / "toctou_root"
+    swap_dir.mkdir()
+    victim = swap_dir / "swapped.epub"
+    victim.write_bytes(epub_factory("Swapped Candidate"))
+    survivor = swap_dir / "survivor.epub"
+    survivor.write_bytes(epub_factory("Survivor Book"))
+
+    real_import_local_file = bulk_import_module.import_local_file
+
+    def _swap_before_open(*args, **kwargs):
+        if kwargs.get("source_path") == victim and not victim.is_symlink():
+            victim.unlink()
+            victim.symlink_to(secret_epub)
+        return real_import_local_file(*args, **kwargs)
+
+    monkeypatch.setattr(bulk_import_module, "import_local_file", _swap_before_open)
+    toctou_report = tmp_path / "toctou-report.json"
+    toctou_code = main(
+        [
+            "books",
+            "import",
+            str(swap_dir),
+            "--user",
+            "eli@example.com",
+            "--report",
+            str(toctou_report),
+        ]
+    )
+    capsys.readouterr()
+    assert toctou_code == 0
+    toctou_data = json.loads(toctou_report.read_text(encoding="utf-8"))
+    toctou_by_path = {entry["path"]: entry for entry in toctou_data["files"]}
+    assert toctou_by_path["swapped.epub"]["status"] == "skipped"
+    assert toctou_by_path["swapped.epub"]["reason"] == "symlink"
+    assert toctou_by_path["survivor.epub"]["status"] == "imported"
+    with Session(db_engine) as session:
+        titles = set(
+            session.scalars(select(Book.title).where(Book.tenant_id == tenant_id)).all()
+        )
+        assert titles == {"Valid Inside", "Survivor Book"}
+
+
+def test_bulk_import_per_file_errors_never_abort_batch(
+    db_engine: Engine,
+    epub_factory,
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with Session(db_engine) as session:
+        user = create_user(session, "eli@example.com", "password")
+        session.commit()
+        tenant_id = user.tenant_id
+
+    import_dir = tmp_path / "batch"
+    import_dir.mkdir()
+
+    # 1. OPF with an unknown XML encoding raises LookupError inside validate_epub().
+    bad_encoding_opf = (
+        b'<?xml version="1.0" encoding="not-a-real-encoding"?>'
+        b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        b"<dc:title>Broken</dc:title></metadata></package>"
+    )
+    (import_dir / "bad-encoding.epub").write_bytes(
+        epub_factory(overrides={OPF_PATH: bad_encoding_opf})
+    )
+    # 2. A file that triggers BadZipFile during scan.
+    bad_zip_trigger = import_dir / "bad-zip.epub"
+    bad_zip_trigger.write_bytes(epub_factory("Will Raise BadZipFile"))
+    # 3. A file that passes scan but raises an unexpected error during import.
+    import_crash_trigger = import_dir / "import-crash.epub"
+    import_crash_trigger.write_bytes(epub_factory("Will Fail On Import"))
+    # 4. A valid EPUB that must still be imported.
+    (import_dir / "good.epub").write_bytes(epub_factory("Good Book"))
+
+    real_validate = bulk_import_module.validate_epub
+
+    def _validate_with_zip_error(path: Path, filename: str) -> str:
+        if path == bad_zip_trigger:
+            raise BadZipFile("corrupt zip header")
+        return real_validate(path, filename)
+
+    real_import_local = bulk_import_module.import_local_file
+
+    def _import_with_crash(*args, **kwargs):
+        if kwargs.get("source_path") == import_crash_trigger:
+            raise RuntimeError("unexpected import failure")
+        return real_import_local(*args, **kwargs)
+
+    monkeypatch.setattr(bulk_import_module, "validate_epub", _validate_with_zip_error)
+    monkeypatch.setattr(bulk_import_module, "import_local_file", _import_with_crash)
+
+    report = tmp_path / "errors-report.json"
+    code = main(
+        [
+            "books",
+            "import",
+            str(import_dir),
+            "--user",
+            "eli@example.com",
+            "--report",
+            str(report),
+        ]
+    )
+    capsys.readouterr()
+    assert code == 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["summary"] == {
+        "total": 4,
+        "imported": 1,
+        "converted": 0,
+        "duplicate": 0,
+        "skipped": 0,
+        "failed": 3,
+    }
+    failures = {item["path"]: item["reason"] for item in data["failures"]}
+    assert "bad-encoding.epub" in failures
+    assert "not-a-real-encoding" in failures["bad-encoding.epub"]
+    assert failures["bad-zip.epub"] == "corrupt zip header"
+    assert failures["import-crash.epub"] == "unexpected import failure"
+
+    with Session(db_engine) as session:
+        titles = session.scalars(
+            select(Book.title).where(Book.tenant_id == tenant_id)
+        ).all()
+        assert titles == ["Good Book"]
