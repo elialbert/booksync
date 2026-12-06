@@ -4,6 +4,7 @@ The app never executes a parser or trusts a pathname returned by the worker.
 Only a bounded copy from an opened regular-file fd crosses into private storage.
 """
 
+import ctypes
 import fcntl
 import json
 import logging
@@ -553,6 +554,22 @@ class _ConversionHandler(socketserver.BaseRequestHandler):
             logger.warning("Converter client disconnected")
 
 
+_PR_SET_DUMPABLE = 4
+
+
+def _make_undumpable() -> None:
+    """Stop same-uid parsers from ptracing the worker or writing /proc/1/mem.
+
+    The flag is per process and execve resets it, so parsers stay dumpable
+    (the sweep still sees them) while the worker does not.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
 def serve(settings: Settings) -> None:
+    _make_undumpable()
     with ConversionServer(settings) as server:
         server.serve_forever()

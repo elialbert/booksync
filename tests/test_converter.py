@@ -950,3 +950,22 @@ def test_spool_without_a_socket_keeps_unrelated_files(worker, tmp_path):
     with pytest.raises(converter.ConverterUnavailable):
         convert_with(SocketConverter(worker), tmp_path, b"input")
     assert unrelated.read_text() == "keep"
+
+
+def _undumpable_child(q) -> None:
+    import ctypes
+
+    converter._make_undumpable()
+    q.put(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))  # PR_GET_DUMPABLE
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="prctl is Linux-only")
+def test_make_undumpable_clears_dumpable_flag() -> None:
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("fork")
+    q = ctx.Queue()
+    proc = ctx.Process(target=_undumpable_child, args=(q,))
+    proc.start()
+    assert q.get(timeout=10) == 0
+    proc.join(timeout=10)
