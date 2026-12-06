@@ -100,8 +100,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     sync_actions = sync.add_subparsers(dest="action", required=True)
     sync_actions.add_parser("prune")
     sync_actions.add_parser("reset-epoch")
+    commands.add_parser("converter-serve", help="Run the isolated Calibre worker")
     args = parser.parse_args(argv)
     settings = Settings()
+    if args.command == "converter-serve":
+        from booksync.converter import serve
+
+        serve(settings)
+        return 0
     engine = create_db_engine(settings)
     if args.command == "books":
         try:

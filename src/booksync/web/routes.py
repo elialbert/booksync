@@ -322,6 +322,8 @@ async def upload(request: Request, ws: Web, session: Db) -> Response:
             filename=upload_result.filename,
             device_id=device_id,
             user_id=user_id,
+            converter=request.app.state.converter,
+            max_upload_bytes=settings.max_upload_mb * 1024**2,
         )
     return redirect(f"/books/{book['id']}", "duplicate" if deduplicated else "uploaded")
 

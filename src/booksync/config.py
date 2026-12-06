@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://booksync:booksync@localhost:5432/booksync"
     data_dir: Path = Path("data")
     max_upload_mb: int = Field(default=200, gt=0)
+    convert_timeout_s: int = Field(default=120, gt=0)
+    convert_concurrency: int = Field(default=1, gt=0)
+    convert_spool_dir: Path = Path("/var/lib/shpindex/convert")
     push_max_ops: int = Field(default=500, gt=0)
     pull_max_limit: int = Field(default=1000, gt=0)
     upload_chunk_size: int = Field(default=8388608, gt=0)

@@ -153,12 +153,13 @@ and all its tokens; its history (positions, authored annotations) remains.
 | **Tenant** | The owner of one library: either a solo user (a tenant of one) or a multi-user **team**. Libraries are fully isolated across tenants; a tenant can never learn another tenant's books exist. |
 | **Library** | One tenant's collection of books. Books, their files, covers, metadata (including `tags` and `removed`) and full-text search are scoped to that tenant and shared only among its members. Positions (with `device_positions` and position offers), book states (`favorite`), annotations and reading sessions are per user; on a team, annotations and current positions are readable by teammates by default (§7.4, §11). |
 | **Book** | A *logical* book in one tenant's library: a tenant-scoped entry with metadata, tags and files, shared by members of that tenant, on which each member has their own position, book state and annotations. Server-assigned UUID `book_id`. |
-| **Book file** | A rendition of a book: `(tenant_id, book_id, role, blob)`, constrained so the file and its book belong to the same tenant. v1 has exactly one role, `epub` (the bytes clients read). Future roles: `original` (e.g. MOBI before server-side conversion), alternative EPUB editions. |
+| **Book file** | A rendition of a book: `(tenant_id, book_id, role, blob)`, constrained so the file and its book belong to the same tenant. Exactly one `epub` row contains the bytes clients read. Converted books also have one or more `original` rows containing uploaded Kindle bytes. Originals are not downloadable (§10.3). |
 
 Rules:
 
-- **Dedup is tenant-wide by EPUB sha256.** Uploading bytes the caller's tenant
-  library already has, whichever team member uploaded them, returns the
+- **Dedup is tenant-wide by uploaded sha256, matching either file role.**
+  Uploading bytes the caller's tenant library already has, whichever team
+  member uploaded them, returns the
   existing book (`200`, `"deduplicated": true`); a teammate's upload of the
   same file is the same book. If it was removed, it is un-removed as an
   ordinary `removed=false` write: new `rev` and `field_meta.removed` updated,
@@ -171,15 +172,22 @@ Rules:
   `exists` only when the caller's tenant already has a book with that hash;
   otherwise it starts a normal upload session, just as for an unseen hash
   (§10.2). A tenant can never probe whether another tenant holds a given file.
-- **Different bytes = different book** in v1, even for the same title
-  (Q3, §18).
+- **Different bytes = different book**, except when distinct Kindle originals
+  produce an EPUB already in the tenant. Attach each original to that existing
+  book and return it as deduplicated. Several `original` rows are allowed; there
+  is exactly one `epub` row. Never replace an existing EPUB rendition: locators
+  and annotations refer to its paths. Calibre output is not byte-stable, so an
+  original's hash remains its identity even when a later conversion differs.
+  Both original and converted hashes are looked up inside the `sync_state` lock;
+  conversion happens before taking that lock. Concurrent identical originals
+  therefore converge on one book, with the original EPUB rendition unchanged.
 - Positions and annotations record `file_sha256`, the rendition they were made
   against, so a later rendition change can be detected and re-anchored by text
   quote.
 - Clients refer to books by `book_id`. Push ops may instead give
   `"book": {"sha256": "…"}`; the server resolves it **only in the caller's
-  tenant library**. If that tenant has no such book yet (even if another tenant
-  does), the op returns `retry` with `book_not_found` (upload first). A
+  tenant library**, matching `epub` or `original` hashes. If that tenant has
+  no such book yet (even if another tenant does), the op returns `retry` with `book_not_found` (upload first). A
   `book_id` that doesn't resolve in the caller's tenant returns `gone`
   (indistinguishable from a purged book, so cross-tenant IDs never leak).
 
@@ -215,7 +223,7 @@ revisions are unique and totally ordered across tables, users and tenants.
 | `tokens` | `id uuid PK`, `user_id`, `device_id`, `kind`, `name`, `scopes text[]`, `token_hash bytea UNIQUE`, `prefix`, `created_at`, `last_used_at`, `expires_at`, `revoked_at` | |
 | `blobs` | `sha256 char(64) PK`, `size bigint`, `media_type`, `created_at` | Global content-addressed storage (no `tenant_id`). Path derived: `<data_dir>/blobs/ab/cd/<sha256>`. Blob GC deletes a row and file only when unreferenced by any `book_files.blob_sha256` or `books.cover_sha256` across **all** tenants. |
 | `books` | `id uuid PK`, `tenant_id uuid NOT NULL → tenants`, `rev`, `title`, `sort_title`, `authors jsonb` (list of `{name, sort_name?, role?}`), `language`, `publisher`, `published`, `description`, `series`, `series_index numeric`, `identifiers jsonb`, `tags text[]`, `removed_at`, `cover_sha256 → blobs`, `field_meta jsonb`, `created_at`, `updated_at`, `purged_at` | Metadata initially extracted from the OPF; edits overwrite. `purged_at` set = tombstone. `UNIQUE (tenant_id, id)` (for same-tenant FK from `book_files`). Index `(tenant_id, rev)`. |
-| `book_files` | `id uuid PK`, `tenant_id uuid NOT NULL`, `book_id`, `role`, `blob_sha256 → blobs`, `filename`, `created_at`, `index_state` (`pending`, `ready`, `failed`, `skipped`) | Composite FK `(tenant_id, book_id) → books (tenant_id, id)` enforces that a file and its book belong to the same tenant. `UNIQUE (tenant_id, blob_sha256)` gives tenant-wide dedup. Index `(blob_sha256)` for global GC and indexing reuse. |
+| `book_files` | `id uuid PK`, `tenant_id uuid NOT NULL`, `book_id`, `role`, `blob_sha256 → blobs`, `filename`, `created_at`, `index_state` (`pending`, `ready`, `failed`, `skipped`) | Composite FK `(tenant_id, book_id) → books (tenant_id, id)` enforces that a file and its book belong to the same tenant. `UNIQUE (tenant_id, blob_sha256)` gives tenant-wide dedup across `epub` and `original` roles. One `epub` per book, multiple `original` rows allowed. Index `(blob_sha256)` for global GC and indexing reuse. |
 | `positions` | PK `(user_id, book_id)`, `rev`, `locator jsonb`, `total_progression double`, `file_sha256`, `device_id`, `client_time`, `updated_at`, `deleted_at` | The current position. **Keyed by book, never by locator.** `deleted_at` set = payload-free tombstone (purge or team leave; `locator`, `total_progression`, `file_sha256`, `device_id`, `client_time` nulled). Index `(user_id, rev)`, `(book_id)`. |
 | `device_positions` | PK `(user_id, book_id, device_id)`, `locator jsonb`, `total_progression`, `file_sha256`, `client_time`, `received_at` | Last position each device reported, applied or not. Feeds the caller's "furthest read / other device" UI. Not in any feed and never exposed to teammates. |
 | `book_states` | PK `(user_id, book_id)`, `rev`, `favorite bool`, `field_meta jsonb`, `updated_at`, `deleted_at` | The user's own flags on a book; v1 has only `favorite`. Created on first write; no row = defaults. Never exposed to teammates (Q16, §18). `deleted_at` set = payload-free tombstone (purge or team leave; `favorite` and `field_meta` cleared). Index `(user_id, rev)`. |
@@ -819,15 +827,51 @@ server row. Devices never merge independently, so they cannot disagree.
 
 `POST /v1/books` (scope `write`), `multipart/form-data` with `file` and
 optional `sha256` (hex, verified if given). One encoding only, e.g.
-`curl -F file=@book.epub`. Max `BOOKSYNC_MAX_UPLOAD_MB` (default 200).
+`curl -F file=@book.epub`. Accept EPUB, MOBI, AZW and AZW3, detected by
+bytes rather than filename: `BOOKMOBI` at offset 60 identifies Kindle input;
+EPUB uses the ZIP check and validation below. Max `BOOKSYNC_MAX_UPLOAD_MB`
+(default 200), also applied to converted output.
+
+| Configuration | Default | Meaning |
+| --- | --- | --- |
+| `BOOKSYNC_CONVERT_TIMEOUT_S` | 120 | Converter process deadline in seconds; app socket deadline is this + 15 s. |
+| `BOOKSYNC_CONVERT_CONCURRENCY` | 1 | App-side conversion slots; additional uploads wait at most 1 s, then receive `503 unavailable` with `Retry-After: 1`. The isolated worker always runs one job at a time. |
+| `BOOKSYNC_CONVERT_SPOOL_DIR` | `/var/lib/shpindex/convert` | Shared Unix socket and per-job spool directory. |
+| `BOOKSYNC_CONVERT_SPOOL_MB` | 1024 | Compose tmpfs spool cap in MiB, shared across all jobs. |
+
+Kindle input is converted by Calibre's `ebook-convert` in the isolated,
+networkless Compose converter service over a shared spool and Unix socket.
+The worker must be PID 1 in its own PID namespace with private `/proc` (no
+init wrapper or host PID mode). It serializes jobs and, at startup and before
+replying to each job, repeatedly SIGKILLs and reaps every other process until
+none remain. This includes double-forked descendants that escaped the job's
+process group with `setsid()`. If cleanup fails or takes over 5 s, the worker
+exits, tearing down the namespace before any later job can run.
+The app copies the output through a no-follow regular-file descriptor into
+private scratch under `data_dir`, with the upload byte limit. Only that copy
+is validated, hashed and installed. At least 3× the input size must be free in
+the spool before starting, otherwise `503 unavailable`.
+Neither format, or Calibre missing in the converter, yields
+`422 unsupported_format`. DRM, corrupt Kindle input, timeout, an absent/dead
+converter socket, or unsafe/oversized output yields `422 conversion_failed`;
+`detail` is short (at most about 200 characters of converter diagnostics).
+
+Before conversion, a tenant-scoped lookup of the original hash can bypass
+Calibre for a duplicate, even when the converter is unavailable. A hit is
+rechecked under the `sync_state` lock using the user's current tenant before
+returning `200` (and un-removing the book if needed). If a purge or tenant move
+invalidates the hit, the upload continues through conversion normally.
 
 Server steps: stream to a temp file under `data_dir` while hashing → verify
-the digest if supplied (`422 checksum_mismatch`) → validate EPUB → extract
+the digest if supplied (`422 checksum_mismatch`) → convert Kindle bytes if needed
+→ validate EPUB (including converted output) → extract
 metadata and cover → atomic rename into the global blob store (if the blob
 already exists on disk, discard the temp file) → **one short transaction
 holding the `sync_state` lock** (§7.1): dedup against the **caller's tenant
-library** (`book_files` with `tenant_id = caller.tenant_id`), insert `blobs`
-rows with `ON CONFLICT DO NOTHING`, then either create the book in
+library** (`book_files` with `tenant_id = caller.tenant_id`, first the
+uploaded hash, then the converted EPUB hash), insert `blobs`
+rows with `ON CONFLICT DO NOTHING` (including original bytes and their
+`original` row in this same transaction), then either create the book in
 `caller.tenant_id` (`201`, `"deduplicated": false`) or return the caller's
 tenant's existing one (`200`, `"deduplicated": true`, un-removing it if
 removed, §4) → allocate rev → commit → queue search indexing. If only *another*
@@ -836,7 +880,8 @@ internally while still creating a new `book_id` in `caller.tenant_id` and
 returning `201`, `"deduplicated": false`, so no tenant can learn another
 tenant's books exist. Taking the lock before the dedup check means two members
 of the same tenant uploading the same new file at once get one book, not a
-unique-constraint error, and a concurrent purge cannot interleave.
+unique-constraint error, and a concurrent purge cannot interleave. The response
+`file` always describes the `epub` rendition, including deduplicated responses.
 
 EPUB validation (`422 invalid_epub`), shared by every code path that opens a
 zip (validation, metadata, covers, text extraction):
@@ -858,11 +903,12 @@ zip (validation, metadata, covers, text extraction):
 
 ### 10.2 Resumable upload (the app)
 
-A minimal tus-like protocol, no extra dependency.
+A minimal tus-like protocol, no extra dependency. Accepts the same
+EPUB/MOBI/AZW/AZW3 bytes and conversion errors as §10.1.
 
 | Request | Response |
 | --- | --- |
-| `POST /v1/uploads` `{"sha256": "9f86d0…", "size": 482113, "filename": "lhod.epub"}` | `200 {"status": "exists", "book": {…}}` **only** if the **caller's tenant library** already has a non-purged book with these bytes (if that book is removed, the server first un-removes it as §4 says under the `sync_state` lock: new `rev`, `field_meta.removed` = this device, so `book` carries `removed: false` and the new `rev`). Otherwise returns `201 {"id": "u-…", "offset": 0, "expires_at": "…", "chunk_size": 8388608}`, starting a normal upload session just as for an unseen hash — even if another tenant already holds that blob. |
+| `POST /v1/uploads` `{"sha256": "9f86d0…", "size": 482113, "filename": "lhod.epub"}` | `200 {"status": "exists", "book": {…}}` **only** if the **caller's tenant library** already has a non-purged book with these bytes in either its `epub` or `original` role (if that book is removed, the server first un-removes it as §4 says under the `sync_state` lock: new `rev`, `field_meta.removed` = this device, so `book` carries `removed: false` and the new `rev`). Otherwise returns `201 {"id": "u-…", "offset": 0, "expires_at": "…", "chunk_size": 8388608}`, starting a normal upload session just as for an unseen hash — even if another tenant already holds that blob. |
 | `HEAD /v1/uploads/{id}` | `204`, `Upload-Offset: <n>` |
 | `PATCH /v1/uploads/{id}` with `Upload-Offset: <n>`, `Content-Type: application/offset+octet-stream`, body = next chunk | `204` + new `Upload-Offset`; `409 upload_offset_mismatch` (with current offset) if `n` ≠ stored offset |
 | final `PATCH` (offset reaches `size`) | Server re-hashes the assembled file, then proceeds as 10.1 (scoped to `caller.tenant_id`): `201 {"book": …, "deduplicated": false}` (even if another tenant already held the blob), `200 {"book": …, "deduplicated": true}` if the same bytes reached the caller's tenant library during the upload (un-removed if removed), or `422 checksum_mismatch` (upload discarded) |
@@ -873,6 +919,8 @@ upload id, or a session from a prior tenant after a tenant move, is
 `404 not_found`). Uploads expire after 24 h idle; a job deletes them.
 
 ### 10.3 Download
+
+Only the `epub` rendition is downloadable. Originals have no download endpoint.
 
 `GET /v1/books/{id}/file` (scope `read`; any member of the caller's tenant,
 any non-purged book in `caller.tenant_id`; cross-tenant or purged book IDs

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from booksync.auth.dependencies import tenant_read_snapshot
+from booksync.converter import Converter
 from booksync.errors import ApiError
 from booksync.jobs import expire_uploads
 from booksync.library.books import set_removed
@@ -260,6 +261,8 @@ def _finalize_upload(
     expected_sha256: str,
     filename: str,
     path: Path,
+    converter: Converter,
+    max_upload_bytes: int,
 ) -> tuple[dict, bool]:
     # Confirm upload still exists before hashing/importing.
     exists = session.scalar(
@@ -297,6 +300,8 @@ def _finalize_upload(
             device_id=device_id,
             user_id=user_id,
             upload_id=upload_id,
+            converter=converter,
+            max_upload_bytes=max_upload_bytes,
         )
     except FileNotFoundError as exc:
         session.rollback()
@@ -419,6 +424,8 @@ async def patch_upload(
             expected_sha256=expected_sha256,
             filename=filename,
             path=path,
+            converter=request.app.state.converter,
+            max_upload_bytes=request.app.state.settings.max_upload_mb * 1024**2,
         )
         return book, deduplicated, new_offset
     finally:

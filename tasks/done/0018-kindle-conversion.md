@@ -1,10 +1,10 @@
 ---
 id: 0018
 title: Convert MOBI/AZW/AZW3 to EPUB on upload (shell out to Calibre)
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: none
 spec: §4 (book identity), §5 (book_files), §10.1, §10.2, §10.3 — this task amends them
-branch: unassigned
+branch: task/0018-kindle-conversion
 ---
 
 # 0018 — Kindle-format conversion on upload

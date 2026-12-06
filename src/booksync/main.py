@@ -15,6 +15,7 @@ from booksync import jobs
 from booksync.api import router
 from booksync.auth.rate_limit import LoginRateLimiter
 from booksync.config import Settings
+from booksync.converter import SocketConverter
 from booksync.db import create_db_engine, get_session
 from booksync.errors import install_error_handlers
 from booksync.web import router as web_router
@@ -52,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
     )
     app.state.settings = settings
+    app.state.converter = SocketConverter(settings)
     app.state.login_rate_limiter = LoginRateLimiter()
     install_error_handlers(app)
     app.include_router(router)

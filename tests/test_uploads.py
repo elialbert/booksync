@@ -371,7 +371,7 @@ def test_invalid_epub_discards_upload(client, db_engine, upload_users):
     assert send_chunk(client, user, upload_id, 0, bad_bytes[:mid]).status_code == 204
     final = send_chunk(client, user, upload_id, mid, bad_bytes[mid:])
     assert final.status_code == 422
-    assert final.json()["code"] == "invalid_epub"
+    assert final.json()["code"] == "unsupported_format"
 
     assert counts_and_rev(db_engine) == (0, 0, 0, 0, 0)
     assert not partial.exists()

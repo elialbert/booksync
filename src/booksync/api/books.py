@@ -69,6 +69,8 @@ async def upload_endpoint(
             filename=upload.filename,
             device_id=device_id,
             user_id=user_id,
+            converter=request.app.state.converter,
+            max_upload_bytes=settings.max_upload_mb * 1024**2,
         )
     response.status_code = 200 if deduplicated else 201
     return {"book": book, "deduplicated": deduplicated}
