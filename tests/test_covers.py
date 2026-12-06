@@ -135,7 +135,7 @@ def test_minimal_opf_upload_still_works(client, library_users, epub_factory):
     )
     assert response.status_code == 201
     book = response.json()["book"]
-    assert book["title"] == book["sort_title"] == "f.epub"
+    assert book["title"] == book["sort_title"] == "f"
     assert book["authors"] == book["identifiers"] == []
     assert book["series"] is book["series_index"] is book["cover_url"] is None
 

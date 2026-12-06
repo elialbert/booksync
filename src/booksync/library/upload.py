@@ -1,6 +1,10 @@
+import errno
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO, Literal
 from uuid import UUID
 from zipfile import is_zipfile
 
@@ -186,6 +190,182 @@ async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResu
     return UploadResult(handler.filename, sha256, handler.fields)
 
 
+class UnsafePathError(ValueError):
+    """Raised when a local import path is a symlink, non-regular, or escapes root."""
+
+
+def open_directory_nofollow(path: Path) -> int:
+    """Open `path` as a directory without following a symlink at `path` itself."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    try:
+        return os.open(path, os.O_RDONLY | o_directory | nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafePathError("symlink") from exc
+        if exc.errno == errno.ENOTDIR:
+            try:
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    raise UnsafePathError("symlink") from exc
+            except OSError:
+                pass
+        raise
+
+
+def open_regular_file_nofollow(
+    source_path: Path,
+    *,
+    root: Path | None = None,
+    root_fd: int | None = None,
+) -> BinaryIO:
+    """Open a regular file without following symlinks, enforcing root containment.
+
+    When `root_fd` is given, every component of `source_path` is resolved
+    relative to that already-pinned directory descriptor without re-resolving
+    any root path. When `root` is given without `root_fd`, `root` itself is
+    opened with `O_DIRECTORY | O_NOFOLLOW` and every component under it is
+    opened with `O_NOFOLLOW`. `O_NONBLOCK` prevents FIFOs from hanging before
+    `fstat` rejects non-regular files.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    file_flags = os.O_RDONLY | nofollow | nonblock
+
+    if root_fd is not None or root is not None:
+        if root_fd is not None:
+            if source_path.is_absolute():
+                if root is None:
+                    raise UnsafePathError("resolves outside import root")
+                try:
+                    rel = source_path.relative_to(root)
+                except ValueError as exc:
+                    raise UnsafePathError("resolves outside import root") from exc
+            else:
+                rel = source_path
+        else:
+            assert root is not None
+            try:
+                rel = source_path.relative_to(root)
+            except ValueError as exc:
+                raise UnsafePathError("resolves outside import root") from exc
+
+        parts = rel.parts
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            raise UnsafePathError("resolves outside import root")
+
+        if root_fd is not None:
+            cur_fd = root_fd
+            owns_cur = False
+        else:
+            assert root is not None
+            cur_fd = open_directory_nofollow(root)
+            owns_cur = True
+
+        try:
+            for part in parts[:-1]:
+                try:
+                    next_fd = os.open(
+                        part,
+                        os.O_RDONLY | o_directory | nofollow,
+                        dir_fd=cur_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise UnsafePathError("symlink") from exc
+                    if exc.errno == errno.ENOTDIR:
+                        try:
+                            if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
+                                raise UnsafePathError("symlink") from exc
+                        except OSError:
+                            pass
+                    raise
+                if owns_cur:
+                    os.close(cur_fd)
+                cur_fd = next_fd
+                owns_cur = True
+            try:
+                file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise UnsafePathError("symlink") from exc
+                raise
+        finally:
+            if owns_cur:
+                os.close(cur_fd)
+    else:
+        try:
+            file_fd = os.open(source_path, file_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UnsafePathError("symlink") from exc
+            raise
+
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafePathError("not a regular file")
+    except Exception:
+        os.close(file_fd)
+        raise
+    return os.fdopen(file_fd, "rb")
+
+
+def detect_book_format(
+    path: Path, *, root: Path | None = None, root_fd: int | None = None
+) -> Literal["epub", "kindle"] | None:
+    """Detect EPUB or Kindle bytes by magic header, matching the upload path."""
+    source = (
+        open_regular_file_nofollow(path, root=root, root_fd=root_fd)
+        if root is not None or root_fd is not None
+        else path.open("rb")
+    )
+    with source:
+        source.seek(60)
+        if source.read(8) == b"BOOKMOBI":
+            return "kindle"
+        source.seek(0)
+        if is_zipfile(source):
+            return "epub"
+    return None
+
+
+def import_local_file(
+    session: Session,
+    store: BlobStore,
+    *,
+    source_path: Path,
+    filename: str | None = None,
+    root: Path | None = None,
+    root_fd: int | None = None,
+    device_id: UUID,
+    user_id: UUID,
+    converter: Converter | None = None,
+    max_upload_bytes: int = 200 * 1024**2,
+) -> tuple[dict, bool]:
+    """Stream a local file through the exact same ingest path as HTTP uploads."""
+    safe_name = safe_filename(filename if filename is not None else source_path.name)
+    with IncomingBlob(store.data_dir, max_upload_bytes) as incoming:
+        with open_regular_file_nofollow(
+            source_path, root=root, root_fd=root_fd
+        ) as source:
+            while chunk := source.read(CHUNK_SIZE):
+                incoming.write(chunk)
+        sha256 = incoming.finish()
+        return import_book(
+            session,
+            store,
+            path=incoming.path,
+            size=incoming.size,
+            sha256=sha256,
+            filename=safe_name,
+            device_id=device_id,
+            user_id=user_id,
+            converter=converter,
+            max_upload_bytes=max_upload_bytes,
+        )
+
+
 def import_book(
     session: Session,
     store: BlobStore,
@@ -200,17 +380,15 @@ def import_book(
     converter: Converter | None = None,
     max_upload_bytes: int = 200 * 1024**2,
 ) -> tuple[dict, bool]:
-    with path.open("rb") as source:
-        source.seek(60)
-        kindle = source.read(8) == b"BOOKMOBI"
-    if not kindle:
-        if not is_zipfile(path):
-            raise ApiError(
-                422,
-                "unsupported_format",
-                "Unsupported format",
-                "Expected EPUB or Kindle bytes.",
-            )
+    book_format = detect_book_format(path)
+    if book_format is None:
+        raise ApiError(
+            422,
+            "unsupported_format",
+            "Unsupported format",
+            "Expected EPUB or Kindle bytes.",
+        )
+    if book_format == "epub":
         return _import_epub(
             session,
             store,
@@ -294,7 +472,8 @@ def _import_epub(
     original: tuple[Path, int, str, str] | None = None,
 ) -> tuple[dict, bool]:
     title = validate_epub(path, filename)
-    extracted = extract_and_store(path, store.data_dir)
+    source_filename = original[3] if original is not None else filename
+    extracted = extract_and_store(path, store.data_dir, filename=source_filename)
     lock_sync_state(session)
     # Re-read under the lock: a team move may have committed since auth.
     tenant_id = session.scalar(select(User.tenant_id).where(User.id == user_id))

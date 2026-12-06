@@ -68,6 +68,26 @@ with its spool mounted at `BOOKSYNC_CONVERT_SPOOL_DIR` (default
 `422 conversion_failed`; there is no local conversion fallback. EPUB uploads
 continue to work. `BOOKSYNC_APP_PORT` changes Compose's app host port.
 
+## Bulk import
+
+Import a local folder of DRM-free EPUB/MOBI/AZW/AZW3 books directly from the
+CLI into a user's library:
+
+```sh
+booksync books import /path/to/books --user eli --dry-run --report import-report.md
+booksync books import /path/to/books --user eli --report import-report.json
+```
+
+The importer walks the directory recursively, detects formats by magic bytes
+(skipping non-book files), cleans extracted metadata and author names, and sends
+each book through the same validation, conversion (via the `converter` sidecar),
+and blob-dedupe path as an HTTP upload. Byte-identical files and duplicates with
+the same normalized `(title, first-author surname)` are grouped before import,
+preferring native EPUB over Kindle, then a copy with an ISBN, then the larger
+file. Books already in the user's library are skipped, so re-running the same
+import is idempotent. Bad files are logged in the report without aborting the
+batch. `--report` writes JSON for `.json` paths and Markdown otherwise.
+
 ## Users and login
 
 Create users with the local CLI; there is no user-management HTTP API:
