@@ -8,6 +8,7 @@ from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from booksync.auth.users import create_user
+from booksync.main import create_app
 from booksync.models import Device, Token, User
 from booksync.tenants import create_tenant
 
@@ -119,6 +120,24 @@ def highlight_fields(book: dict) -> dict:
 
 
 # --- login and logout -------------------------------------------------------
+
+
+def test_login_branding_and_favicons_without_database() -> None:
+    with TestClient(create_app()) as browser:
+        response = browser.get("/web/login")
+        assert response.status_code == 200
+        assert "<title>Log in · Shpindex</title>" in response.text
+        assert ">Shpindex</strong>" in response.text
+        assert '<img src="/web/static/shpindex.svg"' in response.text
+        for path, media_type in (
+            ("/web/static/shpindex-small.svg", "image/svg+xml"),
+            ("/web/static/shpindex-32.png", "image/png"),
+        ):
+            assert f'href="{path}"' in response.text
+            asset = browser.get(path)
+            assert asset.status_code == 200
+            assert asset.headers["content-type"].startswith(media_type)
+            assert asset.content
 
 
 def test_login_sets_hardened_cookie_and_logout_revokes(
@@ -683,6 +702,7 @@ def test_team_page_and_share_toggle(
 
 
 def test_static_css_and_no_management_routes(client: TestClient, web: Browser) -> None:
+    assert "<title>Library · Shpindex</title>" in web.get("/web/books").text
     css = web.get("/web/static/style.css")
     assert css.status_code == 200 and "text/css" in css.headers["content-type"]
     for path in ("/web/users", "/web/tenants", "/web/admin"):

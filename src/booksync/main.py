@@ -44,7 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.engine.dispose()
 
     app = FastAPI(
-        title="booksync",
+        title="Shpindex",
         lifespan=lifespan,
         openapi_url="/v1/openapi.json",
         docs_url=None,
@@ -65,7 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redirect_from_root_to_docs=False,
         swagger_js_url="/v1/docs/swagger-ui-bundle.js",
         swagger_css_url="/v1/docs/swagger-ui.css",
-        swagger_favicon_url="/v1/docs/favicon.png",
+        swagger_favicon_url="/web/static/shpindex.svg",
         # Swagger's remote validator must also stay off for self-hosted use.
         swagger_ui_parameters={"validatorUrl": None},
     )

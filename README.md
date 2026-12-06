@@ -1,10 +1,24 @@
-# booksync
+# Shpindex
 
-The self-hosted server for a free, open-source alternative to the Kindle
-ecosystem: book storage, plus sync of reading positions, highlights, notes and
-bookmarks for a native iOS reader. The server currently provides health,
-database readiness, password login and device-token authentication; library
-and sync features will follow.
+<img src="docs/brand/shpindex.svg" alt="Shpindex spindle mark" width="96" height="96">
+
+Shpindex (formerly booksync) is a small self-hosted sync server for ebooks,
+reading positions, highlights, notes and bookmarks. It stores your library,
+provides full-text search, and exposes a web UI and an API for clients and agents.
+
+It belongs with [Shpindle](https://github.com/elialbert/shpindle), Eli's iOS
+reader fork of VReader, built on Readium. Your books and reading state live on
+a server you run, with no vendor account and no telemetry. Reading positions
+can follow you between devices, and a household can share a library. The shared
+spindle mark ties the reader to the server that keeps its library and state.
+**Shpindle's sync client is still planned, not built.** Upstream VReader does
+not provide this kind of self-hosted sync.
+
+**Status:** public, but built for Eli's personal use right now. There are no
+stability promises, and the protocol may change.
+
+The Python package, CLI, environment variables and deployment identifiers still
+use `booksync` internally for compatibility with existing installs and clients.
 
 ## Run with Docker Compose
 

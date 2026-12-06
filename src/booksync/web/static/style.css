@@ -5,6 +5,7 @@ body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); backgr
 header { border-bottom: 1px solid var(--line); padding: .5rem 1rem; display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
 header nav { display: flex; flex-wrap: wrap; gap: 1rem; flex: 1; }
 header form { margin: 0; display: inline; }
+.brand { display: inline-flex; align-items: center; gap: .5rem; }
 main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
 a { color: var(--accent); }
 h1 { font-size: 1.4rem; margin: .5rem 0 1rem; }
