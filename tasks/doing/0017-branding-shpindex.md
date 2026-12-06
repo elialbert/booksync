@@ -1,10 +1,10 @@
 ---
 id: 0017
 title: Rebrand to Shpindex (README, web UI, spindle mark)
-owner:
+owner: codex (coordinator t1b)
 depends-on: none
 spec: none (no protocol change)
-branch:
+branch: task/0017-branding-shpindex
 ---
 
 # 0017 — Rebrand booksync → Shpindex
