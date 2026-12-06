@@ -80,6 +80,7 @@ def test_app_manages_jobs(enabled: bool, monkeypatch: pytest.MonkeyPatch) -> Non
     # This test exercises task lifecycle without opening a database.
     monkeypatch.setattr(jobs, "prune", lambda session, settings: None)
     monkeypatch.setattr(jobs, "expire_uploads", lambda engine, data_dir: 0)
+    monkeypatch.setattr(jobs, "index_pending", lambda session, settings: None)
     ran = threading.Event()
     stopped = threading.Event()
 

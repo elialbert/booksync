@@ -3,6 +3,7 @@
 from booksync.models.annotations import Annotation, BookState
 from booksync.models.auth import Device, SyncState, Token, User
 from booksync.models.library import Blob, Book, BookFile, Upload
+from booksync.models.search import BookText
 from booksync.models.sync import AppliedOp, DevicePosition, Position
 
 __all__ = [
@@ -14,6 +15,7 @@ __all__ = [
     "Blob",
     "Book",
     "BookFile",
+    "BookText",
     "Device",
     "SyncState",
     "Token",

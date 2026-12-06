@@ -39,7 +39,7 @@ class ServerInfo(BaseModel):
                         "pull_max_limit": 1000,
                         "upload_chunk_size": 8388608,
                     },
-                    "features": ["resumable_uploads"],
+                    "features": ["resumable_uploads", "search"],
                 }
             ]
         }
@@ -51,6 +51,7 @@ def server_info(request: Request) -> ServerInfo:
     settings = request.app.state.settings
     return ServerInfo(
         version=version("booksync"),
+        features=["resumable_uploads", "search"],
         limits=ServerLimits(
             max_upload_mb=settings.max_upload_mb,
             push_max_ops=settings.push_max_ops,
