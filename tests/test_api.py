@@ -207,6 +207,7 @@ def test_versioned_openapi_and_docs(client: TestClient) -> None:
     response = client.get("/v1/openapi.json")
     assert response.status_code == 200
     schema = response.json()
+    assert schema["info"]["title"] == "Shpindex"
     assert "/v1/server" in schema["paths"]
     assert "/healthz" in schema["paths"]
     assert "/readyz" in schema["paths"]
@@ -234,6 +235,8 @@ def test_docs_use_local_assets(client: TestClient) -> None:
 
     response = client.get("/v1/docs")
     assert response.status_code == 200
+    assert "<title>Shpindex" in response.text
+    assert "/web/static/shpindex.svg" in response.text
     parser = AssetParser()
     parser.feed(response.text)
     assert len(parser.urls) >= 3  # JavaScript, stylesheet, favicon.

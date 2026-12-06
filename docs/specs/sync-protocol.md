@@ -3,7 +3,7 @@
 Status: **draft**; owner decisions recorded 2026-12-05 (§18). Protocol
 version: `sync_protocol = 1`, HTTP API `/v1`.
 
-This is the contract between booksync and its clients: the iOS reader (a
+This is the contract between Shpindex and its clients: the iOS reader Shpindle (a
 VReader fork on Readium), scripts and AI agents. It is written to be
 implemented directly. Where it says MUST, tests should check it.
 
@@ -1148,6 +1148,9 @@ RFC 9457 `application/problem+json`, with a stable machine-readable `code`:
  "detail": "Cursor is older than retained tombstones; perform a full resync.",
  "reason": "pruned", "errors": []}
 ```
+
+The legacy `booksync` problem-type URI remains a wire identifier for compatibility.
+The documentation now lives in [Shpindex's protocol spec](https://github.com/elialbert/shpindex/blob/main/docs/specs/sync-protocol.md#15-error-model).
 
 `errors` lists field problems for validation: `[{"path": "ops[2].fields.locator.href", "code": "required"}]`.
 
