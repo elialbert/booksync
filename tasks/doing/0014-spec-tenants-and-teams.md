@@ -1,10 +1,10 @@
 ---
 id: 0014
 title: Spec - tenants, teams and teammate visibility
-owner: unassigned (agy Neon per matrix)
+owner: agy (coordinator t1b)
 depends-on: none
 spec: docs/specs/sync-protocol.md §3, §4, §5, §7, §8, §10, §11, §12, §15, §18
-branch:
+branch: task/0014-spec-tenants-and-teams
 ---
 
 # 0014 — Spec: tenants, teams and teammate visibility
