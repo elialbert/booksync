@@ -107,6 +107,20 @@ separate process leaves shpindex MIT.
          `QT_QPA_PLATFORM=offscreen`
        - stdout/stderr to files in the job dir, at most 4 KiB read back
          into the error reply and logs
+     - **The spool is untrusted on the app side.** A compromised parser
+       controls everything in the job dir, so the app:
+       - opens the job dir and `out.epub` with `O_NOFOLLOW` (dir via
+         `os.open(..., O_DIRECTORY | O_NOFOLLOW)`, file via `dir_fd=`), and
+         rejects symlinks and anything that isn't a regular file (`fstat`)
+       - copies the output from that fd into app-private scratch under
+         `data_dir` (same filesystem as the blob store) with a byte limit
+         (`BOOKSYNC_MAX_UPLOAD_MB`), and fails with `422 conversion_failed`
+         past it
+       - validates, hashes and installs only that private copy, never a
+         spool path
+       - adds adversarial tests: `out.epub` as a symlink (to a file outside
+         the spool and to another tenant's blob path), a symlinked job dir,
+         a FIFO/dir as `out.epub`, and oversized output.
      - The converter is a seam: the app talks to a `Converter` interface,
        with the socket client as the production implementation. Tests
        inject a fake; one test runs `converter-serve` in-process on a temp
