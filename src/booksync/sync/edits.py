@@ -1,0 +1,276 @@
+"""Field-level annotation, shared metadata and private flag writes."""
+
+import json
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Literal
+from uuid import UUID
+
+from fastapi.encoders import jsonable_encoder
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool, TypeAdapter
+from sqlalchemy.orm import Session
+
+from booksync.library.serialize import _time
+from booksync.models import Annotation, Book, BookState
+from booksync.sync.entities import (
+    ANNOTATION_FIELDS,
+    annotation_entity,
+    book_entity,
+    book_state_entity,
+)
+from booksync.sync.locators import validate_locator
+from booksync.sync.operations import Operation, invalid_op, resolve_book
+from booksync.sync.rules import annotation_status, merge_fields
+from booksync.sync.writes import write_fields
+
+
+class AnnotationFields(BaseModel):
+    kind: Literal["highlight", "note", "bookmark"] | None = None
+    book_id: UUID | None = None
+    locator: dict | None = None
+    file_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    color: str | None = Field(default=None, max_length=32)
+    style: str | None = Field(default=None, max_length=32)
+    note: str | None = None
+    title: str | None = None
+    client_data: dict | None = None
+    client_created_at: AwareDatetime | None = None
+
+
+class Author(BaseModel):
+    name: str
+    sort_name: str | None = None
+    role: str | None = None
+
+
+class BookFields(BaseModel):
+    title: str = Field(min_length=1)
+    authors: list[Author]
+    series: str | None
+    series_index: Decimal | None = Field(allow_inf_nan=False)
+    tags: list[str]
+    removed: StrictBool
+    language: str | None
+    description: str | None
+
+
+class StateFields(BaseModel):
+    favorite: StrictBool
+
+
+def validated_patch(model: type[BaseModel], fields: dict) -> dict:
+    # Book fields are required in the schema but optional in a partial update.
+    # Validate only supplied known fields, using Pydantic's field adapters.
+    result = {}
+    for key, info in model.model_fields.items():
+        if key in fields:
+            result[key] = TypeAdapter(info.rebuild_annotation()).validate_python(
+                fields[key]
+            )
+    if "authors" in result:
+        result["authors"] = [
+            author.model_dump(exclude_unset=True) for author in result["authors"]
+        ]
+    return result
+
+
+def persist_merge(
+    session: Session,
+    row,
+    fields: dict,
+    op: Operation,
+    device_id: UUID,
+    *,
+    note: bool = False,
+    tags: bool = False,
+) -> tuple[str, list[dict]]:
+    current = {key: getattr(row, key) for key in fields if key != "removed"}
+    if "removed" in fields:
+        current["removed"] = row.removed_at is not None
+    accepted, conflicts, status = merge_fields(
+        current,
+        fields,
+        row.field_meta or {},
+        op.base_rev,
+        device_id,
+        note=note,
+        tags=tags,
+    )
+    values = dict(accepted)
+    if "removed" in values:
+        removed = values.pop("removed")
+        values["removed_at"] = row.removed_at or datetime.now(UTC) if removed else None
+    if "locator" in values:
+        values["total_progression"] = validate_locator(values["locator"])
+    if "title" in values and isinstance(row, Book):
+        values["sort_title"] = values["title"]
+    creating = row.rev is None
+    changed = write_fields(session, row, values)
+    provenance = (
+        set(fields)
+        if creating
+        else {"removed" if key == "removed_at" else key for key in changed}
+        & set(accepted)
+    )
+    if provenance:
+        row.field_meta = {
+            **(row.field_meta or {}),
+            **{key: {"rev": row.rev, "device": str(device_id)} for key in provenance},
+        }
+    session.add(row)
+    session.flush()
+    return status, conflicts
+
+
+def result_for(op: Operation, row, status: str, conflicts: list, entity) -> dict:
+    result = {"op_id": str(op.op_id), "status": status, "rev": row.rev}
+    if status in {"conflict", "merged", "gone"}:
+        result["entity"] = entity(row)
+    if conflicts:
+        result["conflicts"] = jsonable_encoder(
+            conflicts, custom_encoder={datetime: _time, Decimal: float}
+        )
+    return result
+
+
+def annotation_patch(op: Operation, row: Annotation | None) -> dict:
+    fields = AnnotationFields.model_validate(op.fields).model_dump(exclude_unset=True)
+    if row is not None:
+        if (
+            "kind" in fields
+            and fields["kind"] != row.kind
+            or "book_id" in fields
+            and fields["book_id"] != row.book_id
+            or op.book_id is not None
+            and op.book_id != row.book_id
+        ):
+            raise invalid_op("immutable_field")
+    fields.pop("book_id", None)
+    kind = row.kind if row else fields.get("kind")
+    allowed = {
+        "highlight": {"color", "style", "note"},
+        "note": {"note"},
+        "bookmark": {"title"},
+    }
+    if kind not in allowed:
+        raise invalid_op()
+    for key in {"color", "style", "note", "title"} - allowed[kind]:
+        if key in fields:
+            raise invalid_op()
+    if row is None and ("kind" not in fields or "locator" not in fields):
+        raise invalid_op()
+    if kind == "note" and (
+        row is None
+        and "note" not in fields
+        or "note" in fields
+        and fields["note"] is None
+    ):
+        raise invalid_op()
+    if "locator" in fields:
+        validate_locator(fields["locator"])
+        if kind == "highlight" and not isinstance(
+            fields["locator"].get("text", {}).get("highlight"), str
+        ):
+            raise invalid_op("invalid_locator")
+    if fields.get("note") is not None and len(fields["note"].encode()) > 64 * 1024:
+        raise invalid_op()
+    if (
+        fields.get("client_data") is not None
+        and len(
+            json.dumps(
+                fields["client_data"],
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode()
+        )
+        > 16 * 1024
+    ):
+        raise invalid_op()
+    if fields.get("file_sha256") is not None:
+        fields["file_sha256"] = fields["file_sha256"].lower()
+    return fields
+
+
+def apply_annotation(
+    session: Session, user_id: UUID, device_id: UUID, op: Operation
+) -> dict:
+    if op.id is None or op.action not in {"upsert", "delete"}:
+        raise invalid_op()
+    row = session.get(Annotation, (user_id, op.id))
+    deleting = op.action == "delete"
+    deleted = row is not None and row.deleted_at is not None
+    status = annotation_status(
+        row is not None, op.base_rev, deleted=deleted, deleting=deleting
+    )
+    if status == "gone" or deleting and (row is None or deleted):
+        return (
+            result_for(op, row, status, [], annotation_entity)
+            if row is not None
+            else {"op_id": str(op.op_id), "status": status}
+        )
+    if row is not None:
+        book = session.get(Book, row.book_id)
+        if op.book is not None:
+            referenced = resolve_book(session, op)
+            if referenced is None or referenced.id != row.book_id:
+                raise invalid_op("immutable_field")
+    else:
+        book = resolve_book(session, op)
+    if book is None or book.purged_at is not None:
+        return {"op_id": str(op.op_id), "status": "gone"}
+    if op.action == "delete":
+        values = {field: None for field in ANNOTATION_FIELDS}
+        values.update(
+            total_progression=None,
+            created_device_id=None,
+            deleted_at=datetime.now(UTC),
+            field_meta={},
+        )
+        write_fields(session, row, values)
+        session.flush()
+        return result_for(op, row, "applied", [], annotation_entity)
+    fields = annotation_patch(op, row)
+    if row is None:
+        row = Annotation(
+            user_id=user_id,
+            id=op.id,
+            book_id=book.id,
+            created_device_id=device_id,
+            field_meta={},
+        )
+    status, conflicts = persist_merge(session, row, fields, op, device_id, note=True)
+    result = result_for(op, row, status, conflicts, annotation_entity)
+    result.update(id=str(row.id), book_id=str(row.book_id))
+    return result
+
+
+def apply_edit(session: Session, user_id: UUID, device_id: UUID, op: Operation) -> dict:
+    if op.type == "annotation":
+        return apply_annotation(session, user_id, device_id, op)
+    if op.type not in {"book", "book_state"} or op.action != "update":
+        raise invalid_op()
+    if op.type == "book":
+        if op.id is None:
+            raise invalid_op()
+        row = session.get(Book, op.id)
+        book = row
+        fields = validated_patch(BookFields, op.fields)
+        entity = book_entity
+    else:
+        book = resolve_book(session, op)
+        if book is None or book.purged_at is not None:
+            return {"op_id": str(op.op_id), "status": "gone"}
+        row = session.get(BookState, (user_id, book.id))
+        fields = StateFields.model_validate(op.fields).model_dump()
+        entity = book_state_entity
+        if row is None:
+            row = BookState(user_id=user_id, book_id=book.id, field_meta={})
+    if book is None or book.purged_at is not None:
+        return {"op_id": str(op.op_id), "status": "gone"}
+    if isinstance(row, BookState) and row.deleted_at is not None:
+        return {"op_id": str(op.op_id), "status": "gone"}
+    status, conflicts = persist_merge(
+        session, row, fields, op, device_id, tags=op.type == "book"
+    )
+    return result_for(op, row, status, conflicts, entity)

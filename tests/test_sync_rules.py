@@ -105,3 +105,114 @@ def test_valid_locator_keeps_extras_and_type_is_optional():
     assert validate_locator(locator) == 1
     assert locator["extra"] == {"client": 1}
     assert validate_locator({"href": "a"}) is None
+
+
+@pytest.mark.parametrize(
+    "server,incoming,expected",
+    [
+        (None, None, None),
+        (None, "", None),
+        ("", None, ""),
+        (None, "new", "new"),
+        ("old", None, "old"),
+        ("", "new", "new"),
+        ("old", "", "old"),
+        ("same", "same", "same"),
+        ("long text", "text", "long text"),
+        ("text", "long text", "long text"),
+        ("old", "new", "old\n\nnew"),
+    ],
+)
+def test_merge_note_edges(server, incoming, expected):
+    from booksync.sync.rules import merge_note
+
+    assert merge_note(server, incoming) == expected
+
+
+@pytest.mark.parametrize(
+    "same_device,base,expected",
+    [
+        (False, 0, "conflict"),
+        (True, 0, "applied"),
+        (False, 5, "applied"),
+    ],
+)
+def test_scalar_field_rule(same_device, base, expected):
+    from booksync.sync.rules import merge_fields
+
+    device = uuid4()
+    meta = {"color": {"rev": 5, "device": str(device if same_device else uuid4())}}
+    accepted, conflicts, status = merge_fields(
+        {"color": "pink"}, {"color": "green"}, meta, base, device
+    )
+    assert status == expected
+    assert accepted == ({"color": "green"} if expected == "applied" else {})
+    assert bool(conflicts) == (expected == "conflict")
+
+
+def test_field_rules_missing_meta_equal_values_union_and_partial_apply():
+    from booksync.sync.rules import merge_fields
+
+    device = uuid4()
+    meta = {
+        key: {"rev": 5, "device": str(uuid4())} for key in ("title", "note", "tags")
+    }
+    accepted, conflicts, status = merge_fields(
+        {"title": "server", "note": "one", "tags": ["a"]},
+        {"title": "incoming", "note": "two", "tags": ["b"], "language": "en"},
+        meta,
+        0,
+        device,
+        note=True,
+        tags=True,
+    )
+    assert accepted == {"note": "one\n\ntwo", "tags": ["a", "b"], "language": "en"}
+    assert conflicts == [{"field": "title", "server": "server", "yours": "incoming"}]
+    assert status == "conflict"
+    assert (
+        merge_fields({"title": "same"}, {"title": "same"}, meta, 0, device)[2]
+        == "applied"
+    )
+
+
+@pytest.mark.parametrize(
+    "exists,base,deleted,deleting,expected",
+    [
+        (False, 0, False, False, "applied"),
+        (False, 1, False, False, "gone"),
+        (True, 0, False, False, "applied"),
+        (True, 1, False, False, "applied"),
+        (True, 0, True, False, "gone"),
+        (True, 1, False, True, "applied"),
+        (True, 0, True, True, "applied"),
+        (False, 0, False, True, "applied"),
+        (False, 1, False, True, "applied"),
+    ],
+)
+def test_annotation_lifecycle_rules(exists, base, deleted, deleting, expected):
+    from booksync.sync.rules import annotation_status
+
+    assert (
+        annotation_status(exists, base, deleted=deleted, deleting=deleting) == expected
+    )
+
+
+def test_tag_union_and_missing_book_state_defaults():
+    from booksync.sync.rules import merge_fields
+
+    device = uuid4()
+    accepted, conflicts, status = merge_fields(
+        {"tags": ["a", "c"]},
+        {"tags": ["b", "a"]},
+        {"tags": {"rev": 3, "device": str(uuid4())}},
+        0,
+        device,
+        tags=True,
+    )
+    assert accepted == {"tags": ["a", "b", "c"]} and not conflicts
+    assert status == "merged"
+    assert merge_fields({"favorite": False}, {"favorite": True}, {}, 0, device) == (
+        {"favorite": True},
+        [],
+        "applied",
+    )

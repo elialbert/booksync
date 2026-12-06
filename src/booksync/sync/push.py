@@ -12,28 +12,18 @@ from sqlalchemy.orm import Session
 from booksync.errors import ApiError, Problem
 from booksync.models import (
     AppliedOp,
-    Book,
-    BookFile,
     DevicePosition,
     Position,
     SyncState,
 )
 from booksync.sync.cursors import expired
+from booksync.sync.edits import apply_edit
 from booksync.sync.locators import validate_locator
+from booksync.sync.operations import Operation, invalid_op, resolve_book
 from booksync.sync.positions import position_entity
 from booksync.sync.revisions import lock_sync_state
 from booksync.sync.rules import position_status
 from booksync.sync.writes import write_fields
-
-
-class Operation(BaseModel):
-    op_id: UUID
-    type: str
-    action: str
-    base_rev: int = Field(strict=True, ge=0)
-    book_id: UUID | None = None
-    book: dict | None = None
-    fields: dict = Field(default_factory=dict)
 
 
 class PositionFields(BaseModel):
@@ -64,10 +54,6 @@ def op_error(op_id: object, status: str, error: ApiError) -> dict:
     }
 
 
-def invalid_op(code: str = "validation_failed") -> ApiError:
-    return ApiError(422, code, "Invalid operation", "Invalid sync operation")
-
-
 def payload_hash(raw: dict) -> bytes:
     return hashlib.sha256(
         json.dumps(
@@ -78,26 +64,6 @@ def payload_hash(raw: dict) -> bytes:
             allow_nan=False,
         ).encode()
     ).digest()
-
-
-def resolve_book(session: Session, op: Operation) -> Book | None:
-    if op.book_id is not None:
-        return session.get(Book, op.book_id)
-    if op.book is None:
-        raise invalid_op()
-    sha256 = op.book.get("sha256")
-    if (
-        not isinstance(sha256, str)
-        or len(sha256) != 64
-        or any(char not in "0123456789abcdefABCDEF" for char in sha256)
-    ):
-        raise invalid_op()
-    book = session.scalar(
-        select(Book).join(BookFile).where(BookFile.blob_sha256 == sha256.lower())
-    )
-    if book is None:
-        raise ApiError(404, "book_not_found", "Book not found", "Upload the book first")
-    return book
 
 
 def apply_position(
@@ -159,6 +125,14 @@ def apply_position(
     return result
 
 
+def apply_operation(
+    session: Session, user_id: UUID, device_id: UUID, op: Operation
+) -> dict:
+    if op.type == "position":
+        return apply_position(session, user_id, device_id, op)
+    return apply_edit(session, user_id, device_id, op)
+
+
 def push_ops(
     session: Session, user_id: UUID, device_id: UUID, epoch: str | None, ops: list
 ) -> dict:
@@ -189,7 +163,7 @@ def push_ops(
                         raise invalid_op("op_id_reused")
                     result = {**stored.result, "replayed": True}
                 else:
-                    result = apply_position(session, user_id, device_id, op)
+                    result = apply_operation(session, user_id, device_id, op)
                     if result["status"] in {"applied", "merged", "conflict", "gone"}:
                         session.add(
                             AppliedOp(

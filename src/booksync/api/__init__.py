@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from booksync.api.annotations import router as annotations_router
 from booksync.api.auth import router as auth_router
 from booksync.api.books import router as books_router
 from booksync.api.credentials import router as credentials_router
@@ -40,5 +41,6 @@ router.include_router(server_router)
 router.include_router(auth_router)
 router.include_router(credentials_router)
 router.include_router(books_router)
+router.include_router(annotations_router)
 
 router.include_router(sync_router)

@@ -1,10 +1,13 @@
 """ORM models, imported here so Alembic sees the complete metadata."""
 
+from booksync.models.annotations import Annotation, BookState
 from booksync.models.auth import Device, SyncState, Token, User
 from booksync.models.library import Blob, Book, BookFile
 from booksync.models.sync import AppliedOp, DevicePosition, Position
 
 __all__ = [
+    "Annotation",
+    "BookState",
     "AppliedOp",
     "DevicePosition",
     "Position",

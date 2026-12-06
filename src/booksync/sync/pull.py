@@ -5,17 +5,32 @@ from sqlalchemy import Engine, case, func, literal, select, union_all, update
 from sqlalchemy.orm import Session, selectinload
 
 from booksync.library.serialize import serialize_book
-from booksync.models import Book, BookFile, Device, Position, SyncState
+from booksync.models import (
+    Annotation,
+    Book,
+    BookFile,
+    BookState,
+    Device,
+    Position,
+    SyncState,
+)
 from booksync.sync.cursors import decode_cursor, encode_cursor, validate_cursor
+from booksync.sync.entities import annotation_entity, book_state_entity
 from booksync.sync.positions import serialize_position
 
 
 def feed_branches(user_id: UUID) -> list:
-    """One indexed branch per feed entity; 0009 extends this list."""
+    """One indexed branch per shared or caller-owned feed entity."""
     return [
         select(literal("book").label("type"), Book.id.label("id"), Book.rev),
         select(literal("position"), Position.book_id, Position.rev).where(
             Position.user_id == user_id
+        ),
+        select(literal("annotation"), Annotation.id, Annotation.rev).where(
+            Annotation.user_id == user_id
+        ),
+        select(literal("book_state"), BookState.book_id, BookState.rev).where(
+            BookState.user_id == user_id
         ),
     ]
 
@@ -69,6 +84,19 @@ def pull_changes(
                 )
             )
         }
+        private_entities = {}
+        for model, kind, key, serialize in (
+            (Annotation, "annotation", Annotation.id, annotation_entity),
+            (BookState, "book_state", BookState.book_id, book_state_entity),
+        ):
+            ids = [row.id for row in rows[:limit] if row.type == kind]
+            if not ids:
+                continue
+            for entity in session.scalars(
+                select(model).where(model.user_id == user_id, key.in_(ids))
+            ):
+                serialized = serialize(entity)
+                private_entities[(kind, serialized["id"])] = serialized
         for row in rows[:limit]:
             if row.type == "book":
                 book = books[row.id]
@@ -81,8 +109,10 @@ def pull_changes(
                         "data": {} if book.purged_at else serialize_book(book),
                     }
                 )
-            else:
+            elif row.type == "position":
                 changes.append(positions[row.id])
+            else:
+                changes.append(private_entities[(row.type, str(row.id))])
         mode = incoming.kind if incoming else "s"
         next_rev = rows[limit - 1].rev if has_more else state.head_rev
         result = {
