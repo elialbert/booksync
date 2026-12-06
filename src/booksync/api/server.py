@@ -51,7 +51,7 @@ def server_info(request: Request) -> ServerInfo:
     settings = request.app.state.settings
     return ServerInfo(
         version=version("booksync"),
-        features=["search"],
+        features=["resumable_uploads", "search"],
         limits=ServerLimits(
             max_upload_mb=settings.max_upload_mb,
             push_max_ops=settings.push_max_ops,
