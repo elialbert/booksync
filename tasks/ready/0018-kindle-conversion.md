@@ -18,9 +18,9 @@ separate process leaves shpindex MIT.
 ## Wanted
 
 1. **Spec amendment (do this first, same PR).** In `docs/specs/sync-protocol.md`:
-   - §4/§5 `book_files`: role `original` is now live. A converted book has two
-     rows: `epub` (converted, what clients read) and `original` (uploaded
-     bytes). `UNIQUE (tenant_id, blob_sha256)` already covers both.
+   - §4/§5 `book_files`: role `original` is now live. A converted book has one
+     `epub` row (converted, what clients read) plus one or more `original`
+     rows (uploaded bytes). `UNIQUE (tenant_id, blob_sha256)` already covers both.
    - §10.1/§10.2: uploads may be EPUB, MOBI, AZW or AZW3. The format is
      detected by magic bytes, not filename (Kindle: `BOOKMOBI` at offset 60;
      EPUB: the zip check). Kindle bytes are converted, and the result goes
@@ -66,13 +66,20 @@ separate process leaves shpindex MIT.
    - **Containment.** The parser is handling hostile input:
      - The child runs in its own process group (`start_new_session=True`). On
        timeout or error, kill the whole group (SIGKILL) and reap it.
-     - Apply `resource.setrlimit` in `preexec_fn`:
-       - `RLIMIT_AS` of about 2 GiB
-       - `RLIMIT_CPU` = timeout + 10 s
-       - `RLIMIT_FSIZE` = `BOOKSYNC_MAX_UPLOAD_MB`, so no single output file
-         can exceed the upload limit
-       - `RLIMIT_NOFILE` of 256
-       - `RLIMIT_NPROC` to cap forks
+     - **No `preexec_fn`** (it can deadlock in a threaded server). Apply
+       the limits through a separate launcher process instead:
+       `prlimit --as=… --cpu=… --fsize=… --nofile=256 --nproc=… -- ebook-convert …`
+       (util-linux `prlimit` in the image), with Python only doing
+       `Popen(..., start_new_session=True)`:
+       - `--as` about 2 GiB
+       - `--cpu` = timeout + 10 s
+       - `--fsize` = `BOOKSYNC_MAX_UPLOAD_MB`
+     - **Aggregate disk bound.** The convert work dir is a dedicated tmpfs
+       with a size cap (compose `tmpfs:` mount for the app service, e.g.
+       `/var/lib/shpindex/convert`, size from `BOOKSYNC_CONVERT_SPOOL_MB`,
+       default 1024). A runaway conversion fills only that mount and fails,
+       and never touches `data_dir`. Document the mount in the README; tests
+       just use a temp dir.
      - Use a minimal environment: `PATH`, `HOME` set to the temp dir,
        `QT_QPA_PLATFORM=offscreen` and `TMPDIR` set to the temp dir. Pass no
        DB URL and no secrets.
