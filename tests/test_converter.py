@@ -3,6 +3,8 @@ import os
 import shutil
 import signal
 import socket
+import subprocess
+import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +28,7 @@ def worker(tmp_path, monkeypatch):
     spool.mkdir()
     executable = tmp_path / "ebook-convert"
     executable.write_text(
-        "#!/usr/bin/python3\n"
+        "#!/usr/bin/env python3\n"
         "import json, os, pathlib, resource, subprocess, sys, time\n"
         "p = pathlib.Path('.')\n"
         "mode = (p / 'in.mobi').read_bytes()\n"
@@ -40,6 +42,23 @@ def worker(tmp_path, monkeypatch):
         "'import time; time.sleep(30)'])\n"
         "    (p / 'child.pid').write_text(str(child.pid))\n"
         "    time.sleep(30)\n"
+        "if mode.startswith(b'escape'):\n"
+        "    child = os.fork()\n"
+        "    if child == 0:\n"
+        "        os.setsid()\n"
+        "        if os.fork():\n"
+        "            os._exit(0)\n"
+        "        os.setsid()\n"
+        "        (p / 'escaped.pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
+        "        os._exit(0)\n"
+        "    os.waitpid(child, 0)\n"
+        "    while not (p / 'escaped.pid').exists():\n"
+        "        time.sleep(0.01)\n"
+        "    if mode == b'escape-timeout':\n"
+        "        time.sleep(30)\n"
+        "    if mode == b'escape-failure':\n"
+        "        sys.exit(1)\n"
         "if mode == b'drm':\n"
         "    print('DRM protected ' + 'x' * 10000, file=sys.stderr)\n"
         "    sys.exit(1)\n"
@@ -55,6 +74,119 @@ def worker(tmp_path, monkeypatch):
         max_upload_mb=1,
     )
     return settings
+
+
+@pytest.fixture(autouse=True)
+def no_host_process_sweep(monkeypatch):
+    # In-process protocol tests share the host's PID namespace. The container
+    # test below imports a fresh module and exercises the actual sweep as PID 1.
+    sweep = converter._sweep_processes
+    monkeypatch.setattr(converter, "_sweep_processes", lambda: None)
+    return sweep
+
+
+def test_process_sweep_refuses_host_namespace(no_host_process_sweep, monkeypatch):
+    monkeypatch.setattr(converter.os, "getpid", lambda: 123)
+
+    def never_kill(*args):
+        pytest.fail("Sweep attempted to kill a host process")
+
+    monkeypatch.setattr(converter.os, "kill", never_kill)
+    with pytest.raises(RuntimeError, match="PID 1"):
+        no_host_process_sweep()
+
+
+@pytest.mark.parametrize("mode", ["escape", "escape-failure", "escape-timeout"])
+def test_escaped_descendants_die_before_next_job(worker, tmp_path, mode):
+    image = os.environ.get("BOOKSYNC_TEST_CONVERTER_IMAGE")
+    if not image:
+        pytest.skip("Set BOOKSYNC_TEST_CONVERTER_IMAGE to test private PID namespace")
+    script = textwrap.dedent(r"""
+        import json, os, pathlib, socket, subprocess, threading
+        from booksync.config import Settings
+        from booksync.converter import ConversionServer, _read_line
+
+        assert os.getpid() == 1
+        os.environ['PATH'] = '/case:' + os.environ['PATH']
+        # Match the host descendant test: test UID's host-wide thread count can
+        # exceed RLIMIT_NPROC=128; Docker still enforces its own pids limit.
+        real_popen = subprocess.Popen
+        def spawn(command, **kwargs):
+            command = ['--nproc=65536' if x == '--nproc=128' else x for x in command]
+            return real_popen(command, **kwargs)
+        subprocess.Popen = spawn
+        settings = Settings(convert_spool_dir='/case/spool',
+                            convert_timeout_s=1, convert_concurrency=4)
+        def request(job):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect('/case/spool/converter.sock')
+                message = json.dumps({'job': job.name, 'ext': 'mobi'}).encode()
+                client.sendall(message + b'\n')
+                return _read_line(client, 10)
+        def gone(pid):
+            assert not pathlib.Path(f'/proc/{pid}').exists(), f'PID {pid} survived'
+
+        # Startup also kills/reaps processes left by a previous job.
+        stale = real_popen(['python', '-c', 'import time; time.sleep(30)'],
+                           start_new_session=True)
+        with ConversionServer(settings) as server:
+            gone(stale.pid)
+            # Worker serialization is mandatory, even with configured app
+            # concurrency > 1, so a sweep cannot kill another active job.
+            assert server.slots.acquire(blocking=False)
+            assert not server.slots.acquire(blocking=False)
+            server.slots.release()
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                jobs = sorted(pathlib.Path('/case/spool').glob('*/in.mobi'))
+                first, second = [p.parent for p in jobs]
+                reply = request(first)
+                expected = (first / 'in.mobi').read_bytes() == b'escape'
+                assert reply['ok'] is expected, reply
+                escaped = int((first / 'escaped.pid').read_text())
+                gone(escaped)
+                assert request(second) == {'ok': True}
+                gone(escaped)
+            finally:
+                server.shutdown()
+                thread.join(5)
+    """)
+    # Stable order for the two requests within the container.
+    for name, data in [
+        ("00000000-0000-0000-0000-000000000001", mode.encode()),
+        ("00000000-0000-0000-0000-000000000002", b"input"),
+    ]:
+        job = worker.convert_spool_dir / name
+        job.mkdir()
+        (job / "in.mobi").write_bytes(data)
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network=none",
+            "--pids-limit=128",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--entrypoint=python",
+            "--interactive",
+            "--env=PYTHONPATH=/source",
+            "--volume",
+            f"{tmp_path}:/case",
+            "--volume",
+            f"{Path.cwd() / 'src'}:/source:ro",
+            image,
+            "-",
+        ],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @contextmanager

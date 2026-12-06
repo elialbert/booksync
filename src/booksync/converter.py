@@ -83,10 +83,19 @@ class SocketConverter:
     def __init__(self, settings: Settings):
         self.spool = settings.convert_spool_dir
         self.timeout = settings.convert_timeout_s + 15
+        self.queue_timeout = 1.0
         self.slots = threading.BoundedSemaphore(settings.convert_concurrency)
 
     def convert(self, source: Path, output: IncomingBlob) -> None:
-        with self.slots:
+        if not self.slots.acquire(timeout=self.queue_timeout):
+            raise ApiError(
+                503,
+                "unavailable",
+                "Converter busy",
+                "Conversion queue is full. Retry shortly.",
+                headers={"Retry-After": "1"},
+            )
+        try:
             try:
                 self._convert(source, output)
             except ApiError:
@@ -96,6 +105,8 @@ class SocketConverter:
                 raise conversion_failed(
                     "Converter unavailable or unsafe output."
                 ) from exc
+        finally:
+            self.slots.release()
 
     def _convert(self, source: Path, output: IncomingBlob) -> None:
         spool_fd = os.open(self.spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -247,12 +258,57 @@ def _diagnostics(job_dir: Path) -> str:
     return " ".join(" ".join(parts).split())
 
 
+def _sweep_processes() -> None:
+    """Kill/reap everything in the dedicated worker PID namespace except us.
+
+    Process groups cannot contain a hostile parser that forks and setsid().
+    The worker therefore runs as PID 1 with private /proc, handles one job at
+    a time, and sweeps at startup and before replying/releasing its job slot.
+    Repeat until empty: a process may fork during a scan. If cleanup cannot
+    finish, exit PID 1, which tears down the namespace, rather than accept a
+    later job with surviving processes. Do not use an init wrapper or host PID
+    mode for this single-purpose container.
+    """
+    if os.getpid() != 1:
+        raise RuntimeError("Converter worker must run as PID 1 in its own container")
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            # PID 1 adopts escaped/double-forked children; reap their zombies
+            # as well so repeated jobs cannot exhaust the container PID limit.
+            while True:
+                try:
+                    child, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if child == 0:
+                    break
+            pids = [int(p.name) for p in Path("/proc").iterdir() if p.name.isdecimal()]
+            pids = [pid for pid in pids if pid != 1]
+            if not pids:
+                return
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Converter process cleanup did not finish")
+            time.sleep(0.01)
+    except BaseException:
+        logger.exception("Converter process cleanup failed; terminating namespace")
+        os._exit(1)
+
+
 class ConversionServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
     def __init__(self, settings: Settings):
+        _sweep_processes()
         self.settings = settings
-        self.slots = threading.BoundedSemaphore(settings.convert_concurrency)
+        # Mandatory serialization makes namespace-wide cleanup safe. The app
+        # semaphore remains configurable, but the isolated parser runs singly.
+        self.slots = threading.BoundedSemaphore(1)
         self.socket_path = settings.convert_spool_dir / "converter.sock"
         self.socket_path.unlink(missing_ok=True)
         super().__init__(str(self.socket_path), _ConversionHandler)
@@ -294,6 +350,8 @@ class _ConversionHandler(socketserver.BaseRequestHandler):
             reply = run_conversion(self.server.settings, job_dir)
         except (OSError, ValueError):
             reply = {"ok": False, "error": "Invalid conversion request."}
+        finally:
+            _sweep_processes()
         try:
             self.request.sendall(json.dumps(reply).encode() + b"\n")
         except OSError:

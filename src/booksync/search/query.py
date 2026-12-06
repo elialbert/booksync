@@ -181,7 +181,7 @@ def search(
         SELECT DISTINCT b.id FROM books b
         JOIN book_files f ON f.tenant_id = b.tenant_id AND f.book_id = b.id
         WHERE b.tenant_id = :tenant_id AND b.removed_at IS NULL AND b.purged_at IS NULL
-          AND f.index_state <> 'ready'
+          AND f.role = 'epub' AND f.index_state <> 'ready'
         ORDER BY b.id
     """),
         {"tenant_id": tenant_id},

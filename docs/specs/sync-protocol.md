@@ -835,12 +835,18 @@ EPUB uses the ZIP check and validation below. Max `BOOKSYNC_MAX_UPLOAD_MB`
 | Configuration | Default | Meaning |
 | --- | --- | --- |
 | `BOOKSYNC_CONVERT_TIMEOUT_S` | 120 | Converter process deadline in seconds; app socket deadline is this + 15 s. |
-| `BOOKSYNC_CONVERT_CONCURRENCY` | 1 | Maximum concurrent conversions; additional uploads wait. |
+| `BOOKSYNC_CONVERT_CONCURRENCY` | 1 | App-side conversion slots; additional uploads wait at most 1 s, then receive `503 unavailable` with `Retry-After: 1`. The isolated worker always runs one job at a time. |
 | `BOOKSYNC_CONVERT_SPOOL_DIR` | `/var/lib/shpindex/convert` | Shared Unix socket and per-job spool directory. |
 | `BOOKSYNC_CONVERT_SPOOL_MB` | 1024 | Compose tmpfs spool cap in MiB, shared across all jobs. |
 
 Kindle input is converted by Calibre's `ebook-convert` in the isolated,
 networkless Compose converter service over a shared spool and Unix socket.
+The worker must be PID 1 in its own PID namespace with private `/proc` (no
+init wrapper or host PID mode). It serializes jobs and, at startup and before
+replying to each job, repeatedly SIGKILLs and reaps every other process until
+none remain. This includes double-forked descendants that escaped the job's
+process group with `setsid()`. If cleanup fails or takes over 5 s, the worker
+exits, tearing down the namespace before any later job can run.
 The app copies the output through a no-follow regular-file descriptor into
 private scratch under `data_dir`, with the upload byte limit. Only that copy
 is validated, hashed and installed. At least 3× the input size must be free in
@@ -849,6 +855,12 @@ Neither format, or Calibre missing in the converter, yields
 `422 unsupported_format`. DRM, corrupt Kindle input, timeout, an absent/dead
 converter socket, or unsafe/oversized output yields `422 conversion_failed`;
 `detail` is short (at most about 200 characters of converter diagnostics).
+
+Before conversion, a tenant-scoped lookup of the original hash can bypass
+Calibre for a duplicate, even when the converter is unavailable. A hit is
+rechecked under the `sync_state` lock using the user's current tenant before
+returning `200` (and un-removing the book if needed). If a purge or tenant move
+invalidates the hit, the upload continues through conversion normally.
 
 Server steps: stream to a temp file under `data_dir` while hashing → verify
 the digest if supplied (`422 checksum_mismatch`) → convert Kindle bytes if needed

@@ -105,6 +105,11 @@ def test_kindle_success_detected_by_magic(
         assert original.blob_sha256 == digest(KINDLE)
         assert original.filename == filename
         assert original.index_state == "skipped"
+        assert session.get(Blob, digest(KINDLE)).media_type == (
+            "application/vnd.amazon.ebook"
+            if filename.endswith(".azw3")
+            else "application/x-mobipocket-ebook"
+        )
         assert session.scalar(select(func.count()).select_from(Upload)) == 0
     store = BlobStore(client.app.state.settings.data_dir)
     assert store.path(digest(KINDLE)).read_bytes() == KINDLE
@@ -177,6 +182,75 @@ def test_original_dedup_preserves_first_epub(
         assert session.scalar(select(func.count()).select_from(Book)) == 1
         assert session.scalar(select(func.count()).select_from(BookFile)) == 2
         assert session.get(Blob, digest(converted.data)) is None
+
+
+@pytest.mark.parametrize("path", ["single", "resumable"])
+def test_known_original_deduplicates_with_converter_down(
+    client, db_engine, library_users, converted, path
+):
+    user = library_users[0]
+    pending = start(client, user).json()["id"] if path == "resumable" else None
+    book = send(client, user).json()["book"]
+    converted.data = conversion_failed("Converter unavailable.")
+    response = finish(client, user, pending) if pending else send(client, user)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"book": book, "deduplicated": True}
+    assert converted.calls == 1
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Upload)) == 0
+
+
+@pytest.mark.parametrize("change", ["purge", "tenant_move"])
+def test_original_precheck_rechecked_under_lock(
+    client, db_engine, library_users, converted, monkeypatch, change
+):
+    user = library_users[0]
+    book = send(client, user).json()["book"]
+    real_lock = upload.lock_sync_state
+    changed = False
+
+    def change_before_lock(session):
+        nonlocal changed
+        if not changed:
+            changed = True
+            if change == "purge":
+                response = client.delete(
+                    f"/v1/books/{book['id']}?purge=true", headers=user.headers
+                )
+                assert response.status_code == 204
+            else:
+                with Session(db_engine) as other:
+                    tenant = Tenant(name="moved", team_reseed_epoch=1)
+                    other.add(tenant)
+                    other.flush()
+                    other.get(User, user.user_id).tenant_id = tenant.id
+                    other.commit()
+        return real_lock(session)
+
+    monkeypatch.setattr(upload, "lock_sync_state", change_before_lock)
+    response = send(client, user)
+    assert changed
+    assert response.status_code == 201, response.text
+    assert response.json()["book"]["id"] != book["id"]
+    assert converted.calls == 2
+
+
+@pytest.mark.parametrize("path", ["single", "resumable"])
+def test_converter_queue_timeout_is_retryable(client, library_users, path):
+    converter = SocketConverter(client.app.state.settings)
+    converter.queue_timeout = 0.01
+    client.app.state.converter = converter
+    # Release eventually even against the buggy implementation, so the
+    # regression reports a failure rather than hanging the suite.
+    converter.slots.acquire()
+    release = threading.Timer(0.2, converter.slots.release)
+    release.start()
+    try:
+        response = send(client, library_users[0], path=path)
+    finally:
+        release.join()
+    assert response.status_code == 503, response.text
+    assert response.headers["Retry-After"] == "1"
 
 
 def test_exists_and_push_resolve_original_hash(
@@ -361,10 +435,30 @@ def test_indexer_never_reads_original(client, db_engine, library_users, converte
         )
 
 
+def test_search_pending_ignores_skipped_original(
+    client, db_engine, library_users, converted
+):
+    user = library_users[0]
+    book = send(client, user).json()["book"]
+    assert client.get("/v1/search?q=Converted", headers=user.headers).json()[
+        "index_pending"
+    ] == [book["id"]]
+    with Session(db_engine) as session:
+        index_pending(session, client.app.state.settings)
+    result = client.get("/v1/search?q=Converted", headers=user.headers)
+    assert result.status_code == 200, result.text
+    assert result.json()["index_pending"] == []
+
+
 @pytest.mark.skipif(
     shutil.which("ebook-convert") is None, reason="Calibre is not on PATH"
 )
-def test_real_calibre_round_trip(client, library_users, epub_factory, tmp_path):
+def test_real_calibre_round_trip(
+    client, library_users, epub_factory, tmp_path, monkeypatch
+):
+    # This test's server shares the host PID namespace; the separate Docker
+    # regression exercises namespace-wide cleanup with a real PID 1 worker.
+    monkeypatch.setattr("booksync.converter._sweep_processes", lambda: None)
     epub = tmp_path / "fixture.epub"
     mobi = tmp_path / "fixture.mobi"
     epub.write_bytes(epub_factory("Real conversion"))

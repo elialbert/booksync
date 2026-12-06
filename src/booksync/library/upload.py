@@ -222,6 +222,33 @@ def import_book(
             user_id=user_id,
             upload_id=upload_id,
         )
+    # Avoid depending on Calibre for a known original. This first lookup is
+    # only a hint: purge and tenant moves can race it, so repeat under the same
+    # sync lock used by imports before restoring a book or consuming an upload.
+    original_query = (
+        select(BookFile)
+        .join(User, User.tenant_id == BookFile.tenant_id)
+        .where(
+            User.id == user_id,
+            BookFile.role == "original",
+            BookFile.blob_sha256 == sha256,
+        )
+    )
+    if session.scalar(original_query) is not None:
+        lock_sync_state(session)
+        original_file = session.scalar(original_query)
+        if original_file is not None:
+            _consume_upload(session, upload_id, original_file.tenant_id)
+            book = original_file.book
+            if book.removed_at is not None:
+                set_removed(session, book, False, device_id)
+            store.install(path, sha256)
+            session.flush()
+            result = rest_book(book)
+            session.commit()
+            return result, True
+    # Release the lookup transaction/connection before waiting for conversion.
+    session.rollback()
     if converter is None:
         raise conversion_failed("Converter unavailable.")
     # This function is invoked in a worker thread by every upload route.
@@ -243,6 +270,16 @@ def import_book(
         )
 
 
+def _consume_upload(session: Session, upload_id: UUID | None, tenant_id: UUID) -> None:
+    if upload_id is not None:
+        deleted = session.execute(
+            delete(Upload).where(Upload.id == upload_id, Upload.tenant_id == tenant_id)
+        ).rowcount
+        if not deleted:
+            session.rollback()
+            raise ApiError(404, "not_found", "Upload not found", "Upload not found")
+
+
 def _import_epub(
     session: Session,
     store: BlobStore,
@@ -261,13 +298,7 @@ def _import_epub(
     lock_sync_state(session)
     # Re-read under the lock: a team move may have committed since auth.
     tenant_id = session.scalar(select(User.tenant_id).where(User.id == user_id))
-    if upload_id is not None:
-        deleted = session.execute(
-            delete(Upload).where(Upload.id == upload_id, Upload.tenant_id == tenant_id)
-        ).rowcount
-        if not deleted:
-            session.rollback()
-            raise ApiError(404, "not_found", "Upload not found", "Upload not found")
+    _consume_upload(session, upload_id, tenant_id)
 
     def find_file(digest: str) -> BookFile | None:
         return session.scalar(
@@ -320,7 +351,11 @@ def _import_epub(
                 .values(
                     sha256=original_sha256,
                     size=original_size,
-                    media_type="application/x-mobipocket-ebook",
+                    media_type=(
+                        "application/vnd.amazon.ebook"
+                        if Path(original_filename).suffix.lower() == ".azw3"
+                        else "application/x-mobipocket-ebook"
+                    ),
                 )
                 .on_conflict_do_nothing(index_elements=[Blob.sha256])
             )
