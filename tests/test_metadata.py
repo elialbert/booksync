@@ -3,16 +3,27 @@ from zipfile import ZIP_DEFLATED
 
 import pytest
 from epub_builders import (
+    ANIM,
+    IEND,
     OPF_PATH,
+    PNG_SIGNATURE,
     SVG,
+    actl,
+    anmf,
     apng,
+    fctl,
+    fdat,
     gif,
+    idat,
+    ihdr,
     jpeg,
     opf,
     png,
+    png_chunk,
     png_header,
     riff_chunk,
     vp8l,
+    vp8x,
     webp,
     webp_file,
     xhtml,
@@ -521,3 +532,146 @@ def test_series_index_fits_postgres_numeric(value, expected):
 def test_tiny_series_index_in_both_formats(tmp_path, epub_factory, metadata):
     result = extract(tmp_path, epub_factory, opf("<dc:title>T</dc:title>" + metadata))
     assert (result.series, result.series_index) == ("S", Decimal(0))
+
+
+# Second review round (PR #9): strict PNG and WebP structure.
+
+
+def png_of(*chunks: bytes) -> bytes:
+    return PNG_SIGNATURE + b"".join(chunks)
+
+
+def test_valid_png_variants_still_pass():
+    text = png_chunk(b"tEXt", b"Title\x00Cover")
+    assert sniff_image(png_of(ihdr(4, 4), text, idat(4, 4), IEND)) == (
+        "image/png",
+        4,
+        4,
+    )
+    split = idat(4, 4)  # IDAT may be split across consecutive chunks
+    assert sniff_image(png_of(ihdr(4, 4), split, split, IEND)) is not None
+    assert (
+        sniff_image(
+            png_of(ihdr(4, 4), png_chunk(b"PLTE", b"\x00" * 3), idat(4, 4), IEND)
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # The review's case: a second IHDR claiming 10001x1.
+        png_of(ihdr(1, 1), ihdr(10_001, 1), idat(1, 1), IEND),
+        png_of(ihdr(1, 1), idat(1, 1), ihdr(10_001, 1), IEND),
+        png_of(png_chunk(b"tEXt", b"a\x00b"), ihdr(1, 1), idat(1, 1), IEND),
+        # Unknown critical chunk; chunk types that aren't letters.
+        png_of(ihdr(1, 1), png_chunk(b"ABCD", b""), idat(1, 1), IEND),
+        png_of(ihdr(1, 1), png_chunk(b"aB1d", b""), idat(1, 1), IEND),
+        # IDAT missing or not contiguous.
+        png_of(ihdr(1, 1), IEND),
+        png_of(ihdr(1, 1), idat(1, 1), png_chunk(b"tEXt", b"a\x00b"), idat(1, 1), IEND),
+        # Duplicate PLTE.
+        png_of(
+            ihdr(1, 1),
+            png_chunk(b"PLTE", b"\x00" * 3),
+            png_chunk(b"PLTE", b"\x00" * 3),
+            idat(1, 1),
+            IEND,
+        ),
+    ],
+)
+def test_malformed_png_structure_is_rejected(data):
+    assert sniff_image(data) is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # Duplicate acTL.
+        png_of(ihdr(4, 4), actl(1), actl(1), fctl(0, 0, 0, 4, 4), idat(4, 4), IEND),
+        # acTL after the image data.
+        png_of(ihdr(4, 4), idat(4, 4), actl(1), fctl(0, 0, 0, 4, 4), IEND),
+        # Frame count disagrees with acTL, both ways; zero frames.
+        png_of(ihdr(4, 4), actl(2), fctl(0, 0, 0, 4, 4), idat(4, 4), IEND),
+        png_of(
+            ihdr(4, 4),
+            actl(1),
+            fctl(0, 0, 0, 4, 4),
+            idat(4, 4),
+            fctl(1, 0, 0, 2, 2),
+            fdat(2, 2, 2),
+            IEND,
+        ),
+        png_of(ihdr(4, 4), actl(0), idat(4, 4), IEND),
+        # Sequence numbers must run 0, 1, 2... across fcTL and fdAT.
+        png_of(
+            ihdr(4, 4),
+            actl(2),
+            fctl(0, 0, 0, 4, 4),
+            idat(4, 4),
+            fctl(5, 0, 0, 2, 2),
+            fdat(6, 2, 2),
+            IEND,
+        ),
+        png_of(
+            ihdr(4, 4),
+            actl(2),
+            fctl(0, 0, 0, 4, 4),
+            idat(4, 4),
+            fctl(1, 0, 0, 2, 2),
+            fdat(1, 2, 2),
+            IEND,
+        ),
+        # Animation chunks without acTL.
+        png_of(ihdr(4, 4), fctl(0, 0, 0, 4, 4), idat(4, 4), IEND),
+        png_of(ihdr(4, 4), idat(4, 4), fdat(0, 2, 2), IEND),
+    ],
+)
+def test_malformed_apng_structure_is_rejected(data):
+    assert sniff_image(data) is None
+
+
+def test_riff_padding_byte_is_required():
+    still = vp8x(4, 4) + vp8l(4, 4)
+    padded = webp_file(still + riff_chunk(b"EXIF", b"abc"))
+    assert sniff_image(padded) == ("image/webp", 4, 4)
+    unpadded = webp_file(still + riff_chunk(b"EXIF", b"abc")[:-1])
+    assert sniff_image(unpadded) is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # Simple WebP: nothing may follow the one image chunk.
+        webp_file(vp8l(1, 1) + vp8l(10_001, 1)),
+        webp_file(vp8l(1, 1) + anmf(0, 0, 10_001, 1)),
+        webp_file(vp8l(1, 1) + riff_chunk(b"EXIF", b"ab")),
+        # Bytes after the RIFF container.
+        webp_file(vp8l(1, 1)) + b"\x00\x00",
+        # Extended still: exactly one bitstream, only known chunks.
+        webp_file(vp8x(4, 4) + vp8l(4, 4) + vp8l(4, 4)),
+        webp_file(vp8x(4, 4) + vp8l(4, 4) + riff_chunk(b"ABCD", b"")),
+        webp_file(
+            vp8x(4, 4)
+            + riff_chunk(b"ICCP", b"ab")
+            + riff_chunk(b"ICCP", b"ab")
+            + vp8l(4, 4)
+        ),
+        webp_file(vp8x(4, 4) + anmf(0, 0, 4, 4)),  # frames without the flag
+        # Animated: needs ANIM and frames, no top-level bitstream.
+        webp_file(vp8x(4, 4, 0x02) + ANIM),
+        webp_file(vp8x(4, 4, 0x02) + anmf(0, 0, 4, 4)),
+        webp_file(vp8x(4, 4, 0x02) + ANIM + anmf(0, 0, 4, 4) + vp8l(4, 4)),
+        webp_file(vp8x(4, 4, 0x02) + ANIM + ANIM + anmf(0, 0, 4, 4)),
+        # A frame holding two bitstreams, or an unknown chunk.
+        webp_file(vp8x(4, 4, 0x02) + ANIM + anmf(0, 0, 4, 4, vp8l(4, 4) + vp8l(4, 4))),
+        webp_file(
+            vp8x(4, 4, 0x02)
+            + ANIM
+            + anmf(0, 0, 4, 4, vp8l(4, 4) + riff_chunk(b"ABCD", b""))
+        ),
+    ],
+)
+def test_malformed_webp_structure_is_rejected(data):
+    assert sniff_image(data) is None

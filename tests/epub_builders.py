@@ -6,19 +6,44 @@ import zlib
 OPF_PATH = "OEBPS/book.opf"
 
 
-def png(width: int = 2, height: int = 3) -> bytes:
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(kind + data)
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+
+def png_chunk(kind: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(kind + data)
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+
+def ihdr(width: int, height: int) -> bytes:
+    return png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+
+
+def idat(width: int, height: int) -> bytes:
     rows = b"".join(b"\x00" + b"\x00\x00\x00" * width for _ in range(height))
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(rows))
-        + chunk(b"IEND", b"")
+    return png_chunk(b"IDAT", zlib.compress(rows))
+
+
+IEND = png_chunk(b"IEND", b"")
+
+
+def png(width: int = 2, height: int = 3) -> bytes:
+    return PNG_SIGNATURE + ihdr(width, height) + idat(width, height) + IEND
+
+
+def actl(frames: int) -> bytes:
+    return png_chunk(b"acTL", struct.pack(">II", frames, 0))
+
+
+def fctl(sequence: int, x: int, y: int, width: int, height: int) -> bytes:
+    return png_chunk(
+        b"fcTL",
+        struct.pack(">IIIIIHHBB", sequence, width, height, x, y, 1, 1, 0, 0),
     )
+
+
+def fdat(sequence: int, width: int, height: int) -> bytes:
+    data = idat(width, height)[8:-4]
+    return png_chunk(b"fdAT", struct.pack(">I", sequence) + data)
 
 
 def png_header(width: int, height: int) -> bytes:
@@ -77,6 +102,22 @@ def webp_file(chunks: bytes) -> bytes:
     return b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WEBP" + chunks
 
 
+def vp8x(width: int, height: int, flags: int = 0) -> bytes:
+    header = bytes([flags, 0, 0, 0]) + (width - 1).to_bytes(3, "little")
+    return riff_chunk(b"VP8X", header + (height - 1).to_bytes(3, "little"))
+
+
+def anmf(x: int, y: int, width: int, height: int, inner: bytes | None = None) -> bytes:
+    payload = (x // 2).to_bytes(3, "little") + (y // 2).to_bytes(3, "little")
+    payload += (width - 1).to_bytes(3, "little")
+    payload += (height - 1).to_bytes(3, "little")
+    inner = vp8l(width, height) if inner is None else inner
+    return riff_chunk(b"ANMF", payload + b"\x64\x00\x00\x00" + inner)
+
+
+ANIM = riff_chunk(b"ANIM", b"\x00" * 6)
+
+
 def webp(
     width: int = 8,
     height: int = 9,
@@ -86,40 +127,28 @@ def webp(
 
     Frames are (x, y, width, height); x and y must be even.
     """
-    flags = 0x02 if frames is not None else 0
-    header = bytes([flags, 0, 0, 0]) + (width - 1).to_bytes(3, "little")
-    header += (height - 1).to_bytes(3, "little")
-    chunks = riff_chunk(b"VP8X", header)
     if frames is None:
-        return webp_file(chunks + vp8l(width, height))
-    chunks += riff_chunk(b"ANIM", b"\x00" * 6)
-    for x, y, frame_width, frame_height in frames:
-        payload = (x // 2).to_bytes(3, "little") + (y // 2).to_bytes(3, "little")
-        payload += (frame_width - 1).to_bytes(3, "little")
-        payload += (frame_height - 1).to_bytes(3, "little")
-        payload += b"\x64\x00\x00\x00" + vp8l(frame_width, frame_height)
-        chunks += riff_chunk(b"ANMF", payload)
-    return webp_file(chunks)
+        return webp_file(vp8x(width, height) + vp8l(width, height))
+    chunks = vp8x(width, height, 0x02) + ANIM
+    return webp_file(chunks + b"".join(anmf(*frame) for frame in frames))
 
 
 def apng(width: int, height: int, frames: list[tuple[int, int, int, int]]) -> bytes:
-    """An animated PNG with fcTL frames (x, y, width, height)."""
+    """An animated PNG: frames (x, y, width, height), the first being IDAT.
 
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(kind + data)
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
-
-    still = png(width, height)
-    ihdr, rest = still[: 8 + 25], still[8 + 25 :]
-    controls = chunk(b"acTL", struct.pack(">II", len(frames), 0))
-    for sequence, (x, y, frame_width, frame_height) in enumerate(frames):
-        controls += chunk(
-            b"fcTL",
-            struct.pack(
-                ">IIIIIHHBB", sequence, frame_width, frame_height, x, y, 1, 1, 0, 0
-            ),
-        )
-    return ihdr + controls + rest
+    Sequence numbers run across fcTL and fdAT chunks, as the APNG spec says.
+    """
+    out = PNG_SIGNATURE + ihdr(width, height) + actl(len(frames))
+    sequence = 0
+    for index, (x, y, frame_width, frame_height) in enumerate(frames):
+        out += fctl(sequence, x, y, frame_width, frame_height)
+        sequence += 1
+        if index == 0:
+            out += idat(width, height)
+        else:
+            out += fdat(sequence, frame_width, frame_height)
+            sequence += 1
+    return out + IEND
 
 
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'

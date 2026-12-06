@@ -176,9 +176,22 @@ def _extent(left: int, top: int, width: int, height: int) -> tuple[int, int]:
     return left + width, top + height
 
 
+PNG_CRITICAL = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND"})
+PNG_SINGLETONS = frozenset({b"IHDR", b"PLTE", b"acTL"})
+
+
 def _png_size(data: bytes) -> tuple[int, int]:
-    """Walk every chunk (CRCs checked) and include APNG fcTL frames."""
+    """Walk every chunk strictly; a decoder must see the size we checked.
+
+    IHDR comes first and only once, no unknown critical chunk, one contiguous
+    run of IDAT, and APNG frames (acTL before IDAT, fcTL count and the shared
+    fcTL/fdAT sequence numbers) consistent and inside the canvas.
+    """
     position, size, ended = 8, None, False
+    seen: set[bytes] = set()
+    idat_state = "before"  # before -> inside -> after
+    frames: int | None = None
+    controls = sequence = 0
     while not ended:
         if position + 12 > len(data):
             raise _Malformed("truncated PNG")
@@ -189,23 +202,52 @@ def _png_size(data: bytes) -> tuple[int, int]:
         (crc,) = struct.unpack_from(">I", data, position + 8 + length)
         if zlib.crc32(kind + body) != crc:
             raise _Malformed("bad PNG CRC")
+        if not kind.isalpha():
+            raise _Malformed("bad PNG chunk type")
+        if kind[0] < 0x61 and kind not in PNG_CRITICAL:  # uppercase = critical
+            raise _Malformed("unknown critical PNG chunk")
+        if kind in PNG_SINGLETONS and kind in seen:
+            raise _Malformed("duplicate PNG chunk")
+        seen.add(kind)
         if size is None:
             if kind != b"IHDR" or length != 13:
                 raise _Malformed("PNG must start with IHDR")
-            canvas = struct.unpack_from(">II", body)
-            size = _extent(0, 0, *canvas)
-        elif kind == b"fcTL":
-            if length != 26:
-                raise _Malformed("bad fcTL")
-            width, height, left, top = struct.unpack_from(">IIII", body, 4)
-            # APNG requires frames inside the canvas.
-            right, bottom = _extent(left, top, width, height)
-            if right > size[0] or bottom > size[1]:
-                raise _Malformed("APNG frame outside the canvas")
+            size = _extent(0, 0, *struct.unpack_from(">II", body))
+        if kind == b"IDAT":
+            if idat_state == "after":
+                raise _Malformed("IDAT chunks are not contiguous")
+            idat_state = "inside"
+        elif idat_state == "inside":
+            idat_state = "after"
+        if kind == b"acTL":
+            if idat_state != "before" or length != 8:
+                raise _Malformed("bad acTL")
+            frames = struct.unpack_from(">I", body)[0]
+            if not frames:
+                raise _Malformed("APNG without frames")
+        elif kind in {b"fcTL", b"fdAT"}:
+            if frames is None or length < 4:
+                raise _Malformed("APNG chunk without acTL")
+            if struct.unpack_from(">I", body)[0] != sequence:
+                raise _Malformed("APNG sequence number out of order")
+            sequence += 1
+            if kind == b"fcTL":
+                if length != 26:
+                    raise _Malformed("bad fcTL")
+                controls += 1
+                width, height, left, top = struct.unpack_from(">IIII", body, 4)
+                # APNG requires frames inside the canvas.
+                right, bottom = _extent(left, top, width, height)
+                if right > size[0] or bottom > size[1]:
+                    raise _Malformed("APNG frame outside the canvas")
         ended = kind == b"IEND"
         position += 12 + length
     if position != len(data):
         raise _Malformed("data after IEND")
+    if idat_state == "before":
+        raise _Malformed("PNG without IDAT")
+    if frames is not None and controls != frames:
+        raise _Malformed("APNG frame count mismatch")
     return size
 
 
@@ -261,10 +303,12 @@ def _riff_chunks(data: bytes, start: int, end: int) -> list[tuple[bytes, bytes]]
         if start + 8 > end:
             raise _Malformed("truncated RIFF chunk header")
         fourcc, length = struct.unpack_from("<4sI", data, start)
-        if start + 8 + length > end:
+        padded = length + (length & 1)
+        # Odd-sized chunks must carry their padding byte.
+        if start + 8 + padded > end:
             raise _Malformed("RIFF chunk runs past its container")
         chunks.append((fourcc, data[start + 8 : start + 8 + length]))
-        start += 8 + length + (length & 1)
+        start += 8 + padded
     return chunks
 
 
@@ -283,32 +327,55 @@ def _bitstream_size(fourcc: bytes, payload: bytes) -> tuple[int, int] | None:
     return None
 
 
+WEBP_METADATA = frozenset({b"ICCP", b"EXIF", b"XMP "})
+WEBP_BITSTREAMS = frozenset({b"VP8 ", b"VP8L"})
+
+
+def _webp_frame(chunks: list[tuple[bytes, bytes]], expected: tuple[int, int]) -> None:
+    """One image: optional ALPH, then exactly one bitstream of the given size."""
+    kinds = [fourcc for fourcc, _ in chunks]
+    if kinds not in ([b"VP8 "], [b"VP8L"], [b"ALPH", b"VP8 "]):
+        raise _Malformed("bad WebP image chunks")
+    if _bitstream_size(*chunks[-1]) != expected:
+        raise _Malformed("WebP bitstream size mismatch")
+
+
 def _webp_size(data: bytes) -> tuple[int, int]:
-    """Simple or extended WebP; every bitstream and ANMF frame is checked."""
+    """Simple or extended WebP, walked strictly: only known chunks, each once,
+    every bitstream and ANMF frame checked against the canvas."""
     (riff_size,) = struct.unpack_from("<I", data, 4)
-    if riff_size + 8 > len(data):
-        raise _Malformed("truncated WebP")
-    chunks = _riff_chunks(data, 12, 8 + riff_size)
+    if riff_size + 8 != len(data):
+        raise _Malformed("WebP size disagrees with the RIFF header")
+    chunks = _riff_chunks(data, 12, len(data))
     if not chunks:
         raise _Malformed("empty WebP")
     fourcc, payload = chunks[0]
-    if fourcc != b"VP8X":
-        size = _bitstream_size(fourcc, payload)
-        if size is None:
-            raise _Malformed("no WebP image")
-        return _extent(0, 0, *size)
-    if len(payload) < 10:
-        raise _Malformed("bad VP8X")
+    if fourcc in WEBP_BITSTREAMS:
+        # The simple format is exactly one image chunk.
+        if len(chunks) != 1:
+            raise _Malformed("extra chunks in a simple WebP")
+        return _extent(0, 0, *_bitstream_size(fourcc, payload))
+    if fourcc != b"VP8X" or len(payload) < 10:
+        raise _Malformed("bad WebP header")
+    animated = bool(payload[0] & 0x02)
     canvas = _extent(
         0,
         0,
         int.from_bytes(payload[4:7], "little") + 1,
         int.from_bytes(payload[7:10], "little") + 1,
     )
-    images = 0
+    image: list[tuple[bytes, bytes]] = []
+    frames = 0
+    seen: set[bytes] = set()
     for fourcc, payload in chunks[1:]:
-        if fourcc == b"ANMF":
-            if len(payload) < 16:
+        if fourcc in WEBP_METADATA or fourcc == b"ANIM":
+            if fourcc in seen:
+                raise _Malformed("duplicate WebP chunk")
+            seen.add(fourcc)
+            if fourcc == b"ANIM" and (not animated or frames):
+                raise _Malformed("misplaced ANIM")
+        elif fourcc == b"ANMF":
+            if not animated or b"ANIM" not in seen or len(payload) < 16:
                 raise _Malformed("bad ANMF")
             left = int.from_bytes(payload[0:3], "little") * 2
             top = int.from_bytes(payload[3:6], "little") * 2
@@ -316,21 +383,22 @@ def _webp_size(data: bytes) -> tuple[int, int]:
                 int.from_bytes(payload[6:9], "little") + 1,
                 int.from_bytes(payload[9:12], "little") + 1,
             )
-            expected = frame
-            inner = _riff_chunks(payload, 16, len(payload))
             right, bottom = _extent(left, top, *frame)
             if right > canvas[0] or bottom > canvas[1]:
                 raise _Malformed("WebP frame outside the canvas")
+            _webp_frame(_riff_chunks(payload, 16, len(payload)), frame)
+            frames += 1
+        elif fourcc in WEBP_BITSTREAMS or fourcc == b"ALPH":
+            if animated:
+                raise _Malformed("still image chunk in an animation")
+            image.append((fourcc, payload))
         else:
-            expected, inner = canvas, [(fourcc, payload)]
-        for inner_fourcc, inner_payload in inner:
-            size = _bitstream_size(inner_fourcc, inner_payload)
-            if size is not None:
-                if size != expected:
-                    raise _Malformed("WebP bitstream size mismatch")
-                images += 1
-    if not images:
-        raise _Malformed("no WebP image")
+            raise _Malformed("unknown WebP chunk")
+    if animated:
+        if not frames:
+            raise _Malformed("animation without frames")
+    else:
+        _webp_frame(image, canvas)
     return canvas
 
 
