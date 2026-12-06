@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from booksync.api.pagination import decode_page_token, encode_page_token
 from booksync.errors import ApiError
+from booksync.library.books import get_book
 
 # The config is a SQL constant, matching the generated vector and its GIN index.
 # Rank is widened to float8 so cursor comparisons round-trip the float4 exactly.
@@ -17,8 +18,9 @@ WITH matches AS (
            ts_rank(t.tsv, websearch_to_tsquery('english', :q))::float8 AS rank
     FROM book_text t
     JOIN book_files f ON f.blob_sha256 = t.blob_sha256
-    JOIN books b ON b.id = f.book_id
-    WHERE t.tsv @@ websearch_to_tsquery('english', :q)
+    JOIN books b ON b.tenant_id = f.tenant_id AND b.id = f.book_id
+    WHERE b.tenant_id = :tenant_id
+      AND t.tsv @@ websearch_to_tsquery('english', :q)
       AND b.removed_at IS NULL AND b.purged_at IS NULL
       AND f.index_state = 'ready'
       {book_filter}
@@ -113,14 +115,18 @@ def _hit(row) -> dict:
 def search(
     session: Session,
     *,
+    tenant_id: UUID,
     q: str,
     book_id: UUID | None,
     limit: int,
     page_token: str | None,
 ) -> dict:
+    if book_id is not None:
+        get_book(session, tenant_id, book_id)  # 404 for another tenant's book
     filters = {"q": q, "book_id": str(book_id) if book_id else None}
     params = {
         "q": q,
+        "tenant_id": tenant_id,
         "book_id": book_id,
         "limit": limit + 1,
         "headline_options": "HighlightAll=true, StartSel=\x01, StopSel=\x02",
@@ -172,11 +178,13 @@ def search(
         )
     pending = session.scalars(
         text("""
-        SELECT DISTINCT b.id FROM books b JOIN book_files f ON f.book_id = b.id
-        WHERE b.removed_at IS NULL AND b.purged_at IS NULL
+        SELECT DISTINCT b.id FROM books b
+        JOIN book_files f ON f.tenant_id = b.tenant_id AND f.book_id = b.id
+        WHERE b.tenant_id = :tenant_id AND b.removed_at IS NULL AND b.purged_at IS NULL
           AND f.index_state <> 'ready'
         ORDER BY b.id
-    """)
+    """),
+        {"tenant_id": tenant_id},
     ).all()
     return {
         "hits": [_hit(row) for row in rows[:limit]],

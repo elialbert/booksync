@@ -20,4 +20,11 @@ def search_endpoint(
     limit: Annotated[int, Query(ge=1, le=500)] = 20,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> dict:
-    return search(session, q=q, book_id=book_id, limit=limit, page_token=page_token)
+    return search(
+        session,
+        tenant_id=principal.tenant_id,
+        q=q,
+        book_id=book_id,
+        limit=limit,
+        page_token=page_token,
+    )

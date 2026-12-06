@@ -11,13 +11,15 @@ from booksync.library.serialize import rest_book
 from booksync.models import Annotation, BookFile, BookState, DevicePosition, Position
 from booksync.sync.entities import ANNOTATION_FIELDS
 from booksync.sync.rest import base_revision, precondition_failed
-from booksync.sync.revisions import lock_sync_state
+from booksync.sync.revisions import locked_tenant_id
 from booksync.sync.writes import write_fields
 
 
-def purge_book(session: Session, book_id: UUID, if_match: str | None) -> None:
-    lock_sync_state(session)
-    book = get_book(session, book_id)
+def purge_book(
+    session: Session, user_id: UUID, book_id: UUID, if_match: str | None
+) -> None:
+    tenant_id = locked_tenant_id(session, user_id)
+    book = get_book(session, tenant_id, book_id)
     if base_revision(if_match, book.rev) != book.rev:
         raise precondition_failed(rest_book(book))
     now = datetime.now(UTC)

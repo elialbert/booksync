@@ -8,10 +8,10 @@ from sqlalchemy.orm import Session
 from booksync.api.pagination import decode_page_token, encode_page_token
 from booksync.errors import ApiError
 from booksync.library.books import get_book
-from booksync.models import Annotation
+from booksync.models import Annotation, Book
 from booksync.sync.entities import rest_annotation
 from booksync.sync.rest import base_revision, rest_write
-from booksync.sync.revisions import lock_sync_state
+from booksync.sync.revisions import locked_tenant_id
 
 
 def get_annotation(session: Session, user_id: UUID, annotation_id: UUID) -> Annotation:
@@ -32,9 +32,9 @@ def edit_annotation(
     book_id: UUID | None = None,
     delete: bool = False,
 ) -> dict | None:
-    lock_sync_state(session)
+    tenant_id = locked_tenant_id(session, user_id)
     if book_id is not None:
-        get_book(session, book_id)
+        get_book(session, tenant_id, book_id)
         row = session.get(Annotation, (user_id, annotation_id))
         current = rest_annotation(row) if row and row.deleted_at is None else {}
     else:
@@ -44,6 +44,7 @@ def edit_annotation(
     rest_write(
         session,
         user_id,
+        tenant_id,
         device_id,
         current,
         base_rev=base,
@@ -93,6 +94,7 @@ def markdown_title(title: str) -> str:
 def list_annotations(
     session: Session,
     user_id: UUID,
+    tenant_id: UUID,
     *,
     book_id: UUID | None = None,
     kind: str | None = None,
@@ -101,9 +103,11 @@ def list_annotations(
     page_token: str | None = None,
     markdown: bool = False,
 ) -> dict | str:
-    book = get_book(session, book_id) if book_id is not None else None
+    book = get_book(session, tenant_id, book_id) if book_id is not None else None
     statement = select(Annotation).where(
-        Annotation.user_id == user_id, Annotation.deleted_at.is_(None)
+        Annotation.user_id == user_id,
+        Annotation.deleted_at.is_(None),
+        Annotation.book_id.in_(select(Book.id).where(Book.tenant_id == tenant_id)),
     )
     if book_id is not None:
         statement = statement.where(Annotation.book_id == book_id)

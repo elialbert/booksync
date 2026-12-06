@@ -48,5 +48,7 @@ class LoginResult(BaseModel):
 
 class MeResult(BaseModel):
     user: UserInfo
+    tenant_id: UUID
+    share_with_team: bool
     device: DeviceInfo
     scopes: list[str]

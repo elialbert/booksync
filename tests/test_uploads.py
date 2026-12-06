@@ -21,7 +21,16 @@ from booksync.errors import ApiError
 from booksync.library import upload
 from booksync.library.resumable import expire_uploads, patch_upload, upload_path
 from booksync.main import create_app
-from booksync.models import Blob, Book, BookFile, Device, SyncState, Upload, User
+from booksync.models import (
+    Blob,
+    Book,
+    BookFile,
+    Device,
+    SyncState,
+    Tenant,
+    Upload,
+    User,
+)
 from booksync.storage import BlobStore
 from booksync.sync.prune import prune
 
@@ -32,8 +41,16 @@ OFFSET_CT = "application/offset+octet-stream"
 def upload_users(db_engine):
     results = []
     with Session(db_engine) as session:
+        # One shared tenant: the existing suites exercise a household library.
+        tenant = Tenant(name="household", team_reseed_epoch=1)
+        session.add(tenant)
+        session.flush()
         for index in range(2):
-            user = User(username=f"uploader-{index}", password_hash="unused")
+            user = User(
+                username=f"uploader-{index}",
+                password_hash="unused",
+                tenant_id=tenant.id,
+            )
             session.add(user)
             session.flush()
             device = Device(user_id=user.id, name=f"Phone {index}", platform="ios")
@@ -55,6 +72,7 @@ def upload_users(db_engine):
                     read_headers={"Authorization": f"Bearer {read_secret}"},
                     user_id=user.id,
                     device_id=device.id,
+                    tenant_id=tenant.id,
                 )
             )
         session.commit()
@@ -212,6 +230,7 @@ def test_resume_after_simulated_interruption(
                     data_dir=client.app.state.settings.data_dir,
                     upload_id=UUID(upload_id),
                     user_id=user.user_id,
+                    tenant_id=user.tenant_id,
                     device_id=user.device_id,
                 )
             )
@@ -306,6 +325,7 @@ def test_oversize_create_and_patch(client, db_engine, upload_users, epub_factory
                     data_dir=client.app.state.settings.data_dir,
                     upload_id=UUID(upload_id),
                     user_id=user.user_id,
+                    tenant_id=user.tenant_id,
                     device_id=user.device_id,
                 )
             )
@@ -714,6 +734,7 @@ def test_uploads_table_check_constraints(
     with Session(db_engine) as session:
         row = Upload(
             user_id=upload_users[0].user_id,
+            tenant_id=session.get(User, upload_users[0].user_id).tenant_id,
             sha256="a" * 64,
             size=100,
             offset=0,

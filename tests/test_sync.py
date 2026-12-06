@@ -17,6 +17,7 @@ from booksync.models import (
     DevicePosition,
     Position,
     SyncState,
+    Tenant,
     Token,
     User,
 )
@@ -29,8 +30,14 @@ from booksync.sync.push import payload_hash, push_ops
 def readers(db_engine):
     people = []
     with Session(db_engine) as session:
+        # One shared tenant: the existing suites exercise a household library.
+        tenant = Tenant(name="household", team_reseed_epoch=1)
+        session.add(tenant)
+        session.flush()
         for index in range(2):
-            user = User(username=f"reader-{index}", password_hash="unused")
+            user = User(
+                username=f"reader-{index}", password_hash="unused", tenant_id=tenant.id
+            )
             session.add(user)
             session.flush()
             for device_number in range(2):
@@ -51,6 +58,7 @@ def readers(db_engine):
                         user_id=user.id,
                         device_id=device.id,
                         token_id=token.id,
+                        tenant_id=tenant.id,
                     )
                 )
         session.commit()
@@ -275,7 +283,12 @@ def test_shared_books_private_positions_and_final_cursor(
     assert empty["changes"] == []
     with Session(db_engine) as session:
         assert session.get(Device, first.device_id).last_pull_rev == last
-    pull(client, first, cursor=encode_cursor("i", result["epoch"], 0), limit=1)
+    pull(
+        client,
+        first,
+        cursor=encode_cursor("i", result["epoch"], first.tenant_id, 0),
+        limit=1,
+    )
     with Session(db_engine) as session:
         assert session.get(Device, first.device_id).last_pull_rev == last
     path = f"/v1/books/{books[0]['id']}/positions"
@@ -307,7 +320,7 @@ def test_snapshot_paging_skips_minimum_and_cursor_reasons(
         response = client.get(
             "/v1/sync/changes",
             headers=reader.headers,
-            params={"cursor": encode_cursor(mode, epoch, rev)},
+            params={"cursor": encode_cursor(mode, epoch, reader.tenant_id, rev)},
         )
         assert response.status_code == 410 and response.json()["reason"] == reason
     assert (
@@ -451,11 +464,11 @@ def test_pull_is_one_readonly_repeatable_read_snapshot(
     book = upload(client, reader, epub_factory)
     original = module.feed_branches
 
-    def inspect_transaction(user_id):
+    def inspect_transaction(user_id, tenant_id):
         # Commit after pull has read head_rev but before it loads feed rows.
         with Session(db_engine) as session:
             push_ops(session, reader.user_id, reader.device_id, None, [operation(book)])
-        return original(user_id)
+        return original(user_id, tenant_id)
 
     from sqlalchemy import event
 

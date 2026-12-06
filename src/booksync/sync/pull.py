@@ -13,16 +13,23 @@ from booksync.models import (
     Device,
     Position,
     SyncState,
+    User,
 )
 from booksync.sync.cursors import decode_cursor, encode_cursor, validate_cursor
 from booksync.sync.entities import annotation_entity, book_state_entity
 from booksync.sync.positions import serialize_position
 
 
-def feed_branches(user_id: UUID) -> list:
-    """One indexed branch per shared or caller-owned feed entity."""
+def feed_branches(user_id: UUID, tenant_id: UUID) -> list:
+    """One indexed branch per tenant-library or caller-owned feed entity.
+
+    Per-user rows are scoped by `user_id` alone (§7.2) so payload-free
+    tombstones on a former team's books still reach their owner.
+    """
     return [
-        select(literal("book").label("type"), Book.id.label("id"), Book.rev),
+        select(literal("book").label("type"), Book.id.label("id"), Book.rev).where(
+            Book.tenant_id == tenant_id
+        ),
         select(literal("position"), Position.book_id, Position.rev).where(
             Position.user_id == user_id
         ),
@@ -38,6 +45,8 @@ def feed_branches(user_id: UUID) -> list:
 def pull_changes(
     engine: Engine, user_id: UUID, device_id: UUID, cursor: str | None, limit: int
 ) -> dict:
+    """§7.2. The caller's tenant is read inside the feed snapshot, so a
+    concurrent team move cannot pair one tenant's cursor with another's rows."""
     incoming = decode_cursor(cursor) if cursor is not None else None
     with (
         engine.connect().execution_options(
@@ -46,11 +55,17 @@ def pull_changes(
         Session(connection) as session,
         session.begin(),
     ):
-        state = session.get(SyncState, 1)
+        # One round trip for both, keeping the page's query count constant.
+        tenant = select(User.tenant_id).where(User.id == user_id).scalar_subquery()
+        state, tenant_id = session.execute(
+            select(SyncState, tenant).where(SyncState.id == 1)
+        ).one()
         if incoming:
-            validate_cursor(incoming, state.epoch, state.head_rev, state.min_valid_rev)
+            validate_cursor(
+                incoming, state.epoch, tenant_id, state.head_rev, state.min_valid_rev
+            )
         after = incoming.rev if incoming else 0
-        feed = union_all(*feed_branches(user_id)).subquery()
+        feed = union_all(*feed_branches(user_id, tenant_id)).subquery()
         rows = session.execute(
             select(feed).where(feed.c.rev > after).order_by(feed.c.rev).limit(limit + 1)
         ).all()
@@ -62,7 +77,8 @@ def pull_changes(
             for book in session.scalars(
                 select(Book)
                 .where(
-                    Book.id.in_([row.id for row in rows[:limit] if row.type == "book"])
+                    Book.tenant_id == tenant_id,
+                    Book.id.in_([row.id for row in rows[:limit] if row.type == "book"]),
                 )
                 .options(selectinload(Book.files).selectinload(BookFile.blob))
             )
@@ -117,8 +133,11 @@ def pull_changes(
         next_rev = rows[limit - 1].rev if has_more else state.head_rev
         result = {
             "changes": changes,
-            "cursor": encode_cursor(mode if has_more else "i", state.epoch, next_rev),
+            "cursor": encode_cursor(
+                mode if has_more else "i", state.epoch, tenant_id, next_rev
+            ),
             "epoch": state.epoch,
+            "tenant_id": str(tenant_id),
             "has_more": has_more,
             "head_rev": state.head_rev,
         }
@@ -131,6 +150,9 @@ def pull_changes(
                 (
                     select(SyncState.id)
                     .where(SyncState.id == 1, SyncState.epoch == incoming.epoch)
+                    .exists()
+                    & select(User.id)
+                    .where(User.id == user_id, User.tenant_id == incoming.tenant_id)
                     .exists(),
                     func.greatest(func.coalesce(Device.last_pull_rev, 0), incoming.rev),
                 ),

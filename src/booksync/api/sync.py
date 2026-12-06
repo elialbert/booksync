@@ -105,5 +105,10 @@ async def push_endpoint(request: Request, principal: Write, session: Db) -> dict
         )
     user_id, device_id = principal.user.id, principal.device.id
     return await run_in_threadpool(
-        push_ops, session, user_id, device_id, payload.epoch, payload.ops
+        push_ops,
+        session,
+        user_id,
+        device_id,
+        payload.epoch,
+        payload.ops,
     )

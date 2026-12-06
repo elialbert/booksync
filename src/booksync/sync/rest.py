@@ -33,6 +33,7 @@ def precondition_failed(entity: dict) -> ApiError:
 def rest_write(
     session: Session,
     user_id: UUID,
+    tenant_id: UUID,
     device_id: UUID,
     current: dict,
     *,
@@ -41,7 +42,7 @@ def rest_write(
 ) -> dict:
     try:
         op = Operation(op_id=uuid4(), base_rev=base_rev, **operation)
-        result = apply_operation(session, user_id, device_id, op)
+        result = apply_operation(session, user_id, tenant_id, device_id, op)
     except ValidationError as exc:
         session.rollback()
         raise validation_failure(exc) from exc

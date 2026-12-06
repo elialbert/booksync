@@ -16,6 +16,7 @@ from pydantic import (
     StrictBool,
     TypeAdapter,
 )
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from booksync.library.serialize import _time
@@ -228,7 +229,7 @@ def annotation_patch(op: Operation, row: Annotation | None) -> dict:
 
 
 def apply_annotation(
-    session: Session, user_id: UUID, device_id: UUID, op: Operation
+    session: Session, user_id: UUID, tenant_id: UUID, device_id: UUID, op: Operation
 ) -> dict:
     if op.id is None or op.action not in {"upsert", "delete"}:
         raise invalid_op()
@@ -245,13 +246,15 @@ def apply_annotation(
             else {"op_id": str(op.op_id), "status": status}
         )
     if row is not None:
-        book = session.get(Book, row.book_id)
+        book = session.scalar(
+            select(Book).where(Book.id == row.book_id, Book.tenant_id == tenant_id)
+        )
         if op.book is not None:
-            referenced = resolve_book(session, op)
+            referenced = resolve_book(session, tenant_id, op)
             if referenced is None or referenced.id != row.book_id:
                 raise invalid_op("immutable_field")
     else:
-        book = resolve_book(session, op)
+        book = resolve_book(session, tenant_id, op)
     if book is None or book.purged_at is not None:
         return {"op_id": str(op.op_id), "status": "gone"}
     if op.action == "delete":
@@ -280,20 +283,25 @@ def apply_annotation(
     return result
 
 
-def apply_edit(session: Session, user_id: UUID, device_id: UUID, op: Operation) -> dict:
+def apply_edit(
+    session: Session, user_id: UUID, tenant_id: UUID, device_id: UUID, op: Operation
+) -> dict:
     if op.type == "annotation":
-        return apply_annotation(session, user_id, device_id, op)
+        return apply_annotation(session, user_id, tenant_id, device_id, op)
     if op.type not in {"book", "book_state"} or op.action != "update":
         raise invalid_op()
     if op.type == "book":
         if op.id is None:
             raise invalid_op()
-        row = session.get(Book, op.id)
+        # Another tenant's book id is indistinguishable from a purged one.
+        row = session.scalar(
+            select(Book).where(Book.id == op.id, Book.tenant_id == tenant_id)
+        )
         book = row
         fields = validated_patch(BookFields, op.fields)
         entity = book_entity
     else:
-        book = resolve_book(session, op)
+        book = resolve_book(session, tenant_id, op)
         if book is None or book.purged_at is not None:
             return {"op_id": str(op.op_id), "status": "gone"}
         row = session.get(BookState, (user_id, book.id))

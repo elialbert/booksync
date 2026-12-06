@@ -39,6 +39,7 @@ def create_upload_endpoint(
         session,
         data_dir=settings.data_dir,
         user_id=principal.user.id,
+        tenant_id=principal.tenant_id,
         device_id=principal.device.id,
         sha256=body.sha256,
         size=body.size,
@@ -56,7 +57,9 @@ def head_upload_endpoint(
     principal: Write,
     session: Db,
 ) -> Response:
-    offset = get_upload_offset(session, upload_id, principal.user.id)
+    offset = get_upload_offset(
+        session, upload_id, principal.user.id, principal.tenant_id
+    )
     return Response(status_code=204, headers={"Upload-Offset": str(offset)})
 
 
@@ -93,6 +96,7 @@ async def patch_upload_endpoint(
         data_dir=settings.data_dir,
         upload_id=upload_id,
         user_id=principal.user.id,
+        tenant_id=principal.tenant_id,
         device_id=principal.device.id,
     )
     if book is None:
@@ -112,5 +116,9 @@ def delete_upload_endpoint(
     session: Db,
 ) -> None:
     delete_upload(
-        session, request.app.state.settings.data_dir, upload_id, principal.user.id
+        session,
+        request.app.state.settings.data_dir,
+        upload_id,
+        principal.user.id,
+        principal.tenant_id,
     )

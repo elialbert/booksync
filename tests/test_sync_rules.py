@@ -1,9 +1,19 @@
+import base64
 from uuid import uuid4
 
 import pytest
 
 from booksync.errors import ApiError
-from booksync.sync.cursors import Cursor, decode_cursor, encode_cursor, validate_cursor
+from booksync.sync.cursors import (
+    Cursor,
+    TeamCursor,
+    decode_cursor,
+    decode_team_cursor,
+    encode_cursor,
+    encode_team_cursor,
+    validate_cursor,
+    validate_team_cursor,
+)
 from booksync.sync.locators import validate_locator
 from booksync.sync.rules import combine_statuses, field_is_concurrent, position_status
 
@@ -30,24 +40,76 @@ def test_shared_field_provenance_and_status_precedence():
     assert combine_statuses(["gone", "conflict", "applied"]) == "gone"
 
 
+TENANT, OTHER = uuid4(), uuid4()
+
+
 @pytest.mark.parametrize("kind", ["s", "i"])
 def test_cursors(kind):
-    cursor = decode_cursor(encode_cursor(kind, "epoch", 50))
-    assert cursor == Cursor(kind, "epoch", 50)
-    validate_cursor(cursor, "epoch", 50, 50)
-    for epoch, head, minimum, reason in [
-        ("new", 50, 0, "epoch_changed"),
-        ("epoch", 49, 0, "epoch_changed"),
+    cursor = decode_cursor(encode_cursor(kind, "epoch", TENANT, 50))
+    assert cursor == Cursor(kind, "epoch", TENANT, 50)
+    validate_cursor(cursor, "epoch", TENANT, 50, 50)
+    for epoch, tenant, head, minimum, reason in [
+        ("new", TENANT, 50, 0, "epoch_changed"),
+        ("epoch", TENANT, 49, 0, "epoch_changed"),
+        ("epoch", OTHER, 50, 0, "tenant_changed"),
+        ("new", OTHER, 50, 0, "tenant_and_epoch_changed"),
+        ("epoch", OTHER, 49, 0, "tenant_and_epoch_changed"),
+        ("epoch", OTHER, 60, 60, "tenant_changed"),
     ]:
         with pytest.raises(ApiError) as caught:
-            validate_cursor(cursor, epoch, head, minimum)
+            validate_cursor(cursor, epoch, tenant, head, minimum)
         assert caught.value.reason == reason
     if kind == "s":
-        validate_cursor(cursor, "epoch", 60, 60)
+        validate_cursor(cursor, "epoch", TENANT, 60, 60)
     else:
         with pytest.raises(ApiError) as caught:
-            validate_cursor(cursor, "epoch", 60, 60)
+            validate_cursor(cursor, "epoch", TENANT, 60, 60)
         assert caught.value.reason == "pruned"
+
+
+def test_legacy_three_part_cursor_is_epoch_changed():
+    legacy = base64.urlsafe_b64encode(b"i:epoch:5").decode().rstrip("=")
+    cursor = decode_cursor(legacy)
+    with pytest.raises(ApiError) as caught:
+        validate_cursor(cursor, "epoch", TENANT, 50, 0)
+    assert caught.value.status == 410 and caught.value.reason == "epoch_changed"
+
+
+def test_feeds_reject_each_others_cursors():
+    own = encode_cursor("i", "epoch", TENANT, 5)
+    team = encode_team_cursor("ti", "epoch", TENANT, 1, 5)
+    snapshot = encode_team_cursor("ts", "epoch", TENANT, 1, 5, 9)
+    for value in (team, snapshot):
+        with pytest.raises(ApiError) as caught:
+            decode_cursor(value)
+        assert caught.value.status == 400
+    with pytest.raises(ApiError) as caught:
+        decode_team_cursor(own)
+    assert caught.value.status == 400
+    assert decode_team_cursor(snapshot) == TeamCursor("ts", "epoch", TENANT, 1, 5, 9)
+    for value in ("ti:epoch:not-a-uuid:1:5", f"ti:epoch:{str(TENANT).upper()}:1:5"):
+        raw = base64.urlsafe_b64encode(value.encode()).decode()
+        with pytest.raises(ApiError):
+            decode_team_cursor(raw)
+
+
+def test_team_cursor_checks():
+    incremental = TeamCursor("ti", "epoch", TENANT, 2, 50)
+    paused = TeamCursor("ts", "epoch", TENANT, 2, 50, 40)
+    validate_team_cursor(incremental, "epoch", TENANT, 2, 50, 50)
+    validate_team_cursor(paused, "epoch", TENANT, 2, 50, 40)
+    for cursor, epoch, tenant, reseed, head, minimum, reason in [
+        (incremental, "new", TENANT, 2, 50, 0, "epoch_changed"),
+        (incremental, "epoch", TENANT, 2, 49, 0, "epoch_changed"),
+        (incremental, "new", OTHER, 3, 50, 0, "epoch_changed"),
+        (incremental, "epoch", OTHER, 2, 50, 0, "team_changed"),
+        (incremental, "epoch", TENANT, 3, 50, 0, "team_changed"),
+        (incremental, "epoch", TENANT, 2, 60, 51, "pruned"),
+        (paused, "epoch", TENANT, 2, 60, 41, "pruned"),
+    ]:
+        with pytest.raises(ApiError) as caught:
+            validate_team_cursor(cursor, epoch, tenant, reseed, head, minimum)
+        assert caught.value.reason == reason
 
 
 @pytest.mark.parametrize("raw", ["", "invalid", "*", "é", "aTpleDoxLjA", "aTpleDotMQ"])

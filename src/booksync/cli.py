@@ -1,4 +1,4 @@
-"""Local user/token administration and server-wide sync maintenance."""
+"""Local user/token/tenant administration and server-wide sync maintenance."""
 
 import argparse
 import getpass
@@ -17,7 +17,15 @@ from booksync.auth.users import create_user, find_user
 from booksync.config import Settings
 from booksync.db import create_db_engine
 from booksync.library.extract import reextract_books
+from booksync.storage import upload_path
 from booksync.sync.prune import prune, reset_epoch
+from booksync.tenants import (
+    add_member,
+    create_tenant,
+    find_tenant,
+    remove_member,
+    set_disabled,
+)
 
 
 def _password(stdin: bool) -> str:
@@ -33,6 +41,28 @@ def _password(stdin: bool) -> str:
     return password
 
 
+def _tenant_command(engine, settings: Settings, args: argparse.Namespace) -> str:
+    """`tenant add`, `team add` and `team remove` (§3.1)."""
+    with Session(engine) as session:
+        if args.command == "tenant":
+            tenant = create_tenant(session, args.name)
+            session.commit()
+            return f"Tenant {tenant.name} created ({tenant.id})."
+        tenant = find_tenant(session, args.tenant)
+        if tenant is None:
+            raise ValueError("Tenant not found.")
+        user = find_user(session, args.user)
+        if user is None:
+            raise ValueError("User not found.")
+        move = add_member if args.action == "add" else remove_member
+        discarded = move(session, tenant, user.id)
+        session.commit()
+    # Partial upload files go only after the rows are gone for good.
+    for upload_id in discarded:
+        upload_path(settings.data_dir, upload_id).unlink(missing_ok=True)
+    return f"Team {args.action} completed."
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="booksync")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -43,6 +73,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         action.add_argument("name")
         if name in {"add", "passwd"}:
             action.add_argument("--password-stdin", action="store_true")
+        if name == "add":
+            action.add_argument("--tenant", help="Existing tenant name or UUID")
+    tenant = commands.add_parser("tenant")
+    tenant_actions = tenant.add_subparsers(dest="action", required=True)
+    tenant_actions.add_parser("add").add_argument("name")
+    team = commands.add_parser("team")
+    team_actions = team.add_subparsers(dest="action", required=True)
+    for name in ("add", "remove"):
+        action = team_actions.add_parser(name)
+        action.add_argument("tenant")
+        action.add_argument("user")
     token = commands.add_parser("token")
     token_actions = token.add_subparsers(dest="action", required=True)
     token_add = token_actions.add_parser("add")
@@ -74,6 +115,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if summary.failed else 0
     secret = None
     try:
+        if args.command in {"tenant", "team"}:
+            print(_tenant_command(engine, settings, args))
+            return 0
         if args.command == "sync":
             with Session(engine) as session:
                 if args.action == "prune":
@@ -108,7 +152,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif args.action == "add":
                 if existing is not None:
                     raise ValueError("Username already exists.")
-                create_user(session, args.name, _password(args.password_stdin))
+                target = None
+                if args.tenant is not None:
+                    target = find_tenant(session, args.tenant)
+                    if target is None:
+                        raise ValueError("Tenant not found.")
+                create_user(session, args.name, _password(args.password_stdin), target)
             else:
                 if existing is None:
                     raise ValueError("User not found.")
@@ -117,13 +166,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         _password(args.password_stdin)
                     )
                 else:
-                    existing.disabled_at = (
-                        datetime.now(UTC) if args.action == "disable" else None
-                    )
+                    set_disabled(session, existing.id, args.action == "disable")
             session.commit()
     except IntegrityError:
         # A concurrent add can race the lookup; never print SQL or bound secrets.
-        print("Error: username already exists.", file=sys.stderr)
+        noun = "tenant name" if args.command == "tenant" else "username"
+        print(f"Error: {noun} already exists.", file=sys.stderr)
         return 1
     except ValueError as error:
         print(f"Error: {error}", file=sys.stderr)

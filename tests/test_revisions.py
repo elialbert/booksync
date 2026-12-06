@@ -7,14 +7,18 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from booksync.models import SyncState, User
+from booksync.models import SyncState, Tenant, User
 from booksync.sync.revisions import allocate_rev
 
 
 def test_two_users_revisions_block_and_commit_in_order(db_engine):
     with Session(db_engine) as session:
+        tenant = Tenant(name="household", team_reseed_epoch=1)
+        session.add(tenant)
+        session.flush()
         users = [
-            User(username=name, password_hash="unused") for name in ("first", "second")
+            User(username=name, password_hash="unused", tenant_id=tenant.id)
+            for name in ("first", "second")
         ]
         session.add_all(users)
         session.commit()

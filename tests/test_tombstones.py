@@ -211,7 +211,11 @@ def test_prune_highest_child_revision_retention_and_gc(
         session.flush()
         # A cover-only reference must keep a blob alive.
         live = Book(
-            rev=highest + 1, title="Live", sort_title="Live", cover_sha256=digests[2]
+            tenant_id=reader.tenant_id,
+            rev=highest + 1,
+            title="Live",
+            sort_title="Live",
+            cover_sha256=digests[2],
         )
         session.add(live)
         session.get(SyncState, 1).head_rev = highest + 1
@@ -219,7 +223,11 @@ def test_prune_highest_child_revision_retention_and_gc(
             row.created_at = datetime.now(UTC) - timedelta(days=31)
         session.add(
             AppliedOp(
-                user_id=reader.user_id, op_id=uuid4(), payload_hash=b"x" * 32, result={}
+                user_id=reader.user_id,
+                tenant_id=reader.tenant_id,
+                op_id=uuid4(),
+                payload_hash=b"x" * 32,
+                result={},
             )
         )
         session.commit()
@@ -235,6 +243,7 @@ def test_prune_highest_child_revision_retention_and_gc(
             "book_states": 1,
             "positions": 1,
             "books": 1,
+            "team_visibility_tombstones": 0,
             "applied_ops": 3,
             "blobs": 2,
         }

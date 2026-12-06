@@ -2,6 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -21,6 +22,11 @@ class Principal:
     user: User
     device: Device
     token: Token
+
+    @property
+    def tenant_id(self) -> UUID:
+        """The one source of tenant scoping for every request (§4)."""
+        return self.user.tenant_id
 
     @property
     def token_kind(self) -> str:

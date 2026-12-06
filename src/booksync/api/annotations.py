@@ -32,6 +32,7 @@ def book_annotations_endpoint(
     result = list_annotations(
         session,
         principal.user.id,
+        principal.tenant_id,
         book_id=book_id,
         kind=kind,
         limit=limit,
@@ -54,7 +55,12 @@ def create_endpoint(
     if_match: IfMatch = None,
 ) -> dict:
     return create_annotation(
-        session, principal.user.id, principal.device.id, book_id, fields, if_match
+        session,
+        principal.user.id,
+        principal.device.id,
+        book_id,
+        fields,
+        if_match,
     )
 
 
@@ -67,7 +73,12 @@ def search_endpoint(
     page_token: PageToken = None,
 ) -> dict:
     return list_annotations(
-        session, principal.user.id, q=q, limit=limit, page_token=page_token
+        session,
+        principal.user.id,
+        principal.tenant_id,
+        q=q,
+        limit=limit,
+        page_token=page_token,
     )
 
 
@@ -85,7 +96,12 @@ def patch_endpoint(
     if_match: IfMatch = None,
 ) -> dict:
     return edit_annotation(
-        session, principal.user.id, principal.device.id, annotation_id, fields, if_match
+        session,
+        principal.user.id,
+        principal.device.id,
+        annotation_id,
+        fields,
+        if_match,
     )
 
 

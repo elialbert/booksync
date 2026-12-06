@@ -7,6 +7,7 @@ from booksync.api.credentials import router as credentials_router
 from booksync.api.search import router as search_router
 from booksync.api.server import router as server_router
 from booksync.api.sync import router as sync_router
+from booksync.api.team import router as team_router
 from booksync.api.uploads import router as uploads_router
 from booksync.errors import PROBLEM_TYPE, Problem
 
@@ -46,5 +47,6 @@ router.include_router(credentials_router)
 router.include_router(books_router)
 router.include_router(uploads_router)
 router.include_router(annotations_router)
+router.include_router(team_router)
 
 router.include_router(sync_router)
