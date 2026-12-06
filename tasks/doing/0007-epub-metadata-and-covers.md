@@ -1,10 +1,10 @@
 ---
 id: 0007
 title: EPUB metadata and cover extraction
-owner: unassigned
+owner: claude (coordinator t1b)
 depends-on: 0006
 spec: docs/specs/sync-protocol.md §5 (books), §10.1, §10.3 (cover)
-branch:
+branch: task/0007-epub-metadata-and-covers
 ---
 
 # 0007 — EPUB metadata and covers
