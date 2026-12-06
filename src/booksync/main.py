@@ -31,7 +31,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.engine = create_db_engine(settings)
         try:
-            async with jobs.lifespan(enabled=settings.jobs_enabled):
+            async with jobs.lifespan(
+                enabled=settings.jobs_enabled,
+                engine=app.state.engine,
+                settings=settings,
+            ):
                 yield
         finally:
             app.state.engine.dispose()

@@ -1,10 +1,10 @@
 ---
 id: 0010
 title: Purge, tombstone pruning, cursor expiry and a convergence test harness
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: 0009
 spec: docs/specs/sync-protocol.md §7.1, §7.2, §8 (purge), §9, §16
-branch:
+branch: task/0010-tombstones-resync-convergence
 ---
 
 # 0010 — Tombstones, full resync and convergence

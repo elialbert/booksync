@@ -40,8 +40,8 @@ class Book(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     rev: Mapped[int] = mapped_column(BigInteger, index=True)
-    title: Mapped[str] = mapped_column(Text)
-    sort_title: Mapped[str] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    sort_title: Mapped[str | None] = mapped_column(Text)
     authors: Mapped[list[dict]] = mapped_column(JSONB, server_default=text("'[]'"))
     language: Mapped[str | None] = mapped_column(Text)
     publisher: Mapped[str | None] = mapped_column(Text)

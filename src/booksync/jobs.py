@@ -7,6 +7,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from booksync.config import Settings
+from booksync.sync.prune import prune
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,10 +45,26 @@ async def _run(job: Job) -> None:
 
 
 @asynccontextmanager
-async def lifespan(enabled: bool = True) -> AsyncIterator[None]:
+async def lifespan(
+    enabled: bool = True,
+    *,
+    engine: Engine | None = None,
+    settings: Settings | None = None,
+) -> AsyncIterator[None]:
     """Run each job immediately, then wait its interval between invocations."""
+    registry = dict(_registry)
+    if engine is not None and settings is not None:
+
+        def prune_sync() -> None:
+            with Session(engine) as session:
+                prune(session, settings)
+
+        async def daily_prune() -> None:
+            await run_in_threadpool(prune_sync)
+
+        registry["sync-prune"] = Job("sync-prune", 24 * 60 * 60, daily_prune)
     tasks = (
-        [asyncio.create_task(_run(job), name=job.name) for job in _registry.values()]
+        [asyncio.create_task(_run(job), name=job.name) for job in registry.values()]
         if enabled
         else []
     )

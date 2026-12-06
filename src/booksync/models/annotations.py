@@ -36,7 +36,10 @@ class BookState(Base):
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    __table_args__ = (Index("ix_book_states_user_id_rev", "user_id", "rev"),)
+    __table_args__ = (
+        Index("ix_book_states_user_id_rev", "user_id", "rev"),
+        Index("ix_book_states_book_id", "book_id"),
+    )
 
 
 class Annotation(Base):

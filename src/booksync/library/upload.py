@@ -184,10 +184,11 @@ def import_book(
 ) -> tuple[dict, bool]:
     title = validate_epub(incoming.path, upload.filename)
     extracted = extract_and_store(incoming.path, store.data_dir)
-    store.install(incoming, upload.sha256)
-    # Hashing, decompression and filesystem writes all precede this short lock.
+    # Hashing, decompression and extraction precede this short lock. Installing
+    # under it prevents blob GC from unlinking an old orphan during a re-import.
     # Auth may already have opened a transaction; commit only this library write.
     lock_sync_state(session)
+    store.install(incoming, upload.sha256)
     file = session.scalar(select(BookFile).where(BookFile.blob_sha256 == upload.sha256))
     deduplicated = file is not None
     if file is not None:
