@@ -1,6 +1,6 @@
 # Shpindex
 
-<img src="docs/brand/shpindex.svg" alt="Shpindex spindle mark" width="96" height="96">
+<img src="docs/brand/spool-512.png" alt="Shpindex spool mark" width="96" height="96">
 
 Shpindex (formerly booksync) is a small self-hosted sync server for ebooks,
 reading positions, highlights, notes and bookmarks. It stores your library,

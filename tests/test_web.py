@@ -128,10 +128,10 @@ def test_login_branding_and_favicons_without_database() -> None:
         assert response.status_code == 200
         assert "<title>Log in · Shpindex</title>" in response.text
         assert ">Shpindex</strong>" in response.text
-        assert '<img src="/web/static/shpindex.svg"' in response.text
+        assert '<img src="/web/static/spool-64.png"' in response.text
         for path, media_type in (
-            ("/web/static/shpindex-small.svg", "image/svg+xml"),
-            ("/web/static/shpindex-32.png", "image/png"),
+            ("/web/static/spool-180.png", "image/png"),
+            ("/web/static/spool-32.png", "image/png"),
         ):
             assert f'href="{path}"' in response.text
             asset = browser.get(path)
