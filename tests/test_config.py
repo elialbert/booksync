@@ -38,6 +38,8 @@ def test_log_level_is_case_insensitive(
     "name,default",
     [
         ("max_upload_mb", 200),
+        ("convert_timeout_s", 120),
+        ("convert_concurrency", 1),
         ("push_max_ops", 500),
         ("pull_max_limit", 1000),
         ("upload_chunk_size", 8388608),

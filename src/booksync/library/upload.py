@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
+from zipfile import is_zipfile
 
 from fastapi import Request
 from python_multipart import MultipartParser
@@ -12,6 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from booksync.converter import Converter, conversion_failed
 from booksync.epub.validate import validate_epub
 from booksync.errors import ApiError
 from booksync.library.books import set_removed
@@ -195,12 +197,67 @@ def import_book(
     device_id: UUID,
     user_id: UUID,
     upload_id: UUID | None = None,
+    converter: Converter | None = None,
+    max_upload_bytes: int = 200 * 1024**2,
+) -> tuple[dict, bool]:
+    with path.open("rb") as source:
+        source.seek(60)
+        kindle = source.read(8) == b"BOOKMOBI"
+    if not kindle:
+        if not is_zipfile(path):
+            raise ApiError(
+                422,
+                "unsupported_format",
+                "Unsupported format",
+                "Expected EPUB or Kindle bytes.",
+            )
+        return _import_epub(
+            session,
+            store,
+            path=path,
+            size=size,
+            sha256=sha256,
+            filename=filename,
+            device_id=device_id,
+            user_id=user_id,
+            upload_id=upload_id,
+        )
+    if converter is None:
+        raise conversion_failed("Converter unavailable.")
+    # This function is invoked in a worker thread by every upload route.
+    # Converting, hashing, validating and extraction all precede the sync lock.
+    with IncomingBlob(store.data_dir, max_upload_bytes) as converted:
+        converter.convert(path, converted)
+        epub_sha256 = converted.finish()
+        return _import_epub(
+            session,
+            store,
+            path=converted.path,
+            size=converted.size,
+            sha256=epub_sha256,
+            filename=str(Path(filename).with_suffix(".epub")),
+            device_id=device_id,
+            user_id=user_id,
+            upload_id=upload_id,
+            original=(path, size, sha256, filename),
+        )
+
+
+def _import_epub(
+    session: Session,
+    store: BlobStore,
+    *,
+    path: Path,
+    size: int,
+    sha256: str,
+    filename: str,
+    device_id: UUID,
+    user_id: UUID,
+    upload_id: UUID | None,
+    original: tuple[Path, int, str, str] | None = None,
 ) -> tuple[dict, bool]:
     title = validate_epub(path, filename)
     extracted = extract_and_store(path, store.data_dir)
-    # Hashing, decompression and extraction precede this short lock. Installing
-    # under it prevents blob GC from unlinking an old orphan during a re-import.
-    # Auth may already have opened a transaction; commit only this library write.
     lock_sync_state(session)
     # Re-read under the lock: a team move may have committed since auth.
     tenant_id = session.scalar(select(User.tenant_id).where(User.id == user_id))
@@ -211,48 +268,71 @@ def import_book(
         if not deleted:
             session.rollback()
             raise ApiError(404, "not_found", "Upload not found", "Upload not found")
-    store.install(path, sha256)
-    # Dedup is per tenant (§10): another tenant's copy of the same bytes only
-    # shares the global blob row, never the book.
-    file = session.scalar(
-        select(BookFile).where(
-            BookFile.tenant_id == tenant_id, BookFile.blob_sha256 == sha256
+
+    def find_file(digest: str) -> BookFile | None:
+        return session.scalar(
+            select(BookFile).where(
+                BookFile.tenant_id == tenant_id, BookFile.blob_sha256 == digest
+            )
         )
-    )
+
+    # Original identity takes precedence: Calibre output is not byte-stable.
+    # Both lookups are serialized with imports and purge by sync_state.
+    original_file = find_file(original[2]) if original is not None else None
+    file = original_file if original_file is not None else find_file(sha256)
     deduplicated = file is not None
     if file is not None:
         book = file.book
         if book.removed_at is not None:
             set_removed(session, book, False, device_id)
+        if original is None:
+            store.install(path, sha256)
     else:
+        store.install(path, sha256)
         session.execute(
             insert(Blob)
-            .values(
-                sha256=sha256,
-                size=size,
-                media_type="application/epub+zip",
-            )
+            .values(sha256=sha256, size=size, media_type="application/epub+zip")
             .on_conflict_do_nothing(index_elements=[Blob.sha256])
         )
         insert_cover_blob(session, extracted.cover)
-        # Extracted metadata fills a new book only: a dedup hit keeps the
-        # library's (possibly user-edited) row. Extracted fields get no
-        # field_meta entry (§5: absent = rev 0).
         book = Book(
             tenant_id=tenant_id,
             rev=allocate_rev(session),
             field_meta={},
             **extracted.values(title),
         )
-        file = BookFile(
-            tenant_id=tenant_id,
-            role="epub",
-            blob_sha256=sha256,
-            filename=filename,
-            index_state="pending",
+        book.files.append(
+            BookFile(
+                tenant_id=tenant_id,
+                role="epub",
+                blob_sha256=sha256,
+                filename=filename,
+                index_state="pending",
+            )
         )
-        book.files.append(file)
         session.add(book)
+    if original is not None:
+        original_path, original_size, original_sha256, original_filename = original
+        store.install(original_path, original_sha256)
+        if original_file is None:
+            session.execute(
+                insert(Blob)
+                .values(
+                    sha256=original_sha256,
+                    size=original_size,
+                    media_type="application/x-mobipocket-ebook",
+                )
+                .on_conflict_do_nothing(index_elements=[Blob.sha256])
+            )
+            book.files.append(
+                BookFile(
+                    tenant_id=tenant_id,
+                    role="original",
+                    blob_sha256=original_sha256,
+                    filename=original_filename,
+                    index_state="skipped",
+                )
+            )
     session.flush()
     result = rest_book(book)
     session.commit()

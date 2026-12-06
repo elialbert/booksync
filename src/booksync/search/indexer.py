@@ -22,7 +22,7 @@ def index_pending(session: Session, settings: Settings) -> None:
     while True:
         file = session.scalar(
             select(BookFile)
-            .where(BookFile.index_state == "pending")
+            .where(BookFile.index_state == "pending", BookFile.role == "epub")
             .order_by(BookFile.id)
             .limit(1)
             .with_for_update(skip_locked=True)

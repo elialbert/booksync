@@ -41,6 +41,33 @@ The database binds to localhost port 5432. Set `BOOKSYNC_POSTGRES_PORT` in
 `.env` (for example, `55432`) if that host port is already in use; the database
 still listens on port 5432 inside Compose.
 
+## Kindle imports
+
+Both API upload paths and the web picker accept EPUB, MOBI, AZW and AZW3.
+Formats are detected from bytes. Kindle files are converted automatically by
+Calibre's `ebook-convert` (a separate GPLv3 process; Shpindex remains MIT).
+The image pins the official Calibre 9.20.0 bundle and its SHA-256 for amd64
+and arm64.
+DRM-protected or corrupt files cannot be converted. Clients always download
+the EPUB; original Kindle bytes are retained for deduplication and purged with
+the book, with no original download endpoint. Re-uploading an original preserves
+the first EPUB rendition so locators and annotations remain valid.
+
+Compose starts a non-root `converter` service without a network, secrets or
+access to app data. It shares only a size-capped tmpfs spool with the app;
+output is copied into private storage before validation. Conversion concurrency
+is `BOOKSYNC_CONVERT_CONCURRENCY` (default 1), the process timeout is
+`BOOKSYNC_CONVERT_TIMEOUT_S` (120 seconds), and the shared spool cap is
+`BOOKSYNC_CONVERT_SPOOL_MB` (1024 MiB). Output is also bounded by
+`BOOKSYNC_MAX_UPLOAD_MB`. A full spool returns `503`; conversion failures return
+`422 conversion_failed`. Calibre missing returns `422 unsupported_format`.
+
+Single-container or direct Uvicorn runs need a separately isolated converter
+with its spool mounted at `BOOKSYNC_CONVERT_SPOOL_DIR` (default
+`/var/lib/shpindex/convert`). Without its Unix socket, Kindle uploads return
+`422 conversion_failed`; there is no local conversion fallback. EPUB uploads
+continue to work. `BOOKSYNC_APP_PORT` changes Compose's app host port.
+
 ## Users and login
 
 Create users with the local CLI; there is no user-management HTTP API:

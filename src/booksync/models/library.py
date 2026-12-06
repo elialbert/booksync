@@ -92,7 +92,13 @@ class BookFile(Base):
     __table_args__ = (
         ForeignKeyConstraint(["tenant_id", "book_id"], ["books.tenant_id", "books.id"]),
         UniqueConstraint("tenant_id", "blob_sha256"),
-        CheckConstraint("role = 'epub'", name="role"),
+        CheckConstraint("role IN ('epub', 'original')", name="role"),
+        Index(
+            "uq_book_files_epub",
+            "book_id",
+            unique=True,
+            postgresql_where=text("role = 'epub'"),
+        ),
         CheckConstraint(
             "index_state IN ('pending', 'ready', 'failed', 'skipped')",
             name="index_state",

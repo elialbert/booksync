@@ -214,7 +214,8 @@ def test_invalid_upload(client, db_engine, library_users, epub_factory, kind):
     }[kind]()
     response = post_book(client, library_users[0], data)
     assert response.status_code == 422
-    assert response.json()["code"] == "invalid_epub"
+    expected = "unsupported_format" if kind == "not_zip" else "invalid_epub"
+    assert response.json()["code"] == expected
     assert response.headers["content-type"] == "application/problem+json"
     assert counts_and_rev(db_engine) == (0, 0, 0, 0)
     root = client.app.state.settings.data_dir

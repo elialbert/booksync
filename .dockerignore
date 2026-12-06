@@ -9,3 +9,5 @@ data/
 .task-report.md
 tests
 tasks
+
+.docker-cfg/
