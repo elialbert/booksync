@@ -502,3 +502,155 @@ def test_converter_cli_starts_without_database(monkeypatch):
     monkeypatch.setattr(cli, "create_db_engine", no_database)
     assert cli.main(["converter-serve"]) == 0
     assert len(settings_seen) == 1
+
+
+class FakeProc:
+    """A fake /proc plus recorders, so the real sweep never signals the host."""
+
+    def __init__(self, tmp_path, monkeypatch, processes):
+        self.root = tmp_path / "proc"
+        self.root.mkdir()
+        (self.root / "meminfo").write_text("")
+        self.killed = []
+        self.denied = set()
+        self.exits = []
+        for pid, uid in {1: 999, **processes}.items():
+            self.add(pid, uid)
+        monkeypatch.setattr(converter, "PROC", self.root)
+        monkeypatch.setattr(converter.os, "getpid", lambda: 1)
+        monkeypatch.setattr(converter.os, "getuid", lambda: 999)
+        monkeypatch.setattr(converter.os, "waitpid", self.waitpid)
+        monkeypatch.setattr(converter.os, "kill", self.kill)
+        monkeypatch.setattr(converter.os, "_exit", self.exits.append)
+
+    def add(self, pid, uid):
+        (self.root / str(pid)).mkdir()
+        (self.root / str(pid) / "status").write_text(
+            f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+        )
+
+    def remove(self, pid):
+        (self.root / str(pid) / "status").unlink(missing_ok=True)
+        (self.root / str(pid)).rmdir()
+
+    def waitpid(self, *args):
+        raise ChildProcessError
+
+    def kill(self, pid, sig):
+        self.killed.append(pid)
+        if pid in self.denied:
+            self.denied.remove(pid)
+            raise PermissionError
+        self.remove(pid)
+
+
+def test_sweep_kills_only_own_uid(no_host_process_sweep, tmp_path, monkeypatch):
+    proc = FakeProc(tmp_path, monkeypatch, {7: 0, 8: 999, 9: 999})
+    proc.denied.add(9)  # changed user between the scan and the signal
+    no_host_process_sweep()
+    assert sorted(proc.killed) == [8, 9, 9]
+    assert (proc.root / "7").exists()
+    assert proc.exits == []
+
+
+def test_sweep_rescans_after_a_pid_vanishes(
+    no_host_process_sweep, tmp_path, monkeypatch
+):
+    proc = FakeProc(tmp_path, monkeypatch, {})
+    (proc.root / "5").mkdir()  # listed, but its status is already gone
+    real_uid = converter._process_uid
+
+    def forked_then_exited(pid):
+        uid = real_uid(pid)
+        if pid == 5:
+            proc.remove(5)
+            proc.add(6, 999)
+        return uid
+
+    monkeypatch.setattr(converter, "_process_uid", forked_then_exited)
+    no_host_process_sweep()
+    assert proc.killed == [6]
+    assert proc.exits == []
+
+
+@pytest.mark.parametrize(
+    "replacement", ["none", "missing", "file", "socket", "symlink", "directory"]
+)
+def test_replaced_socket_exits_before_reply(worker, monkeypatch, replacement):
+    exits = []
+
+    class Exited(BaseException):
+        pass
+
+    def fake_exit(code):
+        exits.append(code)
+        raise Exited
+
+    monkeypatch.setattr(converter.os, "_exit", fake_exit)
+    path = worker.convert_spool_dir / "converter.sock"
+    with ConversionServer(worker) as server:
+        if replacement != "none":
+            path.rename(path.with_name("moved.sock"))
+        if replacement == "file":
+            path.write_text("")
+        elif replacement == "socket":
+            with socket.socket(socket.AF_UNIX) as impostor:
+                impostor.bind(str(path))
+        elif replacement == "symlink":
+            path.symlink_to(path.with_name("moved.sock"))
+        elif replacement == "directory":
+            path.mkdir()
+        if replacement == "none":
+            server.verify_socket()
+            assert exits == []
+        else:
+            with pytest.raises(Exited):
+                server.verify_socket()
+            assert exits == [1]
+        if replacement == "directory":
+            path.rmdir()  # server_close only unlinks; the real path has exited
+
+
+def test_restart_replaces_a_directory_left_at_the_socket(worker):
+    path = worker.convert_spool_dir / "converter.sock"
+    (path / "nested").mkdir(parents=True)
+    with ConversionServer(worker):
+        assert path.is_socket()
+
+
+def test_handler_verifies_socket_after_sweep(worker, tmp_path, monkeypatch):
+    events = []
+    monkeypatch.setattr(converter, "_sweep_processes", lambda: events.append("sweep"))
+    monkeypatch.setattr(
+        ConversionServer, "verify_socket", lambda self: events.append("verify")
+    )
+    with serving(worker):
+        request(worker, {"job": "not-a-uuid", "ext": "mobi"})
+    assert events[-2:] == ["sweep", "verify"]
+
+
+def test_repair_sends_an_epub_job(worker, tmp_path):
+    # The fake ebook-convert is replaced by one that insists on in.epub.
+    fake = Path(shutil.which("ebook-convert"))
+    # No subprocess: the nproc limit counts every process of the host user.
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "assert sys.argv[1] == 'in.epub'\n"
+        "pathlib.Path(sys.argv[2]).write_bytes(pathlib.Path('in.epub').read_bytes())\n"
+    )
+    source = tmp_path / "broken.epub"
+    source.write_bytes(b"broken epub")
+    with serving(worker):
+        with IncomingBlob(tmp_path / "data", 1024) as output:
+            SocketConverter(worker).repair(source, output)
+            output.finish()
+            assert output.path.read_bytes() == b"broken epub"
+
+
+def test_absent_socket_is_reported_as_unavailable(worker, tmp_path):
+    source = tmp_path / "book.mobi"
+    source.write_bytes(b"book")
+    with IncomingBlob(tmp_path / "data", 1024) as output:
+        with pytest.raises(converter.ConverterUnavailable):
+            SocketConverter(worker).convert(source, output)

@@ -215,3 +215,13 @@ def test_zip64_member_offset_cannot_escape_archive(tmp_path, epub_factory):
     with pytest.raises(ApiError) as error:
         validate_epub(path, "test.epub")
     assert error.value.code == "invalid_epub"
+
+
+def test_unknown_xml_encoding_is_invalid_epub(tmp_path, epub_factory):
+    path = tmp_path / "test.epub"
+    opf = b'<?xml version="1.0" encoding="not-a-real-encoding"?><package/>'
+    path.write_bytes(epub_factory(overrides={"OEBPS/book.opf": opf}))
+    with pytest.raises(ApiError) as error:
+        validate_epub(path, "test.epub")
+    assert (error.value.status, error.value.code) == (422, "invalid_epub")
+    assert error.value.detail == "EPUB validation failed."

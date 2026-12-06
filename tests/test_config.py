@@ -39,7 +39,6 @@ def test_log_level_is_case_insensitive(
     [
         ("max_upload_mb", 200),
         ("convert_timeout_s", 120),
-        ("convert_concurrency", 1),
         ("push_max_ops", 500),
         ("pull_max_limit", 1000),
         ("upload_chunk_size", 8388608),
@@ -54,6 +53,20 @@ def test_limit_settings(
     monkeypatch.setenv(f"BOOKSYNC_{name.upper()}", "123")
     assert getattr(Settings(), name) == 123
     monkeypatch.setenv(f"BOOKSYNC_{name.upper()}", "0")
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_convert_concurrency_is_clamped_to_one(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("BOOKSYNC_CONVERT_CONCURRENCY", raising=False)
+    assert Settings().convert_concurrency == 1
+    assert "clamped" not in caplog.text
+    monkeypatch.setenv("BOOKSYNC_CONVERT_CONCURRENCY", "4")
+    assert Settings().convert_concurrency == 1
+    assert "clamped to 1" in caplog.text
+    monkeypatch.setenv("BOOKSYNC_CONVERT_CONCURRENCY", "0")
     with pytest.raises(ValidationError):
         Settings()
 

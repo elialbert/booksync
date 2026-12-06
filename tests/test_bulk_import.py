@@ -6,6 +6,7 @@ import json
 import os
 import struct
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
@@ -17,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from booksync.auth.users import create_user
 from booksync.cli import main
+from booksync.converter import ConverterUnavailable, conversion_failed
 from booksync.epub.metadata import EpubMetadata
 from booksync.library import bulk_import as bulk_import_module
 from booksync.library.bulk_import import (
@@ -526,6 +528,9 @@ class _StubConverter:
         assert source.read_bytes()[60:68] == b"BOOKMOBI"
         output.write(self.converted_bytes)
 
+    def repair(self, source: Path, output) -> None:
+        raise conversion_failed("Calibre conversion failed.")
+
 
 @pytest.fixture
 def cli_env(db_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -665,14 +670,15 @@ def test_cli_bulk_import_dry_run_import_and_idempotent_rerun(
         "total": 10,
         "imported": 4,
         "converted": 1,
+        "repaired": 0,
         "duplicate": 3,
         "skipped": 2,
         "failed": 1,
     }
     assert len(dry_data["groups"]) == 3  # sha256 + Focusing + Underworld
-    assert dry_data["failures"] == [
-        {"path": "corrupt.epub", "reason": "EPUB validation failed."}
-    ]
+    [failure] = dry_data["failures"]
+    assert failure["path"] == "corrupt.epub"
+    assert failure["reason"].startswith("EPUB validation failed: OPF package: ")
 
     # --- Real import (corrupt file present: does not abort batch) ---
     md_report = tmp_path / "import-report.md"
@@ -991,6 +997,7 @@ def test_bulk_import_skips_symlinks_and_outside_paths(
         "total": 5,
         "imported": 1,
         "converted": 0,
+        "repaired": 0,
         "duplicate": 0,
         "skipped": 4,
         "failed": 0,
@@ -1319,6 +1326,7 @@ def test_bulk_import_per_file_errors_never_abort_batch(
         "total": 4,
         "imported": 1,
         "converted": 0,
+        "repaired": 0,
         "duplicate": 0,
         "skipped": 0,
         "failed": 3,
@@ -1334,3 +1342,134 @@ def test_bulk_import_per_file_errors_never_abort_batch(
             select(Book.title).where(Book.tenant_id == tenant_id)
         ).all()
         assert titles == ["Good Book"]
+
+
+class _RepairConverter:
+    """Stub: `repaired` maps a marker in the broken source to the rewritten bytes."""
+
+    def __init__(self, repaired: dict[bytes, bytes]):
+        self.repaired = repaired
+        self.calls: list[str] = []
+
+    def convert(self, source: Path, output) -> None:
+        raise AssertionError("no Kindle files in this batch")
+
+    def repair(self, source: Path, output) -> None:
+        data = source.read_bytes()
+        marker = next(m for m in self.repaired if m in data)
+        self.calls.append(marker.decode())
+        # Like Calibre, never emit the same bytes twice.
+        buffer = BytesIO(self.repaired[marker])
+        with ZipFile(buffer, "a") as archive:
+            archive.writestr("run", str(len(self.calls)))
+        output.write(buffer.getvalue())
+
+
+def test_bulk_import_repairs_invalid_epubs(
+    db_engine: Engine,
+    epub_factory,
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with Session(db_engine) as session:
+        create_user(session, "eli@example.com", "password")
+        session.commit()
+    import_dir = tmp_path / "broken"
+    import_dir.mkdir()
+    markers = [b"marker-fixable", b"marker-hopeless", b"marker-untitled"]
+    for marker in markers:
+        (import_dir / f"{marker.decode()}.epub").write_bytes(
+            epub_factory(overrides={OPF_PATH: b"<broken", marker.decode(): b""})
+        )
+    stub = _RepairConverter(
+        {
+            b"marker-fixable": epub_factory("Mended Book"),
+            b"marker-hopeless": epub_factory(overrides={OPF_PATH: b"<still"}),
+            b"marker-untitled": epub_factory("Unknown"),
+        }
+    )
+    monkeypatch.setattr(bulk_import_module, "SocketConverter", lambda _settings: stub)
+    report = tmp_path / "report.json"
+    args = ["books", "import", str(import_dir), "--user", "eli@example.com"]
+
+    assert main([*args, "--dry-run", "--report", str(report)]) == 1
+    assert stub.calls == []
+    capsys.readouterr()
+
+    assert main([*args, "--report", str(report)]) == 1
+    out = capsys.readouterr().out
+    assert 'REPAIRED      marker-fixable.epub -> "Mended Book"' in out
+    assert "1 imported (0 converted, 1 repaired)" in out
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["summary"]["repaired"] == 1
+    reasons = {item["path"]: item["reason"] for item in data["failures"]}
+    assert set(reasons) == {"marker-hopeless.epub", "marker-untitled.epub"}
+    assert "OPF package" in reasons["marker-hopeless.epub"]
+    assert "repair failed: OPF package" in reasons["marker-hopeless.epub"]
+    assert reasons["marker-untitled.epub"].endswith("Repaired EPUB has no title.")
+
+    assert main(args) == 1
+    assert "0 imported (0 converted), 1 duplicate" in capsys.readouterr().out
+    with Session(db_engine) as session:
+        assert session.scalars(select(Book.title)).all() == ["Mended Book"]
+
+
+@pytest.mark.parametrize("first", ["kindle", "repair"])
+def test_bulk_import_stops_converting_when_converter_unavailable(
+    db_engine: Engine,
+    epub_factory,
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    first: str,
+) -> None:
+    with Session(db_engine) as session:
+        create_user(session, "eli@example.com", "password")
+        session.commit()
+    import_dir = tmp_path / "down"
+    import_dir.mkdir()
+    for name in ("a-one", "b-two"):
+        (import_dir / f"{name}.mobi").write_bytes(
+            _make_mobi_with_exth(title=name, authors=["Some Author"])
+        )
+    if first == "repair":
+        for name in ("c-bad", "d-bad"):
+            (import_dir / f"{name}.epub").write_bytes(
+                epub_factory(overrides={OPF_PATH: b"<broken", name: b""})
+            )
+    (import_dir / "e-good.epub").write_bytes(epub_factory("Good Book"))
+    calls: list[Path] = []
+
+    class Down:
+        def convert(self, source: Path, output) -> None:
+            calls.append(source)
+            raise ConverterUnavailable()
+
+        repair = convert
+
+    monkeypatch.setattr(bulk_import_module, "SocketConverter", lambda _settings: Down())
+    report = tmp_path / "report.json"
+    args = ["books", "import", str(import_dir), "--user", "eli@example.com"]
+    assert main([*args, "--report", str(report)]) == 1
+    capsys.readouterr()
+    assert len(calls) == 1
+    files = {
+        item["path"]: (item["status"], item["reason"])
+        for item in json.loads(report.read_text(encoding="utf-8"))["files"]
+    }
+    assert files["e-good.epub"][0] == "imported"
+    skipped = ("skipped", "converter unavailable")
+    if first == "repair":
+        assert files["c-bad.epub"][0] == "failed"
+        assert files["d-bad.epub"] == skipped
+        assert files["a-one.mobi"] == files["b-two.mobi"] == skipped
+    else:
+        assert files["a-one.mobi"][0] == "failed"
+        assert files["b-two.mobi"] == skipped
+
+    # A rerun tries the converter again.
+    assert main(args) == 1
+    assert len(calls) == 2

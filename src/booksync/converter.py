@@ -25,15 +25,37 @@ from booksync.storage import CHUNK_SIZE, IncomingBlob
 
 logger = logging.getLogger(__name__)
 MAX_MESSAGE = 8192
+PROC = Path("/proc")
+INPUT_EXTENSIONS = ("mobi", "epub")
 
 
 def conversion_failed(detail: str) -> ApiError:
     return ApiError(422, "conversion_failed", "Conversion failed", detail[:200])
 
 
+class ConverterUnavailable(ApiError):
+    """The worker could not be reached or did not answer.
+
+    Over HTTP this is the same response as any other failed conversion; bulk
+    import catches the type to stop sending work to a dead converter.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            422,
+            "conversion_failed",
+            "Conversion failed",
+            "Converter unavailable or unsafe output.",
+        )
+
+
 class Converter(Protocol):
     def convert(self, source: Path, output: IncomingBlob) -> None:
         """Copy converted bytes into app-private output, or raise ApiError."""
+        ...
+
+    def repair(self, source: Path, output: IncomingBlob) -> None:
+        """Rewrite a malformed EPUB into output, or raise ApiError."""
         ...
 
 
@@ -87,6 +109,12 @@ class SocketConverter:
         self.slots = threading.BoundedSemaphore(settings.convert_concurrency)
 
     def convert(self, source: Path, output: IncomingBlob) -> None:
+        self._run(source, output, "mobi")
+
+    def repair(self, source: Path, output: IncomingBlob) -> None:
+        self._run(source, output, "epub")
+
+    def _run(self, source: Path, output: IncomingBlob, ext: str) -> None:
         if not self.slots.acquire(timeout=self.queue_timeout):
             raise ApiError(
                 503,
@@ -97,7 +125,7 @@ class SocketConverter:
             )
         try:
             try:
-                self._convert(source, output)
+                self._convert(source, output, ext)
             except ApiError:
                 raise
             except (OSError, ValueError) as exc:
@@ -108,8 +136,12 @@ class SocketConverter:
         finally:
             self.slots.release()
 
-    def _convert(self, source: Path, output: IncomingBlob) -> None:
-        spool_fd = os.open(self.spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    def _convert(self, source: Path, output: IncomingBlob, ext: str) -> None:
+        try:
+            spool_fd = os.open(self.spool, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            logger.error("Converter spool unavailable: %s", exc)
+            raise ConverterUnavailable() from exc
         job = str(uuid4())
         created = False
         try:
@@ -128,7 +160,7 @@ class SocketConverter:
             )
             try:
                 fd = os.open(
-                    "in.mobi",
+                    f"in.{ext}",
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                     0o600,
                     dir_fd=job_fd,
@@ -137,13 +169,17 @@ class SocketConverter:
                     shutil.copyfileobj(incoming, target, CHUNK_SIZE)
             finally:
                 os.close(job_fd)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(self.timeout)
-                connection.connect(str(self.spool / "converter.sock"))
-                connection.sendall(
-                    json.dumps({"job": job, "ext": "mobi"}).encode() + b"\n"
-                )
-                reply = _read_line(connection, self.timeout)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(self.timeout)
+                    connection.connect(str(self.spool / "converter.sock"))
+                    connection.sendall(
+                        json.dumps({"job": job, "ext": ext}).encode() + b"\n"
+                    )
+                    reply = _read_line(connection, self.timeout)
+            except (OSError, ValueError) as exc:
+                logger.error("Converter unavailable: %s", exc)
+                raise ConverterUnavailable() from exc
             if reply.get("ok") is not True:
                 error = str(reply.get("error", "Conversion failed."))[:200]
                 logger.error("Converter rejected job %s: %s", job, error)
@@ -175,7 +211,7 @@ def _kill_group(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def run_conversion(settings: Settings, job_dir: Path) -> dict:
+def run_conversion(settings: Settings, job_dir: Path, ext: str = "mobi") -> dict:
     """Runs only in converter-serve, never in the application process."""
     executable = shutil.which("ebook-convert")
     launcher = shutil.which("prlimit")
@@ -197,7 +233,7 @@ def run_conversion(settings: Settings, job_dir: Path) -> dict:
         "--nproc=128",
         "--",
         executable,
-        "in.mobi",
+        f"in.{ext}",
         "out.epub",
     ]
     process = None
@@ -258,8 +294,24 @@ def _diagnostics(job_dir: Path) -> str:
     return " ".join(" ".join(parts).split())
 
 
+def _process_uid(pid: int) -> int | None:
+    """Real uid of a process, or None if it vanished while we looked."""
+    try:
+        status = (PROC / str(pid) / "status").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    for line in status.splitlines():
+        if line.startswith(b"Uid:"):
+            return int(line.split()[1])
+    raise ValueError(f"No Uid in status of process {pid}")
+
+
 def _sweep_processes() -> None:
-    """Kill/reap everything in the dedicated worker PID namespace except us.
+    """Kill/reap every process of our uid in the worker PID namespace except us.
+
+    Other users' processes are left alone: a Docker healthcheck exec briefly
+    puts a root-owned `runc init` here, which we may not signal. A parser runs
+    as our uid and cannot change it (no capabilities, no-new-privileges).
 
     Process groups cannot contain a hostile parser that forks and setsid().
     The worker therefore runs as PID 1 with private /proc, handles one job at
@@ -283,14 +335,24 @@ def _sweep_processes() -> None:
                     break
                 if child == 0:
                     break
-            pids = [int(p.name) for p in Path("/proc").iterdir() if p.name.isdecimal()]
-            pids = [pid for pid in pids if pid != 1]
-            if not pids:
+            own, vanished = [], False
+            for entry in PROC.iterdir():
+                if not entry.name.isdecimal() or int(entry.name) == 1:
+                    continue
+                uid = _process_uid(int(entry.name))
+                if uid is None:
+                    # It may have forked just before exiting: look again.
+                    vanished = True
+                elif uid == os.getuid():
+                    own.append(int(entry.name))
+            if not own and not vanished:
                 return
-            for pid in pids:
+            for pid in own:
                 try:
                     os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
+                    # PermissionError: it changed user since we looked. The
+                    # next scan decides, and the deadline still fails closed.
                     pass
             if time.monotonic() >= deadline:
                 raise TimeoutError("Converter process cleanup did not finish")
@@ -310,9 +372,29 @@ class ConversionServer(socketserver.ThreadingUnixStreamServer):
         # semaphore remains configurable, but the isolated parser runs singly.
         self.slots = threading.BoundedSemaphore(1)
         self.socket_path = settings.convert_spool_dir / "converter.sock"
-        self.socket_path.unlink(missing_ok=True)
+        # A parser may have left anything at this path before a restart.
+        try:
+            self.socket_path.unlink(missing_ok=True)
+        except IsADirectoryError:
+            shutil.rmtree(self.socket_path)
         super().__init__(str(self.socket_path), _ConversionHandler)
         os.chmod(self.socket_path, 0o600)
+        # The listening socket pins this inode, so it cannot be reused.
+        self.socket_id = self._socket_id()
+
+    def _socket_id(self) -> tuple[int, int]:
+        info = os.lstat(self.socket_path)
+        return info.st_dev, info.st_ino
+
+    def verify_socket(self) -> None:
+        """Exit if a parser replaced our socket; the restart policy rebinds it."""
+        try:
+            if self._socket_id() == self.socket_id:
+                return
+        except OSError:
+            pass
+        logger.error("Converter socket was replaced; terminating")
+        os._exit(1)
 
     def process_request(self, request, client_address):
         # Acquire before spawning a thread: queued sockets do not create an
@@ -342,16 +424,18 @@ class _ConversionHandler(socketserver.BaseRequestHandler):
             job = message.get("job")
             if not isinstance(job, str) or str(UUID(job)) != job:
                 raise ValueError("Job must be a canonical UUID")
-            if message.get("ext") != "mobi":
+            ext = message.get("ext")
+            if ext not in INPUT_EXTENSIONS:
                 raise ValueError("Unsupported converter extension")
             job_dir = self.server.settings.convert_spool_dir / job
             if job_dir.is_symlink() or not job_dir.is_dir():
                 raise ValueError("Invalid job directory")
-            reply = run_conversion(self.server.settings, job_dir)
+            reply = run_conversion(self.server.settings, job_dir, ext)
         except (OSError, ValueError):
             reply = {"ok": False, "error": "Invalid conversion request."}
         finally:
             _sweep_processes()
+            self.server.verify_socket()
         try:
             self.request.sendall(json.dumps(reply).encode() + b"\n")
         except OSError:

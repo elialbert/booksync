@@ -940,7 +940,7 @@ EPUB uses the ZIP check and validation below. Max `BOOKSYNC_MAX_UPLOAD_MB`
 | Configuration | Default | Meaning |
 | --- | --- | --- |
 | `BOOKSYNC_CONVERT_TIMEOUT_S` | 120 | Converter process deadline in seconds; app socket deadline is this + 15 s. |
-| `BOOKSYNC_CONVERT_CONCURRENCY` | 1 | App-side conversion slots; additional uploads wait at most 1 s, then receive `503 unavailable` with `Retry-After: 1`. The isolated worker always runs one job at a time. |
+| `BOOKSYNC_CONVERT_CONCURRENCY` | 1 | App-side conversion slots, clamped to 1 (a higher value logs a warning) because a compromised parser could read other queued jobs; additional uploads wait at most 1 s, then receive `503 unavailable` with `Retry-After: 1`. The isolated worker always runs one job at a time. |
 | `BOOKSYNC_CONVERT_SPOOL_DIR` | `/var/lib/shpindex/convert` | Shared Unix socket and per-job spool directory. |
 | `BOOKSYNC_CONVERT_SPOOL_MB` | 1024 | Compose tmpfs spool cap in MiB, shared across all jobs. |
 

@@ -56,7 +56,8 @@ the first EPUB rendition so locators and annotations remain valid.
 Compose starts a non-root `converter` service without a network, secrets or
 access to app data. It shares only a size-capped tmpfs spool with the app;
 output is copied into private storage before validation. Conversion concurrency
-is `BOOKSYNC_CONVERT_CONCURRENCY` (default 1), the process timeout is
+is fixed at 1: a higher `BOOKSYNC_CONVERT_CONCURRENCY` is clamped with a warning,
+because a compromised parser could read other queued jobs. The process timeout is
 `BOOKSYNC_CONVERT_TIMEOUT_S` (120 seconds), and the shared spool cap is
 `BOOKSYNC_CONVERT_SPOOL_MB` (1024 MiB). Output is also bounded by
 `BOOKSYNC_MAX_UPLOAD_MB`. A full spool returns `503`; conversion failures return
@@ -87,6 +88,12 @@ preferring native EPUB over Kindle, then a copy with an ISBN, then the larger
 file. Books already in the user's library are skipped, so re-running the same
 import is idempotent. Bad files are logged in the report without aborting the
 batch. `--report` writes JSON for `.json` paths and Markdown otherwise.
+
+An EPUB that fails validation is rewritten once through the converter and, if the
+result is valid and titled, imported and reported as `repaired` (`--dry-run` only
+reports the failed check). A re-run recognizes a repaired book by title and author.
+If the converter is unavailable, that file fails and later conversions and repairs
+are reported as skipped; run the import again to retry them.
 
 ## Users and login
 

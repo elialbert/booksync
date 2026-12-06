@@ -43,6 +43,7 @@ services:
   converter:
     build: .
     entrypoint: ["booksync", "converter-serve"]
+    restart: unless-stopped
     user: "999:999"
     network_mode: none
     read_only: true
