@@ -1,8 +1,52 @@
 """Geometry and fallbacks that do not need the database."""
 
-import pytest
+from unittest.mock import Mock
+from uuid import uuid4
 
-from booksync.web.reading import ink_color, ink_preview
+import pytest
+from sqlalchemy.orm import Session
+
+from booksync.web.reading import ink_color, ink_preview, library_reading_data
+
+
+def test_empty_library_reading_data_does_not_query():
+    session = Mock(spec=Session)
+    assert library_reading_data(session, uuid4(), uuid4(), []) == {}
+    session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stroke",
+    [
+        [],
+        [0],
+        [0, 0, 1],
+        [0, "bad"],
+        [0, None],
+        [0, True],
+        [0, {}],
+        [0, []],
+        [0, float("nan")],
+        [0, float("inf")],
+        [0, 10**400],
+        [0, -1],
+        None,
+        42,
+        "00",
+        {"x": 0, "y": 0},
+    ],
+)
+def test_ink_preview_skips_bad_strokes_and_keeps_valid_ones(stroke):
+    preview = ink_preview({"strokes": [[0, 0], stroke, [10000, 10000]]})
+    assert [stroke["dot"] for stroke in preview["strokes"]] == [
+        (40.0, 0.0),
+        (280.0, 240.0),
+    ]
+
+
+@pytest.mark.parametrize("strokes", [None, 42, "bad", {"points": [0, 0]}])
+def test_ink_preview_ignores_malformed_stroke_collections(strokes):
+    assert ink_preview({"strokes": strokes})["strokes"] == []
 
 
 def test_ink_preview_uniformly_scales_and_centers_landscape_page():

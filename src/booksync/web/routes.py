@@ -45,7 +45,7 @@ from booksync.sync.purge import purge_book
 from booksync.team import book_team_positions, team_roster
 from booksync.tenants import set_share_with_team
 from booksync.web.reading import (
-    KINDS,
+    annotation_counts,
     annotations,
     ink_color,
     library_reading_data,
@@ -392,15 +392,11 @@ def book_page(
         book = book_detail(
             session, get_book(session, tenant_id, book_id), ws.principal.user_id
         )
-        items = annotations(
-            session, tenant_id, ws.principal.user_id, book_id=book_id, limit=None
-        )["items"]
-        counts = {key: sum(item["kind"] == key for item in items) for key in KINDS}
-        ordered = [
-            item
-            for item in sorted(items, key=reading_order)
-            if kind is None or item["kind"] == kind
-        ]
+        counts = annotation_counts(session, tenant_id, ws.principal.user_id, book_id)
+        result = annotations(
+            session, tenant_id, ws.principal.user_id, book_id=book_id, kind=kind
+        )
+        ordered = sorted(result["items"], key=reading_order)
         groups = [
             (chapter, list(chapter_items))
             for chapter, chapter_items in groupby(
@@ -428,6 +424,18 @@ def book_page(
         groups=groups,
         counts=counts,
         kind=kind,
+        next_page_token=result["next_page_token"],
+        next_page_query=urlencode(
+            {
+                key: value
+                for key, value in {
+                    "book": book_id,
+                    "kind": kind,
+                    "page_token": result["next_page_token"],
+                }.items()
+                if value is not None
+            }
+        ),
         positions=positions,
         team_positions=team_positions,
         owners=owners,
