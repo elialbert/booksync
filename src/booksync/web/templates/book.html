@@ -52,6 +52,9 @@
 <h3>{{ chapter }}</h3>
 {% for item in items %}{{ annotation(item, csrf) }}{% endfor %}
 {% else %}<p class="muted">No annotations{% if kind %} of this kind{% endif %}.</p>{% endfor %}
+{% if next_page_token %}
+<p><a href="/web/annotations?{{ next_page_query }}">More annotations</a></p>
+{% endif %}
 </section>
 <h2>Edit</h2>
 <form method="post" action="/web/books/{{ book.id }}/edit">

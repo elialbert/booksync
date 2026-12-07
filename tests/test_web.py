@@ -1,16 +1,18 @@
 import re
 from datetime import UTC, datetime
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, event, func, select
 from sqlalchemy.orm import Session
 
 from booksync.auth.users import create_user
 from booksync.main import create_app
 from booksync.models import Device, Token, User
 from booksync.tenants import create_tenant
+from booksync.web import reading
 
 PASSWORD = "password"
 CSRF = re.compile(r'name="csrf" value="([^"]+)"')
@@ -120,6 +122,15 @@ def highlight_fields(book: dict) -> dict:
 
 
 # --- login and logout -------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/web", "/web/"])
+def test_web_index_redirect_preserves_tls_proxy_scheme(path):
+    # Uvicorn sees HTTP behind the TLS proxy and ignores forwarded headers.
+    with TestClient(create_app(), follow_redirects=False) as browser:
+        response = browser.get(path, headers={"X-Forwarded-Proto": "https"})
+        assert response.status_code == 303
+        assert response.headers["location"] == "/web/books"
 
 
 def test_login_branding_and_favicons_without_database() -> None:
@@ -1045,8 +1056,8 @@ def test_reading_hub_team_visibility_and_tenant_isolation(
 
 
 @pytest.mark.parametrize("kind", (None, "ink"))
-def test_global_annotation_pagination_and_unlimited_book_hub(
-    client, web, epub_factory, kind
+def test_global_and_book_hub_annotation_lists_are_bounded(
+    client, web, epub_factory, kind, monkeypatch
 ):
     from html import unescape
 
@@ -1063,6 +1074,9 @@ def test_global_annotation_pagination_and_unlimited_book_hub(
             progression=index / 102,
         )
         ids.append(item["id"])
+    note = reading_annotation(client, secret, book_id, "note", progression=1)
+    if kind is None:
+        ids.append(note["id"])
     params = {"book": book_id}
     if kind:
         params["kind"] = kind
@@ -1079,10 +1093,47 @@ def test_global_annotation_pagination_and_unlimited_book_hub(
         assert "kind=ink" in target
     # Filter links preserve the selected book and drop pagination.
     assert f'href="/web/annotations?book={book_id}&amp;kind=ink"' in first.text
-    hub = web.get(f"/web/books/{book_id}")
+    preview = Mock(wraps=reading.ink_preview)
+    monkeypatch.setattr(reading, "ink_preview", preview)
+    queries = []
+
+    def record_query(connection, cursor, statement, parameters, context, executemany):
+        if "FROM annotations JOIN books" in statement:
+            queries.append((statement, parameters))
+
+    engine = client.app.state.engine
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+        hub = web.get(f"/web/books/{book_id}", params={"kind": kind} if kind else {})
+    finally:
+        event.remove(engine, "before_cursor_execute", record_query)
     assert hub.status_code == 200
-    assert annotation_ids(hub.text) == ids
-    assert "All (102)" in hub.text
+    assert annotation_ids(hub.text) == ids[:100]
+    assert "All (103)" in hub.text
+    assert "Ink (102)" in hub.text and "Notes (1)" in hub.text
+    assert preview.call_count == 100  # No preview for the lookahead or hidden rows.
+    assert len(queries) == 2  # One aggregate and one bounded list, regardless of size.
+    aggregate = next(sql for sql, _ in queries if "GROUP BY" in sql)
+    assert "GROUP BY annotations.kind" in aggregate
+    assert "annotations.strokes" not in aggregate
+    listing, parameters = next(query for query in queries if "GROUP BY" not in query[0])
+    assert "LIMIT" in listing and 101 in parameters.values()
+    if kind:
+        assert "annotations.kind =" in listing
+        assert "ink" in parameters.values()
+    more = unescape(
+        re.search(r'href="([^"]+)">More annotations</a>', hub.text).group(1)
+    )
+    assert more.startswith("/web/annotations?") and f"book={book_id}" in more
+    if kind:
+        assert "kind=ink" in more
+    assert annotation_ids(web.get(more).text) == ids[100:]
+    preview.reset_mock()
+    filtered = web.get(f"/web/books/{book_id}", params={"kind": "note"})
+    assert annotation_ids(filtered.text) == [note["id"]]
+    assert "All (103)" in filtered.text
+    assert "More annotations" not in filtered.text
+    preview.assert_not_called()
     assert (
         web.get("/web/annotations", params={"page_token": "invalid"}).status_code == 400
     )

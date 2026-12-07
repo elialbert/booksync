@@ -35,6 +35,21 @@ def visible_annotations(tenant_id: UUID, user_id: UUID):
     )
 
 
+def annotation_counts(
+    session: Session, tenant_id: UUID, user_id: UUID, book_id: UUID
+) -> dict[str, int]:
+    """Count every visible kind without loading annotation payloads."""
+    counts = dict(
+        session.execute(
+            visible_annotations(tenant_id, user_id)
+            .with_only_columns(Annotation.kind, func.count())
+            .where(Annotation.book_id == book_id)
+            .group_by(Annotation.kind)
+        ).all()
+    )
+    return {kind: counts.get(kind, 0) for kind in KINDS}
+
+
 def annotations(
     session: Session,
     tenant_id: UUID,
@@ -43,9 +58,9 @@ def annotations(
     book_id: UUID | None = None,
     kind: str | None = None,
     page_token: str | None = None,
-    limit: int | None = 100,
+    limit: int = 100,
 ) -> dict:
-    """Combined personal/shared view; an unlimited book view keeps every chapter."""
+    """A bounded personal/shared view with a lookahead row for keyset pagination."""
     if book_id is not None:
         get_book(session, tenant_id, book_id)
     statement = visible_annotations(tenant_id, user_id)
@@ -89,9 +104,9 @@ def annotations(
         )
         .order_by(*key)
     )
-    rows = list(session.execute(statement.limit(limit + 1) if limit else statement))
+    rows = list(session.execute(statement.limit(limit + 1)))
     next_token = None
-    if limit and len(rows) > limit:
+    if len(rows) > limit:
         last = rows[limit - 1][0]
         next_token = encode_page_token(
             {
