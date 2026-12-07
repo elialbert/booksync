@@ -3,6 +3,7 @@
 import secrets
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlencode
@@ -31,18 +32,25 @@ from booksync.auth.management import (
 from booksync.auth.rate_limit import client_ip
 from booksync.db import get_session
 from booksync.errors import ApiError
-from booksync.library.annotations import edit_annotation, list_annotations
+from booksync.library.annotations import edit_annotation
 from booksync.library.books import get_book, list_books
 from booksync.library.download import download_book, download_cover
 from booksync.library.edits import book_detail, edit_book
 from booksync.library.upload import import_book, receive_upload
-from booksync.models import Blob, Book, Device, Token, User
+from booksync.models import Blob, Device, Token, User
 from booksync.search.query import search
 from booksync.storage import BlobStore, IncomingBlob
 from booksync.sync.positions import book_positions
 from booksync.sync.purge import purge_book
-from booksync.team import team_roster
+from booksync.team import book_team_positions, team_roster
 from booksync.tenants import set_share_with_team
+from booksync.web.reading import (
+    KINDS,
+    annotations,
+    ink_color,
+    library_reading_data,
+    reading_order,
+)
 from booksync.web.session import (
     DEVICE_COOKIE,
     LOGIN_CSRF_COOKIE,
@@ -103,7 +111,26 @@ def _percent(value: float | None) -> str:
     return "" if value is None else f"{value * 100:.0f}%"
 
 
-templates.env.filters.update(filesize=_filesize, date=_date, percent=_percent)
+def _relative(value: str | None) -> str:
+    if not value:
+        return ""
+    seconds = max(
+        0, (datetime.now(UTC) - datetime.fromisoformat(value)).total_seconds()
+    )
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        count = int(seconds // size)
+        if count:
+            return f"{count} {unit}{'s' if count != 1 else ''} ago"
+    return "just now"
+
+
+templates.env.filters.update(
+    filesize=_filesize,
+    date=_date,
+    percent=_percent,
+    relative=_relative,
+    ink_color=ink_color,
+)
 
 
 def render(
@@ -291,6 +318,12 @@ def books_page(
             limit=50,
             page_token=page_token,
         )
+        reading = library_reading_data(
+            session,
+            tenant_id,
+            ws.principal.user_id,
+            [UUID(book["id"]) for book in books["items"]],
+        )
         hits = None
         if q and not page_token and not removed:
             hits = search(
@@ -302,7 +335,14 @@ def books_page(
                 page_token=None,
             )
     return render(
-        request, "books.html", ws, books=books, q=q or "", removed=removed, hits=hits
+        request,
+        "books.html",
+        ws,
+        books=books,
+        q=q or "",
+        removed=removed,
+        hits=hits,
+        reading=reading,
     )
 
 
@@ -339,9 +379,59 @@ def _own_book(session: Session, ws: Web, book_id: UUID) -> dict:
 
 
 @router.get("/books/{book_id}")
-def book_page(request: Request, ws: Web, session: Db, book_id: UUID) -> Response:
-    book = _own_book(session, ws, book_id)
-    return render(request, "book.html", ws, book=book)
+def book_page(
+    request: Request,
+    ws: Web,
+    session: Db,
+    book_id: UUID,
+    kind: Annotated[
+        str | None, Query(pattern="^(highlight|note|bookmark|ink)$")
+    ] = None,
+) -> Response:
+    with tenant_read_snapshot(session, ws.principal.user_id) as tenant_id:
+        book = book_detail(
+            session, get_book(session, tenant_id, book_id), ws.principal.user_id
+        )
+        items = annotations(
+            session, tenant_id, ws.principal.user_id, book_id=book_id, limit=None
+        )["items"]
+        counts = {key: sum(item["kind"] == key for item in items) for key in KINDS}
+        ordered = [
+            item
+            for item in sorted(items, key=reading_order)
+            if kind is None or item["kind"] == kind
+        ]
+        groups = [
+            (chapter, list(chapter_items))
+            for chapter, chapter_items in groupby(
+                ordered,
+                key=lambda item: (
+                    item["locator"].get("title") or item["locator"]["href"]
+                ),
+            )
+        ]
+        positions = book_positions(session, ws.principal.user_id, book_id)
+        team_positions = book_team_positions(
+            session, tenant_id, ws.principal.user_id, book_id
+        )["positions"]
+        owners = {
+            member["id"]: member["username"]
+            for member in team_roster(session, tenant_id, ws.principal.user_id)[
+                "members"
+            ]
+        }
+    return render(
+        request,
+        "book.html",
+        ws,
+        book=book,
+        groups=groups,
+        counts=counts,
+        kind=kind,
+        positions=positions,
+        team_positions=team_positions,
+        owners=owners,
+    )
 
 
 @router.get("/books/{book_id}/file")
@@ -485,28 +575,21 @@ def annotations_page(
     ws: Web,
     session: Db,
     book: UUID | None = None,
-    kind: Annotated[str | None, Query(pattern="^(highlight|note|bookmark)$")] = None,
+    kind: Annotated[
+        str | None, Query(pattern="^(highlight|note|bookmark|ink)$")
+    ] = None,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> Response:
     with tenant_read_snapshot(session, ws.principal.user_id) as tenant_id:
-        result = list_annotations(
+        result = annotations(
             session,
-            ws.principal.user_id,
             tenant_id,
+            ws.principal.user_id,
             book_id=book,
             kind=kind,
             limit=100,
             page_token=page_token,
         )
-        ids = {UUID(item["book_id"]) for item in result["items"]}
-        titles = {
-            row.id: row.title
-            for row in session.execute(
-                select(Book.id, Book.title).where(
-                    Book.tenant_id == tenant_id, Book.id.in_(ids)
-                )
-            )
-        }
     groups: dict[str, list[dict]] = {}
     for item in result["items"]:
         groups.setdefault(item["book_id"], []).append(item)
@@ -515,10 +598,21 @@ def annotations_page(
         "annotations.html",
         ws,
         groups=[
-            (book_id, titles.get(UUID(book_id), book_id), items)
+            (book_id, items[0]["book_title"], items)
             for book_id, items in groups.items()
         ],
         next_page_token=result["next_page_token"],
+        next_page_query=urlencode(
+            {
+                key: value
+                for key, value in {
+                    "kind": kind,
+                    "book": book,
+                    "page_token": result["next_page_token"],
+                }.items()
+                if value is not None
+            }
+        ),
         kind=kind,
         book=book,
     )

@@ -11,16 +11,18 @@
 {% if removed %}<a href="/web/books">Back to the library</a>{% else %}<a href="/web/books?removed=true">Removed books</a>{% endif %}
 </p>
 <table>
-<tr><th>Title</th><th>Author</th><th>Size</th><th>Added</th></tr>
+<tr><th>Title</th><th>Author</th><th>My progress</th><th>Annotations</th><th>Size</th><th>Added</th></tr>
 {% for book in books["items"] %}
 <tr>
 <td><a href="/web/books/{{ book.id }}">{{ book.title }}</a></td>
 <td>{{ book.authors | map(attribute="name") | join(", ") }}</td>
+<td>{{ reading[book.id].progress | percent or 'Unread' }}</td>
+<td>{{ reading[book.id].count }}</td>
 <td>{{ book.file.size | filesize }}</td>
 <td>{{ book.created_at | date }}</td>
 </tr>
 {% else %}
-<tr><td colspan="4" class="muted">No books.</td></tr>
+<tr><td colspan="6" class="muted">No books.</td></tr>
 {% endfor %}
 </table>
 {% if books.next_page_token %}
