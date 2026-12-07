@@ -1,0 +1,54 @@
+{% macro filters(path, kind, counts=none, book=none) %}
+<nav class="annotation-filters" aria-label="Annotation kinds">
+{% for key, label in [(none, 'All'), ('highlight', 'Highlights'), ('note', 'Notes'), ('bookmark', 'Bookmarks'), ('ink', 'Ink')] %}
+<a href="{{ path }}{% if key or book %}?{% if book %}book={{ book }}{% endif %}{% if key %}{% if book %}&amp;{% endif %}kind={{ key }}{% endif %}{% endif %}"{% if key == kind %} aria-current="page"{% endif %}>{{ label }}{% if counts is not none %} ({{ counts[key] if key else counts.values() | sum }}){% endif %}</a>
+{% endfor %}
+</nav>
+{% endmacro %}
+
+{% macro annotation(item, csrf) %}
+<article class="annotation annotation-{{ item.kind }}" id="annotation-{{ item.owner }}-{{ item.id }}" data-annotation-id="{{ item.id }}">
+<p><strong>{{ item.kind | title }}</strong> · {{ item.owner }}{% if not item.own %} <span class="muted">(shared, read-only)</span>{% endif %}
+{% if item.device_name %} · {{ item.device_name }}{% endif %}</p>
+{% if item.kind == 'highlight' %}
+<p><svg class="swatch" viewBox="0 0 16 16" role="img" aria-label="{{ item.color or 'yellow' }}"><rect width="16" height="16" fill="{{ item.color | ink_color }}"/></svg> {{ item.color or 'yellow' }}{% if item.style %} · {{ item.style }}{% endif %}</p>
+{% endif %}
+{% if item.locator.text and item.locator.text.highlight %}
+<blockquote class="preserve-lines{% if item.style == 'underline' %} underlined{% endif %}">{{ item.locator.text.highlight }}</blockquote>
+{% endif %}
+{% if item.note %}<div class="note-body preserve-lines">{{ item.note }}</div>{% endif %}
+{% if item.kind == 'bookmark' %}<p><strong>{{ item.title or item.locator.title or item.locator.href }}</strong></p>{% endif %}
+{% if item.preview %}
+{% set preview = item.preview %}
+<svg class="ink-preview" viewBox="0 0 320 240" width="320" height="240" role="img" aria-label="Ink drawing at {{ item.locator.title or item.locator.href }}">
+<g fill="none" stroke="{{ preview.color }}" stroke-opacity="{{ preview.opacity }}" stroke-width="{{ preview.width }}" stroke-linecap="round" stroke-linejoin="round">
+{% for stroke in preview.strokes %}
+{% if stroke.dot %}<circle cx="{{ stroke.dot[0] }}" cy="{{ stroke.dot[1] }}" r="{{ preview.radius }}" fill="{{ preview.color }}" fill-opacity="{{ preview.opacity }}" stroke="none"/>
+{% else %}<polyline points="{{ stroke.points }}"/>{% endif %}
+{% endfor %}
+</g>
+</svg>
+<p class="muted">Ink color: {{ item.color }}</p>
+{% endif %}
+<p class="muted">{{ item.locator.title or item.locator.href }}
+{% set locations = item.locator.locations | default({}) %}
+{% if locations.position %} · Page {{ locations.position }}{% endif %}
+{% if locations.totalProgression is defined %} · {{ locations.totalProgression | percent }} overall{% elif locations.progression is defined %} · {{ locations.progression | percent }} in chapter{% endif %}
+</p>
+<p class="muted">Created <time datetime="{{ item.created_at }}">{{ item.created_at | date }} UTC</time> · Updated <time datetime="{{ item.updated_at }}">{{ item.updated_at | date }} UTC</time> ({{ item.updated_at | relative }})</p>
+{% if item.own %}
+<form method="post" action="/web/annotations/{{ item.id }}/delete" class="inline">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="rev" value="{{ item.rev }}">
+<button type="submit" class="danger">Delete</button>
+</form>
+{% endif %}
+</article>
+{% endmacro %}
+
+{% macro position_row(item, label, updated) %}
+<tr><td>{{ label }}</td>
+<td>{{ (item.locator.locations | default({})).totalProgression | default(none) | percent or 'Unknown' }}</td>
+<td>{{ item.locator.title or item.locator.href }}</td>
+<td><time datetime="{{ updated }}">{{ updated | date }} UTC</time><br><span class="muted">{{ updated | relative }}</span></td></tr>
+{% endmacro %}

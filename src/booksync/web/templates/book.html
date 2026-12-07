@@ -1,8 +1,10 @@
 {% extends "base.html" %}
+{% from "reading_macros.html" import annotation, filters, position_row %}
 {% block title %}{{ book.title }}{% endblock %}
 {% block content %}
 <p><a href="/web/books">&larr; Library</a></p>
 <h1>{{ book.title }}</h1>
+{{ filters('/web/books/' ~ book.id, kind, counts) }}
 {% if book.removed %}<p class="notice">This book is removed.</p>{% endif %}
 <div class="row">
 {% if book.cover_url %}<img class="cover" src="/web/books/{{ book.id }}/cover" alt="Cover of {{ book.title }}">{% endif %}
@@ -16,12 +18,41 @@
 <tr><th>Size</th><td>{{ book.file.size | filesize }}</td></tr>
 <tr><th>Added</th><td>{{ book.created_at | date }}</td></tr>
 <tr><th>Index</th><td>{{ book.search_index }}</td></tr>
-{% if book.position %}<tr><th>Position</th><td>{{ book.position.locator.locations.totalProgression | default(none) | percent }}</td></tr>{% endif %}
+{% if book.position %}<tr><th>Position</th><td>{{ (book.position.locator.locations | default({})).totalProgression | default(none) | percent }}</td></tr>{% endif %}
 </table>
 {% if book.description %}<p>{{ book.description }}</p>{% endif %}
 <p><a href="/web/books/{{ book.id }}/file">Download EPUB</a> · <a href="/web/annotations?book={{ book.id }}">Annotations</a></p>
 </div>
 </div>
+<section aria-labelledby="progress-title">
+<h2 id="progress-title">My reading progress</h2>
+{% set progress = (book.position.locator.locations | default({})).totalProgression | default(none) if book.position else none %}
+{% if progress is not none %}
+<p><progress value="{{ progress }}" max="1" aria-label="Overall reading progress">{{ progress | percent }}</progress> {{ progress | percent }}</p>
+{% else %}<p class="muted">No overall reading progress yet.</p>{% endif %}
+{% if positions.position or positions.device_positions %}
+<table>
+<caption>My per-device reading positions</caption>
+<tr><th>Device</th><th>Progress</th><th>Chapter / location</th><th>Last updated</th></tr>
+{% if positions.position %}{{ position_row(positions.position, 'Current (' ~ (positions.position.device_name or 'unknown device') ~ ')', positions.position.updated_at) }}{% endif %}
+{% for item in positions.device_positions %}{{ position_row(item, item.device_name or 'Unknown device', item.received_at) }}{% endfor %}
+</table>
+{% endif %}
+{% if team_positions %}
+<h3>Teammates' progress <span class="muted">(read-only)</span></h3>
+<table>
+<tr><th>Owner</th><th>Progress</th><th>Chapter / location</th><th>Last updated</th></tr>
+{% for item in team_positions %}{{ position_row(item, owners[item.user_id], item.updated_at) }}{% endfor %}
+</table>
+{% endif %}
+</section>
+<section aria-labelledby="annotations-title">
+<h2 id="annotations-title">Reading annotations</h2>
+{% for chapter, items in groups %}
+<h3>{{ chapter }}</h3>
+{% for item in items %}{{ annotation(item, csrf) }}{% endfor %}
+{% else %}<p class="muted">No annotations{% if kind %} of this kind{% endif %}.</p>{% endfor %}
+</section>
 <h2>Edit</h2>
 <form method="post" action="/web/books/{{ book.id }}/edit">
 <input type="hidden" name="csrf" value="{{ csrf }}">

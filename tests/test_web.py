@@ -1,6 +1,6 @@
 import re
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -321,7 +321,8 @@ def test_library_upload_list_search_download_and_escaping(
     again = web.http.post(
         "/web/books/upload",
         data={"csrf": web.csrf},
-        files={"file": ("t.epub", epub_factory(title), "application/epub+zip")},
+        # Reuse the bytes: rebuilding a ZIP can change its entry timestamps.
+        files={"file": ("t.epub", download.content, "application/epub+zip")},
     )
     assert again.status_code == 303
     assert again.headers["location"] == f"/web/books/{book_id}?notice=duplicate"
@@ -524,13 +525,15 @@ def test_annotations_list_and_delete_matches_rest(
     assert tomb["deleted"] is True and tomb["rev"] > annotation["rev"]
 
 
-def test_annotations_are_private_to_their_owner(
+def test_shared_annotations_are_read_only_for_teammates(
     client: TestClient, users: None, web: Browser, epub_factory
 ) -> None:
     book_id = upload(web, epub_factory)
     annotation = make_annotation(client, rest_login(client, "eli")["token"], book_id)
     sara = make_web(client, "sara")
-    assert "remember this" not in sara.get("/web/annotations").text
+    page = sara.get("/web/annotations").text
+    assert "remember this" in page and "shared, read-only" in page
+    assert f"/web/annotations/{annotation['id']}/delete" not in page
     response = sara.post(
         f"/web/annotations/{annotation['id']}/delete", {"rev": annotation["rev"]}
     )
@@ -728,3 +731,362 @@ def test_upload_with_unknown_xml_encoding_is_422(
     )
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "invalid_epub"
+
+
+# --- book reading-data hub --------------------------------------------------
+
+
+def reading_annotation(client, secret, book_id, kind, progression=0.2, **fields):
+    locator = {
+        "href": "OEBPS/chapter.xhtml",
+        "title": "Chapter One",
+        "locations": {"progression": progression, "totalProgression": progression},
+    }
+    body = {"kind": kind, "locator": locator}
+    if kind == "highlight":
+        locator["text"] = {"highlight": "A highlighted passage"}
+        body.update(color="#f0d25a", style="underline")
+    elif kind == "note":
+        body["note"] = "A note body"
+    elif kind == "bookmark":
+        body["title"] = "Saved place"
+    else:
+        body.update(
+            color="purple",
+            strokes=[[0, 0, 10000, 10000], [5000, 5000]],
+            width=0.03,
+            opacity=0.6,
+            layout={"aspect_ratio": 0.5, "font_size": 18, "layout_id": "test"},
+        )
+    response = client.post(
+        f"/v1/books/{book_id}/annotations",
+        headers=bearer(secret),
+        json={**body, **fields},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def report_position(client, secret, book_id, progression, chapter="Reading chapter"):
+    state = feed(client, secret)
+    response = client.post(
+        "/v1/sync/push",
+        headers=bearer(secret),
+        json={
+            "epoch": state["epoch"],
+            "ops": [
+                {
+                    "op_id": str(uuid4()),
+                    "type": "position",
+                    "action": "set",
+                    "book_id": book_id,
+                    "base_rev": book_rev(client, secret, book_id)["position"]["rev"]
+                    if book_rev(client, secret, book_id)["position"]
+                    else 0,
+                    "fields": {
+                        "locator": {
+                            "href": "OEBPS/chapter.xhtml",
+                            "title": chapter,
+                            "locations": {"totalProgression": progression},
+                        },
+                        "file_sha256": book_rev(client, secret, book_id)["file"][
+                            "sha256"
+                        ],
+                        "client_time": "2026-12-07T01:02:03Z",
+                    },
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["status"] == "applied", response.text
+
+
+def annotation_ids(page):
+    return re.findall(r'data-annotation-id="([^"]+)"', page)
+
+
+def test_book_reading_hub_renders_all_kinds_and_filters(client, web, epub_factory):
+    book_id = upload(web, epub_factory)
+    phone = rest_login(client, "eli")
+    secret = phone["token"]
+    ink = reading_annotation(
+        client,
+        secret,
+        book_id,
+        "ink",
+        0.8,
+        locator={
+            "href": "OEBPS/second.xhtml",
+            "title": "Chapter Two",
+            "locations": {"progression": 0.2, "totalProgression": 0.8, "position": 42},
+        },
+    )
+    bookmark = reading_annotation(client, secret, book_id, "bookmark", 0.4)
+    note = reading_annotation(client, secret, book_id, "note", 0.3)
+    highlight = reading_annotation(client, secret, book_id, "highlight", 0.1)
+    path = f"/web/books/{book_id}"
+    response = web.get(path)
+    assert response.status_code == 200
+    page = response.text
+    assert annotation_ids(page) == [a["id"] for a in (highlight, note, bookmark, ink)]
+    assert "All (4)" in page
+    for label in ("Highlights", "Notes", "Bookmarks", "Ink"):
+        assert f"{label} (1)" in page
+    assert "<h3>Chapter One</h3>" in page and "<h3>Chapter Two</h3>" in page
+    assert 'fill="#f0d25a"' in page and "underlined" in page
+    assert "Saved place" in page and "Page 42" in page and "80% overall" in page
+    assert 'class="ink-preview"' in page and 'viewBox="0 0 320 240"' in page
+    assert 'stroke="purple"' in page and 'stroke-opacity="0.6"' in page
+    assert 'stroke-width="3.6"' in page and 'stroke-linecap="round"' in page
+    assert 'points="100.0,0.0 220.0,240.0"' in page
+    assert '<circle cx="160.0" cy="120.0" r="1.8"' in page
+    assert "Created <time" in page and "Updated <time" in page and "Phone" in page
+    for item in (highlight, note, bookmark, ink):
+        filtered = web.get(path, params={"kind": item["kind"]})
+        assert filtered.status_code == 200
+        assert annotation_ids(filtered.text) == [item["id"]]
+        assert "All (4)" in filtered.text  # Counts describe the whole book.
+        global_page = web.get("/web/annotations", params={"kind": item["kind"]})
+        assert global_page.status_code == 200
+        assert annotation_ids(global_page.text) == [item["id"]]
+        assert f'href="{path}">Tiny story</a>' in global_page.text
+    assert web.get(path, params={"kind": "bad"}).status_code == 422
+    assert web.get("/web/annotations", params={"kind": "bad"}).status_code == 422
+
+
+def test_book_progress_has_each_device_and_library_summary(client, web, epub_factory):
+    book_id = upload(web, epub_factory)
+    phone = rest_login(client, "eli")
+    tablet = rest_login(client, "eli")
+    web.post(f"/web/devices/{phone['device_id']}/rename", {"name": "iPhone"})
+    web.post(f"/web/devices/{tablet['device_id']}/rename", {"name": "iPad"})
+    report_position(client, phone["token"], book_id, 0.21, "Chapter Alpha")
+    report_position(client, tablet["token"], book_id, 0.64, "Chapter Beta")
+    reading_annotation(client, phone["token"], book_id, "note")
+    page = web.get(f"/web/books/{book_id}").text
+    assert '<progress value="0.64" max="1"' in page
+    table = page.split("<caption>My per-device reading positions</caption>")[1].split(
+        "</table>"
+    )[0]
+    assert "iPhone" in table and "iPad" in table
+    assert "21%" in table and "64%" in table
+    assert "Chapter Alpha" in table and "Chapter Beta" in table
+    assert table.count("<time datetime=") == 3  # Current plus two device reports.
+    assert "ago" in table or "just now" in table
+    listing = web.get("/web/books").text
+    assert "64%" in listing and "<td>1</td>" in listing
+
+
+def test_annotations_escape_text_and_preserve_note_lines(client, web, epub_factory):
+    book_id = upload(web, epub_factory)
+    secret = rest_login(client, "eli")["token"]
+    quote = '<script>alert("quote")</script>'
+    body = '<img src=x onerror="alert(1)">\nSecond line & more'
+    reading_annotation(
+        client,
+        secret,
+        book_id,
+        "highlight",
+        locator={"href": "chapter.xhtml", "text": {"highlight": quote}},
+        note=body,
+        color="url(https://bad.invalid/x)",
+        style='<svg onload="alert(1)">',
+    )
+    reading_annotation(client, secret, book_id, "note", note=body)
+    reading_annotation(
+        client, secret, book_id, "ink", color="url(https://bad.invalid/x)"
+    )
+    for path in (f"/web/books/{book_id}", "/web/annotations"):
+        page = web.get(path).text
+        assert "<script>" not in page and "<img src=x" not in page
+        assert "<svg onload=" not in page and 'stroke="url(' not in page
+        assert 'fill="url(' not in page
+        assert "&lt;script&gt;alert(&#34;quote&#34;)&lt;/script&gt;" in page
+        assert (
+            "&lt;img src=x onerror=&#34;alert(1)&#34;&gt;\nSecond line &amp; more"
+            in page
+        )
+        assert 'class="note-body preserve-lines"' in page
+    assert "white-space: pre-wrap" in web.get("/web/static/style.css").text
+
+
+def test_reading_hub_hides_deleted_annotations(client, web, epub_factory):
+    book_id = upload(web, epub_factory)
+    secret = rest_login(client, "eli")["token"]
+    for kind in ("highlight", "note", "bookmark", "ink"):
+        item = reading_annotation(client, secret, book_id, kind)
+        response = web.post(
+            f"/web/annotations/{item['id']}/delete", {"rev": item["rev"]}
+        )
+        assert response.status_code == 303
+    for path in (f"/web/books/{book_id}", "/web/annotations"):
+        page = web.get(path).text
+        assert annotation_ids(page) == [] and 'class="ink-preview"' not in page
+    assert "All (0)" in web.get(f"/web/books/{book_id}").text
+    assert "<td>0</td>" in web.get("/web/books").text
+
+
+def test_reading_order_uses_locator_when_progress_is_tied(client, web, epub_factory):
+    book_id = upload(web, epub_factory)
+    secret = rest_login(client, "eli")["token"]
+    later = reading_annotation(
+        client,
+        secret,
+        book_id,
+        "bookmark",
+        locator={"href": "z.xhtml", "locations": {"totalProgression": 0.2}},
+    )
+    middle = reading_annotation(
+        client,
+        secret,
+        book_id,
+        "bookmark",
+        locator={
+            "href": "a.xhtml",
+            "locations": {"totalProgression": 0.2, "progression": 0.8},
+        },
+    )
+    earlier = reading_annotation(
+        client,
+        secret,
+        book_id,
+        "bookmark",
+        locator={
+            "href": "a.xhtml",
+            "locations": {"totalProgression": 0.2, "progression": 0.1},
+        },
+    )
+    unknown = reading_annotation(
+        client, secret, book_id, "note", locator={"href": "a.xhtml"}
+    )
+    page = web.get(f"/web/books/{book_id}").text
+    assert annotation_ids(page) == [a["id"] for a in (earlier, middle, later, unknown)]
+
+
+@pytest.mark.parametrize("hidden_by", ("share_off", "disabled"))
+def test_reading_hub_team_visibility_and_tenant_isolation(
+    client, db_engine, web, epub_factory, hidden_by
+):
+    book_id = upload(web, epub_factory)
+    own_secret = rest_login(client, "eli")["token"]
+    own = reading_annotation(
+        client, own_secret, book_id, "note", note="My own annotation"
+    )
+    sara = make_web(client, "sara")
+    teammate = rest_login(client, "sara")
+    sara.post(
+        f"/web/devices/{teammate['device_id']}/rename",
+        {"name": "Private teammate device"},
+    )
+    shared = reading_annotation(
+        client,
+        teammate["token"],
+        book_id,
+        "ink",
+        client_data={"secret": "private client data"},
+    )
+    report_position(client, teammate["token"], book_id, 0.73, "Shared teammate chapter")
+    outsider = make_web(client, "mallory")
+    other_book = upload(outsider, epub_factory, "Other tenant book")
+    other_secret = rest_login(client, "mallory")["token"]
+    other = reading_annotation(
+        client,
+        other_secret,
+        other_book,
+        "note",
+        note="Other tenant annotation secret",
+    )
+    report_position(
+        client, other_secret, other_book, 0.99, "Other tenant position secret"
+    )
+    page = web.get(f"/web/books/{book_id}").text
+    assert set(annotation_ids(page)) == {own["id"], shared["id"]}
+    assert "shared, read-only" in page and "sara" in page
+    assert "73%" in page and "Shared teammate chapter" in page
+    assert f"/web/annotations/{shared['id']}/delete" not in page
+    assert "Private teammate device" not in page and "private client data" not in page
+    assert "All (2)" in page
+    assert "<td>2</td>" in web.get("/web/books").text
+    for path in (
+        f"/web/books/{book_id}",
+        "/web/annotations",
+        "/web/positions",
+        "/web/books",
+    ):
+        text = web.get(path).text
+        assert other["id"] not in text and other_book not in text
+        assert "Other tenant" not in text and "99%" not in text
+    assert outsider.get(f"/web/books/{book_id}").status_code == 404
+    assert outsider.get("/web/annotations", params={"book": book_id}).status_code == 404
+    assert own["id"] not in outsider.get("/web/annotations").text
+    if hidden_by == "share_off":
+        response = client.patch(
+            "/v1/me",
+            headers=bearer(teammate["token"]),
+            json={"share_with_team": False},
+        )
+        assert response.status_code == 200
+        # A user's own rows stay visible even when they stop sharing them.
+        assert shared["id"] in sara.get(f"/web/books/{book_id}").text
+    else:
+        from booksync.tenants import set_disabled
+
+        with Session(db_engine) as session:
+            member_id = session.scalar(select(User.id).where(User.username == "sara"))
+            set_disabled(session, member_id, True)
+            session.commit()
+    for path in (f"/web/books/{book_id}", "/web/annotations"):
+        text = web.get(path).text
+        assert shared["id"] not in text and own["id"] in text
+        assert "Shared teammate chapter" not in text and "73%" not in text
+    assert "All (1)" in web.get(f"/web/books/{book_id}").text
+    assert "<td>1</td>" in web.get("/web/books").text
+
+
+@pytest.mark.parametrize("kind", (None, "ink"))
+def test_global_annotation_pagination_and_unlimited_book_hub(
+    client, web, epub_factory, kind
+):
+    from html import unescape
+
+    book_id = upload(web, epub_factory)
+    secret = rest_login(client, "eli")["token"]
+    teammate = rest_login(client, "sara")["token"]
+    ids = []
+    for index in range(102):
+        item = reading_annotation(
+            client,
+            secret if index % 2 else teammate,
+            book_id,
+            "ink",
+            progression=index / 102,
+        )
+        ids.append(item["id"])
+    params = {"book": book_id}
+    if kind:
+        params["kind"] = kind
+    first = web.get("/web/annotations", params=params)
+    assert first.status_code == 200
+    assert annotation_ids(first.text) == ids[:100]
+    target = unescape(re.search(r'href="([^"]+)">Next page</a>', first.text).group(1))
+    second = web.get(target)
+    assert second.status_code == 200
+    assert annotation_ids(second.text) == ids[100:]
+    assert "Next page" not in second.text
+    assert f"book={book_id}" in target
+    if kind:
+        assert "kind=ink" in target
+    # Filter links preserve the selected book and drop pagination.
+    assert f'href="/web/annotations?book={book_id}&amp;kind=ink"' in first.text
+    hub = web.get(f"/web/books/{book_id}")
+    assert hub.status_code == 200
+    assert annotation_ids(hub.text) == ids
+    assert "All (102)" in hub.text
+    assert (
+        web.get("/web/annotations", params={"page_token": "invalid"}).status_code == 400
+    )
+    changed_filter = (
+        target.replace("kind=ink", "kind=note") if kind else target + "&kind=note"
+    )
+    assert web.get(changed_filter).status_code == 400
