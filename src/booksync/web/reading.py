@@ -145,6 +145,8 @@ def library_reading_data(
     session: Session, tenant_id: UUID, user_id: UUID, book_ids: list[UUID]
 ) -> dict:
     """Batch the library's summaries rather than querying once per book."""
+    if not book_ids:
+        return {}
     counts = dict(
         session.execute(
             visible_annotations(tenant_id, user_id)
@@ -204,7 +206,18 @@ def ink_preview(item: dict) -> dict:
     height = width / aspect
     dx, dy = (320 - width) / 2, (240 - height) / 2
     strokes = []
-    for stroke in item.get("strokes") or []:
+    raw_strokes = item.get("strokes")
+    if not isinstance(raw_strokes, list):
+        raw_strokes = []
+    for stroke in raw_strokes:
+        # Stored/legacy data may predate validation; discard the whole bad stroke.
+        if (
+            not isinstance(stroke, list)
+            or len(stroke) < 2
+            or len(stroke) % 2
+            or any(type(n) is not int or not 0 <= n <= 10000 for n in stroke)
+        ):
+            continue
         points = [
             (round(dx + x / 10000 * width, 4), round(dy + y / 10000 * height, 4))
             for x, y in zip(stroke[::2], stroke[1::2], strict=True)
