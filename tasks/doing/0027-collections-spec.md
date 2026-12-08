@@ -1,7 +1,7 @@
 ---
 id: 0027
 title: Spec addendum — collections (ordered, synced, agent-editable)
-owner: —
+owner: claude (coordinator t1b)
 depends-on: —
 spec: docs/specs/sync-protocol.md (new §22)
 branch: task/0027-collections-spec
