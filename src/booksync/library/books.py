@@ -2,15 +2,23 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import column, func, or_, select, tuple_
+from sqlalchemy import and_, column, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
 from booksync.api.pagination import decode_page_token, encode_page_token
 from booksync.errors import ApiError
 from booksync.library.serialize import rest_book
-from booksync.models import Book, Position
+from booksync.models import Blob, Book, BookFile, Position
 from booksync.sync.revisions import allocate_rev
+
+SORT_DIRECTIONS = {
+    "title": "asc",
+    "author": "asc",
+    "added": "desc",
+    "size": "desc",
+    "recent": "desc",
+}
 
 
 def get_book(session: Session, tenant_id: UUID, book_id: UUID) -> Book:
@@ -46,10 +54,12 @@ def list_books(
     q: str | None,
     tag: str | None,
     removed: bool,
-    sort: Literal["title", "added", "recent"],
+    sort: Literal["title", "author", "added", "size", "recent"],
     limit: int,
     page_token: str | None,
+    direction: Literal["asc", "desc"] | None = None,
 ) -> dict:
+    direction = direction or SORT_DIRECTIONS[sort]
     statement = select(Book).where(
         Book.tenant_id == tenant_id, Book.purged_at.is_(None)
     )
@@ -86,8 +96,20 @@ def list_books(
             & (Position.user_id == user_id)
             & Position.deleted_at.is_(None),
         )
-        # A finite sentinel keeps keyset pagination simple for unread books.
-        key = func.coalesce(Position.updated_at, datetime.min.replace(tzinfo=UTC))
+        key = Position.updated_at
+    elif sort == "author":
+        author = Book.authors[0]
+        key = func.lower(
+            func.coalesce(
+                func.nullif(func.trim(author["sort_name"].astext), ""),
+                func.nullif(func.trim(author["name"].astext), ""),
+            )
+        )
+    elif sort == "size":
+        statement = statement.join(
+            BookFile, (BookFile.book_id == Book.id) & (BookFile.role == "epub")
+        ).join(Blob, Blob.sha256 == BookFile.blob_sha256)
+        key = Blob.size
     else:
         key = func.lower(Book.sort_title) if sort == "title" else Book.created_at
     filters = {
@@ -95,34 +117,57 @@ def list_books(
         "tag": tag,
         "removed": removed,
         "sort": sort,
+        "direction": direction,
         **({"user_id": str(user_id)} if sort == "recent" else {}),
     }
     if page_token is not None:
         token = decode_page_token(page_token)
         try:
+            # Existing API cursors implied the natural direction.
+            legacy = "direction" not in token["filters"]
+            if legacy:
+                token["filters"]["direction"] = SORT_DIRECTIONS[sort]
             if token["filters"] != filters:
                 raise ValueError
             value = token["key"]
-            if not isinstance(value, str):
-                raise ValueError
-            if sort != "title":
-                value = datetime.fromisoformat(value)
-                if value.tzinfo is None:
+            if value is not None:
+                if sort == "size":
+                    if type(value) is not int or value < 0:
+                        raise ValueError
+                elif not isinstance(value, str):
                     raise ValueError
+                elif sort in ("added", "recent"):
+                    value = datetime.fromisoformat(value)
+                    if value.tzinfo is None:
+                        raise ValueError
+                    if (
+                        legacy
+                        and sort == "recent"
+                        and value == datetime.min.replace(tzinfo=UTC)
+                    ):
+                        value = None
+            elif sort in ("added", "size"):
+                # These keys are non-nullable in the database.
+                raise ValueError
             book_id = UUID(token["id"])
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
             raise ApiError(
                 400, "bad_request", "Bad request", "Invalid page token"
             ) from exc
-        comparison = tuple_(key, Book.id)
-        statement = statement.where(
-            comparison > tuple_(value, book_id)
-            if sort == "title"
-            else comparison < tuple_(value, book_id)
-        )
+        if value is None:
+            after = Book.id > book_id if direction == "asc" else Book.id < book_id
+            statement = statement.where(and_(key.is_(None), after))
+        else:
+            comparison = tuple_(key, Book.id)
+            after = (
+                comparison > tuple_(value, book_id)
+                if direction == "asc"
+                else comparison < tuple_(value, book_id)
+            )
+            statement = statement.where(or_(after, key.is_(None)))
     statement = statement.order_by(
-        key.asc() if sort == "title" else key.desc(),
-        Book.id.asc() if sort == "title" else Book.id.desc(),
+        key.asc().nulls_last() if direction == "asc" else key.desc().nulls_last(),
+        Book.id.asc() if direction == "asc" else Book.id.desc(),
     )
     # Use Postgres's actual sort key in the cursor: Python's Unicode lower()
     # need not agree with the database collation's lower().
@@ -135,7 +180,9 @@ def list_books(
         token = encode_page_token(
             {
                 "filters": filters,
-                "key": last_key if sort == "title" else last_key.isoformat(),
+                "key": last_key.isoformat()
+                if isinstance(last_key, datetime)
+                else last_key,
                 "id": str(last.id),
             }
         )

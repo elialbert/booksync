@@ -33,7 +33,7 @@ from booksync.auth.rate_limit import client_ip
 from booksync.db import get_session
 from booksync.errors import ApiError
 from booksync.library.annotations import edit_annotation
-from booksync.library.books import get_book, list_books
+from booksync.library.books import SORT_DIRECTIONS, get_book, list_books
 from booksync.library.download import download_book, download_cover
 from booksync.library.edits import book_detail, edit_book
 from booksync.library.upload import import_book, receive_upload
@@ -84,6 +84,9 @@ NOTICES = {
     "revoked": "Revoked.",
     "shared": "Sharing preference updated.",
     "nochange": "Nothing to change.",
+    "pagination_reset": (
+        "That page no longer matches this view. Showing the first page."
+    ),
 }
 AUTH_CODES = {"unauthenticated", "invalid_token", "token_revoked", "token_expired"}
 
@@ -304,22 +307,37 @@ def books_page(
     q: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
     removed: bool = False,
     sort: str = "added",
+    direction: str | None = None,
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> Response:
     q = q.strip() if q else None
-    sort = sort if sort in ("added", "title", "recent") else "added"
+    sort = sort if sort in SORT_DIRECTIONS else "added"
+    direction = direction if direction in ("asc", "desc") else SORT_DIRECTIONS[sort]
     with tenant_read_snapshot(session, ws.principal.user_id) as tenant_id:
-        books = list_books(
-            session,
-            tenant_id=tenant_id,
-            user_id=ws.principal.user_id,
-            q=q or None,
-            tag=None,
-            removed=removed,
-            sort=sort,
-            limit=50,
-            page_token=page_token,
-        )
+        try:
+            books = list_books(
+                session,
+                tenant_id=tenant_id,
+                user_id=ws.principal.user_id,
+                q=q or None,
+                tag=None,
+                removed=removed,
+                sort=sort,
+                direction=direction,
+                limit=50,
+                page_token=page_token,
+            )
+        except ApiError as error:
+            if not page_token or error.status != 400:
+                raise
+            return redirect(
+                "/books",
+                "pagination_reset",
+                q=q or "",
+                removed=str(removed).lower(),
+                sort=sort,
+                direction=direction,
+            )
         reading = library_reading_data(
             session,
             tenant_id,
@@ -344,6 +362,8 @@ def books_page(
         q=q or "",
         removed=removed,
         sort=sort,
+        direction=direction,
+        sort_directions=SORT_DIRECTIONS,
         hits=hits,
         reading=reading,
     )

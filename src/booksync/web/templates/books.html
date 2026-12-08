@@ -5,20 +5,26 @@
 <form method="get" action="/web/books">
 <input type="search" name="q" value="{{ q }}" placeholder="Search titles, authors and book text">
 <input type="hidden" name="sort" value="{{ sort }}">
+<input type="hidden" name="direction" value="{{ direction }}">
 {% if removed %}<input type="hidden" name="removed" value="true">{% endif %}
 <button type="submit">Search</button>
 </form>
 <p>
 {% if removed %}<a href="/web/books">Back to the library</a>{% else %}<a href="/web/books?removed=true">Removed books</a>{% endif %}
 </p>
-<nav class="library-sorts" aria-label="Sort books">
-{% for key, label in [('added', 'Date added'), ('title', 'Title'), ('recent', 'Recently read')] %}
-<a href="/web/books?{{ {'q': q, 'removed': 'true' if removed else 'false', 'sort': key} | urlencode }}"{% if sort == key %} aria-current="page"{% endif %}>{{ label }}</a>
-{% endfor %}
-</nav>
 <div class="library-table">
 <table>
-<tr><th>Title</th><th>Author</th><th>My progress</th><th>Annotations</th><th>Size</th><th>Added</th></tr>
+<thead><tr>
+{% for key, label in [('title', 'Title'), ('author', 'Author'), ('recent', 'My progress'), (none, 'Annotations'), ('size', 'Size'), ('added', 'Added')] %}
+<th scope="col"{% if key and sort == key %} aria-sort="{{ 'ascending' if direction == 'asc' else 'descending' }}"{% endif %}>
+{% if key %}
+{% set next_direction = ('desc' if direction == 'asc' else 'asc') if sort == key else sort_directions[key] %}
+<a class="library-sort" href="/web/books?{{ {'q': q, 'removed': 'true' if removed else 'false', 'sort': key, 'direction': next_direction} | urlencode }}"{% if key == 'recent' %} title="Sort by your last-read time"{% endif %}>{{ label }} <span class="sort-arrow{% if sort != key %} inactive{% endif %}" aria-hidden="true">{{ ('▲' if direction == 'asc' else '▼') if sort == key else '↕' }}</span><span class="visually-hidden">: sort {{ 'ascending' if next_direction == 'asc' else 'descending' }}</span></a>
+{% else %}{{ label }}{% endif %}
+</th>
+{% endfor %}
+</tr></thead>
+<tbody>
 {% for book in books["items"] %}
 <tr>
 <td><a href="/web/books/{{ book.id }}">{{ book.title }}</a>
@@ -39,10 +45,11 @@
 {% else %}
 <tr><td colspan="6" class="muted">No books.</td></tr>
 {% endfor %}
+</tbody>
 </table>
 </div>
 {% if books.next_page_token %}
-<p><a href="/web/books?{{ {'q': q, 'removed': 'true' if removed else 'false', 'sort': sort, 'page_token': books.next_page_token} | urlencode }}">Next page</a></p>
+<p><a href="/web/books?{{ {'q': q, 'removed': 'true' if removed else 'false', 'sort': sort, 'direction': direction, 'page_token': books.next_page_token} | urlencode }}">Next page</a></p>
 {% endif %}
 {% if hits and hits.hits %}
 <h2>Matches inside books</h2>
