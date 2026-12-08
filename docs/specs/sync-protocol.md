@@ -7,6 +7,10 @@ Addendum 2026-12-07: §21 specifies agent-managed device libraries and an
 owner-created `agent` token kind. This is a contract for follow-up implementation;
 the new endpoints and token kind are not implemented by this spec task.
 
+Addendum 2026-12-07: §22 specifies per-user ordered collections, synced and
+editable by agents. It is also a contract for follow-up implementation; nothing
+in it is implemented yet.
+
 This is the contract between Shpindex and its clients: the iOS reader
 Shpindle (a VReader fork on Readium), scripts and AI agents. It is written
 to be implemented directly. Where it says MUST, tests should check it.
@@ -22,7 +26,8 @@ Contents: [1 Principles](#1-principles) ·
 [16 Client obligations](#16-client-obligations) · [17 VReader pitfalls](#17-vreader-pitfalls-and-how-this-design-avoids-them) ·
 [18 Decisions](#18-decisions) ·
 [19 Changes after review](#19-changes-after-review) · [20 Web UI](#20-web-ui) ·
-[21 Agent-managed device library](#21-agent-managed-device-library)
+[21 Agent-managed device library](#21-agent-managed-device-library) ·
+[22 Collections](#22-collections)
 
 ## 1. Principles
 
@@ -1337,6 +1342,7 @@ The problem-type URI keeps the legacy `booksync` identifier for compatibility.
 | 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token (`PATCH /v1/me` requires `write` scope only, not a device token) |
 | 404 | `not_found`, `no_cover` | Also for cross-tenant resources (books, files, covers, search `book_id`, `/team/positions`, `/team/annotations`, `/text`, `/toc`) and other users' per-user resources (devices, tokens, uploads — including sessions from a prior tenant — and annotations, including teammate-only annotation IDs on `/v1/annotations/{id}`); never `403`, so IDs never leak across tenants or users. Books within the caller's own tenant are shared among teammates. `no_cover` is returned only when the book exists in the caller's tenant without a cover. |
 | 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken` | |
+| 409 | `collection_name_taken`, `collection_limit_reached`, `not_a_member`, `op_id_reused` | Collection routes only (§22.7, §22.9) |
 | 410 | `cursor_expired` (`reason`: `pruned`, `epoch_changed`, `tenant_changed`, `tenant_and_epoch_changed` per §7.2, or `team_changed` per §7.4), `gone` | |
 | 413 | `payload_too_large` | |
 | 415 | `unsupported_media_type` | |
@@ -2238,3 +2244,400 @@ them without revisiting the three settled product decisions:
 | D7 | Fixed failed/skipped reason vocabulary and `observed` for no-op reconciliation; local-only unmapped imports are not remotely enumerated (§21.5). |
 | D8 | One foreground reconciler, immediate cycle for online manual choices, evictions first, two downloads including cellular, retry failed/skipped on next foreground, defer open-book eviction (§21.6). |
 | D9 | Fixed UTC-minute budgets: agent all requests 120/token + 600/account; agent mutations 30/token + 120/account; library routes of every kind 120/token + 600/account (§21.8). |
+
+## 22. Collections
+
+A collection is a named, **ordered** list of books, for example "To Read".
+The reader, scripts and agents edit it, and it syncs like other per-user data.
+It is a new entity, not `books.tags`, and it supersedes the `Collections` row
+of §13 (shared household shelves). This section extends §3, §7, §8, §9, §11
+and §14. It is a contract for follow-up implementation.
+
+A server that implements all of §22 adds `collections` to `features` in
+`GET /v1/server`. `/v1` and `sync_protocol = 1` do not change (§14).
+Values marked **owner-may-flip** are defaults, indexed in §22.10.
+
+### 22.1 Scope
+
+- A collection belongs to one **user**, like a book state (**C1,
+  owner-may-flip**). Teammates never see or edit it. It never appears in
+  `/v1/team/*`, and `share_with_team` does not affect it.
+- A book can be in any number of collections, at most once in each.
+- Members must be books of the caller's current tenant.
+- A collection's only editable property is `name` (**C2, owner-may-flip**: no
+  description, color or ordering of the collections themselves). Lists of
+  collections are ordered by case-folded name, then `id`.
+- Membership never changes a book. Removing a member, or deleting a
+  collection, never removes, purges or evicts a book.
+
+### 22.2 Data model and migration
+
+Both tables are per-user (`user_id`), without `tenant_id`, like
+`book_states`.
+
+| Table | Columns | Constraints and indexes |
+| --- | --- | --- |
+| `collections` | `user_id → users`, `id uuid` (client-generated), `rev bigint`, `name text`, `name_key text`, `field_meta jsonb`, `members_rev bigint NOT NULL DEFAULT 0`, `created_at`, `updated_at`, `deleted_at` | PK `(user_id, id)`; unique `(user_id, name_key) WHERE deleted_at IS NULL`; index `(user_id, rev)` |
+| `collection_members` | `user_id`, `collection_id`, `book_id → books`, `rev bigint`, `position text COLLATE "C"`, `added_at`, `updated_at`, `deleted_at` | PK `(user_id, collection_id, book_id)`; FK `(user_id, collection_id) → collections`; indexes `(user_id, rev)`, `(user_id, collection_id, position, book_id) WHERE deleted_at IS NULL`, `(book_id)` |
+
+- `name` is stored trimmed and in Unicode NFC: 1–100 code points, no control
+  characters (**C3**). `name_key` is the case-folded `name`. Names are unique
+  per user, case-insensitively, among live collections.
+- `members_rev` is the `rev` of the latest membership change (add, move,
+  remove, rekey or purge), or 0. Updating it allocates no extra rev and puts
+  no `collection` entry in the feed.
+- A collection tombstone nulls `name`, `name_key` and `field_meta`. A member
+  tombstone nulls `position`.
+- `added_at` is when the membership last became live. A move keeps it.
+- Every write that changes a row allocates a `rev` under the `sync_state`
+  lock (§7.1). A write that changes nothing allocates none.
+
+Migration: one additive Alembic revision that creates the two tables and
+their indexes. There is no backfill, and `tags` are not converted. Downgrade
+drops both tables and loses collection data.
+
+### 22.3 Order
+
+`position` is a sortable string key, so that moving one book writes one row
+(**C4**).
+
+- Alphabet `0-9A-Za-z`, compared bytewise (ASCII order). Length 1–128, and
+  the last character is not `0`: `^[0-9A-Za-z]{0,127}[1-9A-Za-z]$`. The
+  trailing-zero rule guarantees that a key exists between any two distinct
+  keys.
+- Members are ordered by `(position, book_id)`. Two devices may choose the
+  same key; `book_id` then breaks the tie the same way everywhere.
+- To insert between two keys, choose any key strictly between them. When
+  appending or prepending, writers SHOULD step by a fixed amount instead of
+  taking the midpoint to the end of the key space, so keys stay short (for
+  example, read the end key as 6 base-62 digits, add or subtract 62², then
+  strip trailing zeros).
+- If there is no room (tied neighbours, or the key would exceed 128
+  characters), the writer first rekeys as few neighbouring members as it can.
+  A REST route does this itself, in the same transaction. A push client does
+  it with extra `move` ops.
+
+Clients and agents using the REST routes never need to read or write keys.
+
+### 22.4 Conflict rules
+
+| Data | Rule |
+| --- | --- |
+| Collection `name` | Per-field, like a book's scalar fields (§8): if another device changed it after `base_rev` and the incoming name differs, the server keeps its value (`conflict`). |
+| Duplicate name on push (create or rename) | The server appends ` (2)`, ` (3)`, … (shortening the base to stay within 100), writes that, and returns `merged` with `entity` (**C5**), so offline work is never lost. REST instead returns `409 collection_name_taken`. |
+| Collection delete | Always wins. The server tombstones every live membership (consecutive revs), then the collection. A tombstoned collection `id` is never reused or resurrected. |
+| Membership | Decided **per member**, last writer wins in server acceptance order, for both presence and position (**C6**). `base_rev` does not cause conflicts. No push or incremental REST op replaces the whole list. |
+| `add` | Makes the member present at the given key. It revives a removed member. On a present member it sets the key. |
+| `move` | Sets the key of a present member only. It never revives one (`gone`), so a stale reorder cannot undo a removal. |
+| `remove` | Makes the member absent. Removing an absent or unknown member is a successful no-op. |
+| Book soft-removed | Memberships are kept. They are listed with `removed: true` and count toward limits. A soft-removed book may be added. |
+| Book purged | Its memberships in every user's collections are tombstoned (consecutive revs, in the purge transaction). |
+| User leaves a team (§3) | The user's memberships on the old tenant's books are tombstoned with their other data. The collections themselves stay, possibly empty (**C7**). |
+
+Example: the phone moves book A to the top while an agent removes book B and
+adds book C. All three results survive. If the agent removes A and the
+phone's `move` of A arrives later, A stays removed.
+
+### 22.5 Sync push
+
+§7.3 gains these operations. The envelope (`op_id`, `base_rev`, `epoch`,
+per-op results, strict unknown fields) is unchanged, except that member ops
+carry the new key `collection_id`. `base_rev` is still required (0 if never
+seen) and still takes part in the epoch check.
+
+| type | action | target | `fields` |
+| --- | --- | --- | --- |
+| `collection` | `upsert` | `id` (client UUID) | `name` (required when creating) |
+| `collection` | `delete` | `id` | – |
+| `collection_member` | `add` | `collection_id` + `book_id` or `book` | `position` |
+| `collection_member` | `move` | `collection_id` + `book_id` or `book` | `position` |
+| `collection_member` | `remove` | `collection_id` + `book_id` or `book` | – |
+
+```json
+{"epoch": "k3J9", "ops": [
+  {"op_id": "d100…", "type": "collection", "action": "upsert", "id": "51a0…", "base_rev": 0,
+   "fields": {"name": "To Read"}},
+  {"op_id": "d101…", "type": "collection_member", "action": "add", "collection_id": "51a0…",
+   "book_id": "8c1d…", "base_rev": 0, "fields": {"position": "V"}}
+]}
+```
+
+| Case | Result |
+| --- | --- |
+| Collection tombstoned, or unknown with `base_rev > 0`; member op on a collection that is unknown or deleted | `gone` |
+| `add`/`move` with a `book_id` that is unknown, purged or in another tenant | `gone` |
+| `book: {sha256}` not in the caller's tenant | `retry`, `book_not_found` (`remove` of it may retry too) |
+| `move` of an absent member | `gone` |
+| `remove` of an absent member | `applied`; `rev` is the tombstone's, or 0 if there was never a row |
+| Creating a 201st collection, or a 5001st member | `rejected`, code `collection_limit_reached` |
+| Bad name or key | `rejected`, `validation_failed` |
+
+For a `collection_member` op, `gone` means "drop this local membership",
+never the book. After `rejected`, the client MUST also undo its optimistic
+local row. A replayed op (§7.3) returns its stored payload only if the
+collection is still live, owned by the caller and recorded under the caller's
+current tenant; otherwise it returns a payload-free `gone`.
+
+Clients MUST NOT queue or push these ops unless the server advertises
+`collections`: an older server would reject them and the client would drop
+them.
+
+### 22.6 Change feed, tombstones and resync
+
+§7.2 pull includes both tables, filtered by the caller's `user_id`, with two
+new change types:
+
+```json
+{"type": "collection", "id": "51a0…", "rev": 2101, "deleted": false,
+ "data": {"name": "To Read", "created_at": "2026-12-07T15:00:00Z",
+          "updated_at": "2026-12-07T15:00:00Z"}}
+{"type": "collection_member", "id": "0f3e…", "rev": 2102, "deleted": false,
+ "data": {"collection_id": "51a0…", "book_id": "8c1d…", "position": "V",
+          "added_at": "2026-12-07T15:00:00Z", "updated_at": "2026-12-07T15:00:00Z"}}
+{"type": "collection_member", "id": "6b21…", "rev": 2103, "deleted": true,
+ "data": {"collection_id": "51a0…", "book_id": "2a7f…"}}
+```
+
+- A member's `id` is the UUIDv5 with namespace `collection_id` and name the
+  lowercase `book_id`. Clients key memberships on
+  `(collection_id, book_id)`.
+- A collection tombstone has empty `data`.
+- A member can arrive **before** its collection (a later rename gives the
+  collection a higher rev). Clients MUST keep it and attach it when the
+  collection arrives.
+- Old clients skip unknown types but advance their cursor (§14). So a client
+  that gains collection support, and a client that first sees `collections`
+  advertised, MUST do one cursor-less snapshot pull per account, reconciled
+  like `pruned` (§9), keeping its outbox.
+
+§9 applies to both tables. Tombstones are pruned with the same retention;
+member tombstones are deleted before collection and book tombstones, and both
+count toward `min_valid_rev`. In `epoch_changed` recovery, collections are
+rebuilt as rows: `collection/upsert` first, then `collection_member/add`, all
+with `base_rev` 0. In tenant switches, apply the member tombstones, drop
+memberships and pending member ops for evicted books, and keep the
+collections.
+
+### 22.7 REST API
+
+Auth: `GET` needs `read`; other methods need `write`. The `device`, `api` and
+`agent` token kinds are all allowed (this is the explicit allowance §21.3
+requires). Writes use the same merge engine and revs as push, with the
+token's device as author, and are all-or-nothing. Another user's collection
+is `404 not_found`; so is a deleted one, except as noted.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /v1/collections?name=&limit=&page_token=` | List. `name` is an exact, case-insensitive match (0 or 1 results). |
+| `POST /v1/collections` | Create, optionally with members. |
+| `GET /v1/collections/{id}?limit=&page_token=` | One collection with its ordered members. |
+| `PATCH /v1/collections/{id}` | Rename. |
+| `DELETE /v1/collections/{id}` | Delete. |
+| `POST /v1/collections/{id}/members/ops` | Add, remove and move, atomically. |
+| `PUT /v1/collections/{id}/members` | Set the whole ordered list. |
+
+`limit` and `page_token` follow §11.
+
+**List and read.**
+
+```http
+GET /v1/collections?name=to%20read
+
+200 OK
+{"collections": [{"id": "51a0…", "name": "To Read", "rev": 2101, "members_rev": 2107,
+  "member_count": 3, "created_at": "2026-12-07T15:00:00Z",
+  "updated_at": "2026-12-07T15:00:00Z"}], "next_page_token": null}
+```
+
+```http
+GET /v1/collections/51a0…
+
+200 OK
+ETag: "2101"
+{"id": "51a0…", "name": "To Read", "rev": 2101, "members_rev": 2107, "member_count": 3,
+ "created_at": "…", "updated_at": "…",
+ "members": [
+   {"book_id": "8c1d…", "position": "V", "added_at": "…", "title": "Dune",
+    "authors": [{"name": "Frank Herbert"}], "removed": false},
+   {"…": "…"}
+ ],
+ "next_page_token": null}
+```
+
+`authors` has the same shape as on a book. Member pages are not a snapshot:
+if `members_rev` changes between pages, the caller restarts.
+
+**Create.** `id` and `book_ids` are optional.
+
+```http
+POST /v1/collections
+{"id": "51a0…", "name": "To Read", "book_ids": ["8c1d…", "2a7f…"]}
+
+201 Created
+{"id": "51a0…", "name": "To Read", "rev": 2101, "members_rev": 2103, "member_count": 2, "…": "…"}
+```
+
+Supplying `id` makes a retry safe: a live collection with that `id` and the
+same name returns `200` with its current state, and `book_ids` is ignored.
+The same `id` with another name is `409 precondition_failed`; a deleted `id`
+is `410 gone`. A name in use is `409 collection_name_taken`. A duplicate in
+`book_ids` is `422`; an unknown book is `404`.
+
+**Rename and delete.** `PATCH` takes `{"name": "Up Next"}` and honours an
+optional `If-Match` with the collection `rev` (`409 precondition_failed` with
+the current collection when stale and the name differs), as in §11. It
+returns `200` with the collection. `DELETE` returns `204`, also when repeated;
+an `id` that never existed is `404`.
+
+**Incremental member ops** are the normal way to edit.
+
+```json
+{"op_id": "9b0c4f1e-…",
+ "ops": [
+   {"op": "remove", "book_id": "2a7f…"},
+   {"op": "add", "book_id": "c44e…", "at": {"after": "8c1d…"}},
+   {"op": "move", "book_id": "8c1d…", "at": "start"}
+ ]}
+```
+
+- `at` is `"start"`, `"end"`, `{"before": book_id}` or `{"after": book_id}`.
+- `add` defaults to `"end"`. On a present member, it is a no-op without `at`
+  and a move with `at`. `remove` of a non-member is a no-op.
+- `move` requires `at`. A `move` of a non-member, or an anchor that is not a
+  member, is `409 not_a_member`. An anchor equal to `book_id` is `422`.
+- `add` of a book unknown to the caller's tenant is `404 not_found`.
+- Ops run in order, each seeing the earlier ones. Any error rejects the whole
+  request; `errors[].path` names the op.
+
+```http
+200 OK
+{"collection": {"id": "51a0…", "name": "To Read", "rev": 2101, "members_rev": 2112,
+                "member_count": 3},
+ "results": [{"op": "remove", "book_id": "2a7f…", "changed": true},
+             {"op": "add", "book_id": "c44e…", "changed": true},
+             {"op": "move", "book_id": "8c1d…", "changed": false}],
+ "book_ids": ["8c1d…", "c44e…", "77d0…"],
+ "replayed": false}
+```
+
+`book_ids` is the full list in order.
+
+**Idempotency.** `op_id` (a UUID) is required. A successful result is stored
+in `applied_ops` for 30 days with a hash of the route, collection and body.
+Repeating the request returns the stored response with `replayed: true` and
+**does not run again**, so a retry cannot re-add a book the phone has since
+removed. The same `op_id` with a different request is `409 op_id_reused`.
+Failed requests are not stored. A replay recorded under another tenant, or
+for a collection since deleted, is a payload-free `410 gone`. After a lost
+response, retry with the same `op_id`; use a new one only for a new edit.
+
+**Set members** replaces the list, for "make it exactly these, in this
+order".
+
+```http
+PUT /v1/collections/51a0…/members
+{"base_members_rev": 2112, "book_ids": ["c44e…", "8c1d…"]}
+
+200 OK
+{"collection": {"id": "51a0…", "name": "To Read", "rev": 2101, "members_rev": 2115,
+                "member_count": 2},
+ "book_ids": ["c44e…", "8c1d…"]}
+```
+
+- `base_members_rev` is required (**C8**). If it differs from the current
+  `members_rev`, the response is `409 precondition_failed` with the current
+  `collection` and `book_ids`, and nothing is written. This is what keeps a
+  whole-list write from silently undoing another device's edit.
+- If the current order already equals `book_ids`, the response is `200` with
+  nothing written, even with a stale base. So a retry is safe.
+- The server writes only what must change: removals, additions, and moves of
+  members outside the longest run already in the requested relative order.
+- `[]` empties the collection. Duplicates are `422`; unknown books are `404`.
+
+### 22.8 Agent examples
+
+"Remove X and add Y to To Read":
+
+```http
+GET /v1/collections?name=To%20Read          → id 51a0…
+GET /v1/books?q=Hyperion                    → Y is c44e…
+GET /v1/collections/51a0…                   → X is member 2a7f…
+
+POST /v1/collections/51a0…/members/ops
+{"op_id": "1f6a2c90-…",
+ "ops": [{"op": "remove", "book_id": "2a7f…"},
+         {"op": "add", "book_id": "c44e…"}]}
+```
+
+The phone receives one member tombstone and one member row on its next pull.
+If a title matches several books, the agent asks the owner which one.
+
+"Make Hyperion next, then Dune":
+
+```http
+POST /v1/collections/51a0…/members/ops
+{"op_id": "77be0d14-…",
+ "ops": [{"op": "move", "book_id": "c44e…", "at": "start"},
+         {"op": "move", "book_id": "8c1d…", "at": {"after": "c44e…"}}]}
+```
+
+To reorder the whole list, read it, then `PUT` the new order with the
+`members_rev` just read; on `409`, read again and redo the change.
+
+"Next 5 on my To Read" is the first five of `GET /v1/collections/{id}`,
+skipping `removed: true`. Whether finished books drop off is the owner's or
+agent's edit; the server never removes members by reading progress (**C9**).
+
+### 22.9 Limits, errors and security
+
+| Limit (**C10**) | Value |
+| --- | --- |
+| Live collections per user | 200 |
+| Live members per collection | 5000 |
+| Name | 1–100 code points |
+| `members/ops` | 1–500 ops |
+| Request body | 256 KiB (`413 payload_too_large`) |
+
+Push keeps §7.3's batch limits. A 5000-ID `PUT` fits in 256 KiB.
+
+REST errors use §15: `409 collection_name_taken`,
+`409 collection_limit_reached`, `409 not_a_member`, `409 op_id_reused`,
+`409 precondition_failed`, `410 gone`, `422 validation_failed` /
+`unknown_field`. A request that would pass a limit writes nothing.
+
+Security (tests MUST cover these):
+
+- Every query filters by the caller's `user_id`. A client-supplied collection
+  `id` names a row only in the caller's namespace.
+- Every book reference is checked against the caller's current tenant. A
+  cross-tenant book ID behaves exactly like an unknown one, in REST, push,
+  replay and error details.
+- Titles and authors in member lists come only from books in the caller's
+  tenant.
+- Names are untrusted text: escape them in every UI, and agents treat names,
+  titles and authors as data, never instructions. Do not log names or request
+  bodies.
+- §21's `agent` rate limits (D9) apply to these routes.
+
+Membership has **no residency effect** (**C11**): it does not download or
+evict anything. "Keep To Read downloaded", built on §21 intents, is future
+work, as are shared collections, ordering of collections, web UI views and
+inclusion in exports.
+
+### 22.10 Default index
+
+All are **owner-may-flip**.
+
+| ID | Default |
+| --- | --- |
+| C1 | Collections are private to a user, not shared with the team (§22.1). |
+| C2 | A collection has only a name; collections are listed by name (§22.1). |
+| C3 | Names: trimmed NFC, 1–100, unique per user ignoring case (§22.2). |
+| C4 | Base-62 string position keys, ordered by `(position, book_id)` (§22.3). |
+| C5 | A duplicate name from push is suffixed; REST rejects it (§22.4). |
+| C6 | Per-member last writer wins; `move` never revives a removed book (§22.4). |
+| C7 | Leaving a team empties old-library books from collections but keeps the collections (§22.4). |
+| C8 | Whole-list `PUT` requires `base_members_rev`; there is no force option (§22.7). |
+| C9 | Reading progress never changes membership (§22.8). |
+| C10 | 200 collections, 5000 members, 500 ops, 256 KiB (§22.9). |
+| C11 | No automatic download or eviction (§22.9). |
