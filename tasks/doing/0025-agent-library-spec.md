@@ -1,7 +1,7 @@
 ---
 id: 0025
 title: Spec addendum — agent-managed device library (desired state + agent token)
-owner: —
+owner: codex (coordinator t1b)
 depends-on: —
 spec: docs/specs/sync-protocol.md (new section)
 branch: task/0025-agent-library-spec
