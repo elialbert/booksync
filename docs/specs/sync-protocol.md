@@ -2390,6 +2390,12 @@ seen) and still takes part in the epoch check.
 | Creating a 201st collection, or a 5001st member | `rejected`, code `collection_limit_reached` |
 | Bad name or key | `rejected`, `validation_failed` |
 
+`remove` with a `book_id` unknown to the caller's tenant (including a
+cross-tenant ID) is an `applied` no-op with `rev: 0`. For a purged book in
+the caller's tenant, it returns the retained membership tombstone's rev, or
+0 if there is no membership row. Unresolved `book: {sha256}` references
+keep the retry behavior above.
+
 For a `collection_member` op, `gone` means "drop this local membership",
 never the book. After `rejected`, the client MUST also undo its optimistic
 local row. A replayed op (§7.3) returns its stored payload only if the
@@ -2538,7 +2544,8 @@ an `id` that never existed is `404`.
 
 - `at` is `"start"`, `"end"`, `{"before": book_id}` or `{"after": book_id}`.
 - `add` defaults to `"end"`. On a present member, it is a no-op without `at`
-  and a move with `at`. `remove` of a non-member is a no-op.
+  and a move with `at`. `remove` of a non-member is a no-op, including an
+  unknown, purged or cross-tenant book ID (`changed: false` in each case).
 - `move` requires `at`. A `move` of a non-member, or an anchor that is not a
   member, is `409 not_a_member`. An anchor equal to `book_id` is `422`.
 - `add` of a book unknown to the caller's tenant is `404 not_found`.
@@ -2566,6 +2573,11 @@ removed. The same `op_id` with a different request is `409 op_id_reused`.
 Failed requests are not stored. A replay recorded under another tenant, or
 for a collection since deleted, is a payload-free `410 gone`. After a lost
 response, retry with the same `op_id`; use a new one only for a new edit.
+A replay describes the original successful edit, so its historical `book_ids`
+and results may still include a book purged afterward. Purging a book does
+not turn a successful edit into `410`; read the collection again for its
+current members. Tenant binding and collection ownership are still checked
+before returning the stored response.
 
 **Set members** replaces the list, for "make it exactly these, in this
 order".

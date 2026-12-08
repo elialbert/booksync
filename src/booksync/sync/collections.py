@@ -292,7 +292,11 @@ def apply_collection(
     if row is None or row.deleted_at is not None:
         return gone
     book = resolve_book(session, tenant_id, op)
-    if book is None or book.purged_at is not None:
+    if book is None:
+        if op.action == "remove":
+            return dict(op_id=str(op.op_id), status="applied", rev=0)
+        return gone
+    if book.purged_at is not None and op.action != "remove":
         return gone
     member, _ = set_member(session, row, book.id, op.action, op.fields.get("position"))
     if op.action == "move" and (member is None or member.deleted_at is not None):

@@ -153,8 +153,8 @@ def recheck_write_auth(session: Session, principal: Principal) -> None:
 
     Read columns from SQL rather than the identity map or middleware snapshot.
     A revoker that commits before this check must prevent the pending write.
-    Lock only the token: device revocation updates its device before its tokens,
-    so locking both rows here could invert that order and deadlock.
+    Only the token is locked here. Device revocation must lock its tokens
+    before updating the device, matching auth bookkeeping and report writers.
     """
     row = session.execute(
         select(

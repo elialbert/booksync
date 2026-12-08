@@ -133,7 +133,11 @@ def test_private_and_tenant_isolation(client, library_users, epub_factory, db_en
         if action == "move":
             item["at"] = "start"
         response = ops(client, user, key, [item])
-        assert response.status_code == 404, response.text
+        assert response.status_code == (200 if action == "remove" else 404), (
+            response.text
+        )
+        if action == "remove":
+            assert response.json()["results"][0]["changed"] is False
         result = push(
             client,
             user,
@@ -145,7 +149,9 @@ def test_private_and_tenant_isolation(client, library_users, epub_factory, db_en
                 fields={} if action == "remove" else {"position": "V"},
             ),
         )[0]
-        assert result["status"] == "gone"
+        assert result["status"] == ("applied" if action == "remove" else "gone")
+        if action == "remove":
+            assert result["rev"] == 0
     assert create(client, user, "bad", book_ids=[foreign]).status_code == 404
 
 
@@ -325,7 +331,7 @@ def test_every_route_token_kind_and_scopes(client, library_users, db_engine, kin
         assert denied.status_code == 403
         allowed = client.request(method, route, headers=headers, json=body)
         assert allowed.status_code == (
-            404
+            200
             if "/ops" in route
             else {"GET": 200, "POST": 201, "PATCH": 200, "PUT": 200, "DELETE": 204}[
                 method
@@ -1082,3 +1088,65 @@ def test_write_does_not_invert_device_revocation_locks(
             finally:
                 revoker.rollback()
         assert response.status_code == 201
+
+
+@pytest.mark.parametrize("purged_target", [False, True])
+def test_rest_replay_survives_purged_book(
+    client, library_users, epub_factory, purged_target
+):
+    user = library_users[0]
+    a, b = [upload(client, user, epub_factory, title) for title in "AB"]
+    key = create(client, user, book_ids=[a, b]).json()["id"]
+    edit_id = str(uuid4())
+    items = [{"op": "move", "book_id": a, "at": "end"}]
+    original = ops(client, user, key, items, edit_id)
+    assert original.status_code == 200
+    purged = a if purged_target else b
+    assert (
+        client.delete(
+            f"/v1/books/{purged}?purge=true", headers=user.headers
+        ).status_code
+        == 204
+    )
+    replay = ops(client, user, key, items, edit_id)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == {**original.json(), "replayed": True}
+    members = client.get(f"/v1/collections/{key}", headers=user.headers).json()[
+        "members"
+    ]
+    assert [m["book_id"] for m in members] == [b if purged_target else a]
+
+
+def test_remove_unknown_and_purged_books_is_noop(
+    client, library_users, epub_factory, db_engine
+):
+    user = library_users[0]
+    a, b = [upload(client, user, epub_factory, title) for title in "AB"]
+    key = create(client, user, book_ids=[a]).json()["id"]
+    assert (
+        client.delete(f"/v1/books/{a}?purge=true", headers=user.headers).status_code
+        == 204
+    )
+    with Session(db_engine) as session:
+        before = session.get(SyncState, 1).head_rev
+    for book in [str(uuid4()), a]:
+        response = ops(client, user, key, [{"op": "remove", "book_id": book}])
+        assert response.status_code == 200, response.text
+        assert response.json()["results"][0]["changed"] is False
+        result = push(
+            client,
+            user,
+            operation("collection_member", "remove", collection_id=key, book_id=book),
+        )[0]
+        assert result["status"] == "applied"
+        assert (result["rev"] == 0) == (book != a)
+    with Session(db_engine) as session:
+        assert session.get(SyncState, 1).head_rev == before
+    response = ops(
+        client,
+        user,
+        key,
+        [{"op": "remove", "book_id": str(uuid4())}, {"op": "add", "book_id": b}],
+    )
+    assert response.status_code == 200
+    assert response.json()["book_ids"] == [b]

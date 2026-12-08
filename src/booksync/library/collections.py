@@ -260,14 +260,23 @@ def apply_member_op(
             raise error("validation_failed", 422, path=path + ".at")
     elif at is not None and at not in {"start", "end"}:
         raise error("validation_failed", 422, path=path + ".at")
+    if item.op == "remove":
+        visible = session.scalar(
+            select(Book.id).where(
+                Book.id == item.book_id,
+                Book.tenant_id == tenant_id,
+                Book.purged_at.is_(None),
+            )
+        )
+        if visible is None:
+            return False
+        return set_member(session, row, item.book_id, "remove")[1]
     check_books(
         session, tenant_id, [item.book_id] + ([anchor] if anchor else []), path=path
     )
     ordered = members(session, row.user_id, row.id)
     current = [m.book_id for m in ordered]
     present = item.book_id in current
-    if item.op == "remove":
-        return set_member(session, row, item.book_id, "remove")[1]
     if (
         item.op == "move"
         and not present
@@ -306,8 +315,9 @@ def write_collection(
         key = data.id
     assert key is not None
     row = session.get(Collection, (principal.user_id, key))
-    # Replay must run before the usual deleted-row 404, but never before owner
-    # and tenant checks, nor before checking every book in the stored payload.
+    # Replay precedes the usual deleted-row 404, with current ownership and
+    # tenant checks. Historical book IDs remain part of the successful result
+    # even if those books have since been purged.
     digest = None
     if action == "ops":
         assert isinstance(data, MemberOps)
@@ -335,12 +345,6 @@ def write_collection(
             ):
                 raise error("gone", 410)
             result = stored.result
-            book_ids = [UUID(value) for value in result["book_ids"]]
-            book_ids.extend(UUID(item["book_id"]) for item in result["results"])
-            try:
-                check_books(session, tenant_id, book_ids)
-            except ApiError as exc:
-                raise error("gone", 410) from exc
             session.commit()
             return {**result, "replayed": True}, 200
     if action == "create":
