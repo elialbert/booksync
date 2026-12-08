@@ -1,5 +1,6 @@
 """Web UI routes: cookie-authenticated HTML over the same service functions as REST."""
 
+import hashlib
 import secrets
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
@@ -64,6 +65,10 @@ from booksync.web.session import (
 
 HERE = Path(__file__).parent
 templates = Jinja2Templates(directory=HERE / "templates")  # autoescape is on
+# Cache-bust the stylesheet: browsers keep an old style.css across deploys otherwise.
+templates.env.globals["static_version"] = hashlib.sha256(
+    (HERE / "static" / "style.css").read_bytes()
+).hexdigest()[:12]
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
