@@ -10,7 +10,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event, func, select
 from sqlalchemy.orm import Session
 
+from booksync.api.pagination import decode_page_token, encode_page_token
 from booksync.auth.users import create_user
+from booksync.errors import ApiError
+from booksync.library.books import list_books
 from booksync.main import create_app
 from booksync.models import Book, Device, Position, Tenant, Token, User
 from booksync.tenants import create_tenant
@@ -316,35 +319,214 @@ def library_book_ids(page):
     return re.findall(r'<td><a href="/web/books/([^"]+)">', page)
 
 
-@pytest.mark.parametrize("sort", [None, "added", "title", "recent", "invalid"])
-def test_library_sort_order_and_active_link(client, web, epub_factory, db_engine, sort):
-    ids = [upload(web, epub_factory, title) for title in ("Beta", "Alpha", "Gamma")]
-    secret = rest_login(client, "eli")["token"]
-    report_position(client, secret, ids[1], 0.2)
-    report_position(client, secret, ids[0], 0.1)
+SORT_DEFAULTS = {
+    "title": "asc",
+    "author": "asc",
+    "added": "desc",
+    "size": "desc",
+    "recent": "desc",
+}
+
+
+@pytest.fixture
+def sortable_library(web, epub_factory, db_engine):
+    ids = [
+        upload(web, epub_factory, title)
+        for title in (
+            "Beta",
+            "Alpha",
+            "Gamma",
+            "Delta",
+            "Echo",
+            "Foxtrot",
+            "Hotel",
+            "India",
+        )
+    ]
+    # Duplicate and missing values exercise both parts of the keyset cursor.
+    keys = {
+        "title": ["beta", "alpha", "gamma", "alpha", None, "foxtrot", "hotel", None],
+        "author": ["able", "baker", "zed", "baker", None, None, "unknown", None],
+        "added": [3, 1, 2, 1, 5, 6, 4, 6],
+        "size": [300, 100, 200, 100, 500, 600, 400, 600],
+        "recent": [3, 1, None, 1, None, None, 2, None],
+    }
+    authors = [
+        [{"name": "Zed", "sort_name": "Able"}, {"name": "Ignored coauthor"}],
+        [{"name": "baker"}],
+        [{"name": "Able", "sort_name": "Zed"}],
+        [{"name": "BAKER", "sort_name": ""}],
+        [],
+        [{"name": "  "}],
+        [{"name": "Unknown", "sort_name": None}],
+        [{}],
+    ]
     with Session(db_engine) as session:
+        user = session.scalar(select(User).where(User.username == "eli"))
+        teammate = session.scalar(select(User).where(User.username == "sara"))
+        tenant_id, user_id = user.tenant_id, user.id
         for index, book_id in enumerate(ids):
-            session.get(Book, UUID(book_id)).created_at = datetime(
-                2026, 1, index + 1, tzinfo=UTC
+            book = session.get(Book, UUID(book_id))
+            book.sort_title = keys["title"][index]
+            book.authors = authors[index]
+            book.created_at = datetime(2026, 1, keys["added"][index], tzinfo=UTC)
+            book.files[0].blob.size = keys["size"][index]
+            day = keys["recent"][index]
+            if day is not None or index == 5:
+                session.add(
+                    Position(
+                        user_id=user_id,
+                        book_id=book.id,
+                        rev=1,
+                        updated_at=datetime(2026, 1, day or 31, tzinfo=UTC),
+                        deleted_at=datetime.now(UTC) if index == 5 else None,
+                    )
+                )
+        session.add(
+            Position(
+                user_id=teammate.id,
+                book_id=UUID(ids[2]),
+                rev=1,
+                updated_at=datetime(2026, 1, 31, tzinfo=UTC),
             )
+        )
         session.commit()
+    return ids, keys, tenant_id, user_id
+
+
+def expected_library_order(ids, values, direction):
+    known = [
+        (value, book_id) for book_id, value in zip(ids, values) if value is not None
+    ]
+    missing = [book_id for book_id, value in zip(ids, values) if value is None]
+    reverse = direction == "desc"
+    return [book_id for _, book_id in sorted(known, reverse=reverse)] + sorted(
+        missing, reverse=reverse
+    )
+
+
+@pytest.mark.parametrize("sort", [None, "invalid", *SORT_DEFAULTS])
+def test_library_default_sort_and_natural_directions(web, sortable_library, sort):
+    ids, keys, _, _ = sortable_library
     response = web.get("/web/books", params={"sort": sort} if sort else {})
     assert response.status_code == 200
-    active = sort if sort in ("added", "title", "recent") else "added"
-    expected = {"added": ids[::-1], "title": [ids[1], ids[0], ids[2]], "recent": ids}
-    assert library_book_ids(response.text) == expected[active]
-    links = re.findall(
-        r'<a href="([^"]+)" aria-current="page">([^<]+)</a>', response.text
+    active = sort if sort in SORT_DEFAULTS else "added"
+    direction = SORT_DEFAULTS[active]
+    assert library_book_ids(response.text) == expected_library_order(
+        ids, keys[active], direction
     )
-    assert len(links) == 1
-    assert parse_qs(urlsplit(unescape(links[0][0])).query)["sort"] == [active]
     assert f'name="sort" value="{active}"' in response.text
+    assert f'name="direction" value="{direction}"' in response.text
 
 
-@pytest.mark.parametrize("sort", ["added", "title", "recent"])
+@pytest.mark.parametrize("sort", SORT_DEFAULTS)
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_library_sort_headers_and_keyset_pagination(
+    web, db_engine, sortable_library, sort, direction
+):
+    ids, keys, tenant_id, user_id = sortable_library
+    expected = expected_library_order(ids, keys[sort], direction)
+    response = web.get("/web/books", params={"sort": sort, "direction": direction})
+    assert response.status_code == 200
+    assert library_book_ids(response.text) == expected
+    assert "library-sorts" not in response.text
+    assert response.text.count("aria-sort=") == 1
+    aria = "ascending" if direction == "asc" else "descending"
+    active_header = re.search(
+        rf'<th scope="col" aria-sort="{aria}">(.*?)</th>', response.text, re.S
+    ).group(1)
+    assert ("▲" if direction == "asc" else "▼") in active_header
+    assert response.text.count("↕") == 4
+    assert 'title="Sort by your last-read time"' in response.text
+    links = re.findall(r'<a class="library-sort" href="([^"]+)"', response.text)
+    assert len(links) == 5
+    for href in links:
+        params = parse_qs(urlsplit(unescape(href)).query)
+        key = params["sort"][0]
+        target_direction = (
+            ("desc" if direction == "asc" else "asc")
+            if key == sort
+            else SORT_DEFAULTS[key]
+        )
+        assert params["direction"] == [target_direction]
+        clicked = web.get(unescape(href))
+        assert library_book_ids(clicked.text) == expected_library_order(
+            ids, keys[key], target_direction
+        )
+    with Session(db_engine) as session:
+        options = dict(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            q=None,
+            tag=None,
+            removed=False,
+            sort=sort,
+            direction=direction,
+            limit=1,
+        )
+        seen, token = [], None
+        for _ in ids:
+            page = list_books(session, **options, page_token=token)
+            seen.extend(book["id"] for book in page["items"])
+            token = page["next_page_token"]
+            if token is None:
+                break
+            # A token cannot be reused for the opposite direction or another key.
+            with pytest.raises(ApiError, match="Invalid page token"):
+                list_books(
+                    session,
+                    **{**options, "direction": "desc" if direction == "asc" else "asc"},
+                    page_token=token,
+                )
+            with pytest.raises(ApiError, match="Invalid page token"):
+                list_books(
+                    session,
+                    **{**options, "sort": "title" if sort != "title" else "added"},
+                    page_token=token,
+                )
+        assert token is None
+        assert seen == expected
+
+
+@pytest.mark.parametrize("sort", ["title", "added", "recent"])
+def test_library_api_sort_compatibility(client, sortable_library, sort):
+    ids, keys, _, _ = sortable_library
+    secret = rest_login(client, "eli")["token"]
+    expected = expected_library_order(ids, keys[sort], SORT_DEFAULTS[sort])
+    response = client.get(
+        "/v1/books", headers=bearer(secret), params={"sort": sort, "limit": 1}
+    )
+    assert response.status_code == 200
+    result = response.json()
+    seen = [book["id"] for book in result["items"]]
+    for _ in ids:
+        if result["next_page_token"] is None:
+            break
+        # Cursors issued before direction was explicit remain usable by API clients.
+        token = decode_page_token(result["next_page_token"])
+        del token["filters"]["direction"]
+        if sort == "recent" and token["key"] is None:
+            token["key"] = datetime.min.replace(tzinfo=UTC).isoformat()
+        response = client.get(
+            "/v1/books",
+            headers=bearer(secret),
+            params={"sort": sort, "limit": 1, "page_token": encode_page_token(token)},
+        )
+        assert response.status_code == 200
+        result = response.json()
+        seen.extend(book["id"] for book in result["items"])
+    assert result["next_page_token"] is None
+    assert seen == expected
+    if sort == "title":
+        default = client.get("/v1/books", headers=bearer(secret))
+        assert [book["id"] for book in default.json()["items"]] == expected
+
+
+@pytest.mark.parametrize("sort", SORT_DEFAULTS)
+@pytest.mark.parametrize("direction", ["asc", "desc"])
 @pytest.mark.parametrize("removed", [False, True])
 def test_library_sort_pagination_preserves_filters(
-    web, epub_factory, db_engine, sort, removed
+    web, epub_factory, db_engine, sort, direction, removed
 ):
     ids = [upload(web, epub_factory, f"Match & book {index:02}") for index in range(51)]
     with Session(db_engine) as session:
@@ -355,7 +537,12 @@ def test_library_sort_pagination_preserves_filters(
         session.commit()
     first = web.get(
         "/web/books",
-        params={"sort": sort, "q": "Match &", "removed": str(removed).lower()},
+        params={
+            "sort": sort,
+            "direction": direction,
+            "q": "Match &",
+            "removed": str(removed).lower(),
+        },
     )
     assert first.status_code == 200
     assert len(library_book_ids(first.text)) == 50
@@ -364,23 +551,35 @@ def test_library_sort_pagination_preserves_filters(
     assert params["q"] == ["Match &"]
     assert params["removed"] == [str(removed).lower()]
     assert params["sort"] == [sort]
+    assert params["direction"] == [direction]
     second = web.get(target)
     assert second.status_code == 200
     assert len(library_book_ids(second.text)) == 1
     assert set(library_book_ids(first.text) + library_book_ids(second.text)) == set(ids)
     assert "Next page" not in second.text
-    sort_links = re.findall(
-        r'<a href="([^"]+)"[^>]*>(Date added|Title|Recently read)</a>', first.text
-    )
-    assert len(sort_links) == 3
-    for href, label in sort_links:
+    sort_links = re.findall(r'<a class="library-sort" href="([^"]+)"', second.text)
+    assert len(sort_links) == 5
+    for href in sort_links:
         filters = parse_qs(urlsplit(unescape(href)).query)
         assert filters["q"] == ["Match &"]
         assert filters["removed"] == [str(removed).lower()]
         assert "page_token" not in filters
         assert web.get(unescape(href)).status_code == 200
-    params["sort"] = ["title" if sort != "title" else "added"]
-    assert web.get("/web/books?" + urlencode(params, doseq=True)).status_code == 400
+    for changed in (
+        {"sort": ["title" if sort != "title" else "added"]},
+        {"direction": ["desc" if direction == "asc" else "asc"]},
+        {"page_token": ["invalid"]},
+    ):
+        stale = web.get("/web/books?" + urlencode({**params, **changed}, doseq=True))
+        assert stale.status_code == 303
+        restart_params = parse_qs(urlsplit(stale.headers["location"]).query)
+        assert "page_token" not in restart_params
+        assert restart_params["q"] == ["Match &"]
+        assert restart_params["removed"] == [str(removed).lower()]
+        restarted = web.get(stale.headers["location"])
+        assert restarted.status_code == 200
+        assert "Showing the first page." in restarted.text
+        assert len(library_book_ids(restarted.text)) == 50
 
 
 def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engine):
