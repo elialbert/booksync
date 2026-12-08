@@ -1,7 +1,7 @@
 ---
 id: 0026
 title: Agent-managed device library — server API + agent token (spec §21)
-owner: —
+owner: codex (coordinator t1b)
 depends-on: —
 spec: docs/specs/sync-protocol.md §21 (merged in #30)
 branch: task/0026-agent-library-api
