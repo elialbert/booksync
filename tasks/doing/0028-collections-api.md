@@ -1,7 +1,7 @@
 ---
 id: 0028
 title: Collections server side (spec §22)
-owner: —
+owner: codex (coordinator t1b)
 depends-on: —
 spec: docs/specs/sync-protocol.md §22 (merged in #31)
 branch: task/0028-collections-api
