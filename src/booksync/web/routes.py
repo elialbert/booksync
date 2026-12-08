@@ -353,8 +353,9 @@ async def upload(request: Request, ws: Web, session: Db) -> Response:
     # End auth's read transaction before receiving the body.
     await run_in_threadpool(session.rollback)
     with IncomingBlob(settings.data_dir, settings.max_upload_mb * 1024**2) as incoming:
-        upload_result = await receive_upload(request, incoming)
-        ws.check_csrf(upload_result.fields.get("csrf"))
+        upload_result = await receive_upload(
+            request, incoming, check_csrf=ws.check_csrf
+        )
         book, deduplicated = await run_in_threadpool(
             import_book,
             session,

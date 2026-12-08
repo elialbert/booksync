@@ -6,6 +6,45 @@ from starlette.requests import Request
 from booksync.errors import ApiError
 from booksync.library.upload import receive_upload
 from booksync.storage import IncomingBlob
+from booksync.web.session import WebSession
+
+
+@pytest.mark.parametrize("csrf", [None, "wrong", "after-file", "é"])
+def test_web_csrf_rejected_before_receiving_file(tmp_path, csrf):
+    consumed = 0
+    prefix = b""
+    if csrf and csrf != "after-file":
+        prefix = (
+            b'--b\r\nContent-Disposition: form-data; name="csrf"\r\n\r\n'
+            + csrf.encode()
+            + b"\r\n"
+        )
+
+    async def receive():
+        nonlocal consumed
+        consumed += 1
+        assert consumed == 1, "Read file data before validating CSRF"
+        return {
+            "type": "http.request",
+            "body": prefix + b'--b\r\nContent-Disposition: form-data; name="file"; '
+            b'filename="book.epub"\r\n\r\n',
+            "more_body": True,
+        }
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"content-type", b"multipart/form-data; boundary=b")],
+        },
+        receive,
+    )
+    ws = WebSession(principal=None, csrf="correct", username="reader")
+    with pytest.raises(ApiError) as error:
+        with IncomingBlob(tmp_path, 2048) as incoming:
+            asyncio.run(receive_upload(request, incoming, check_csrf=ws.check_csrf))
+    assert error.value.status == 403
+    assert consumed == 1
+    assert not list((tmp_path / "tmp").iterdir())
 
 
 def test_limit_stops_receiving_body_and_cleans_temp(tmp_path):

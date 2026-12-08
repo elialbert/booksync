@@ -70,7 +70,8 @@ def worker(tmp_path, monkeypatch):
         "    if mode == b'escape-split':\n"
         "        mode = b'split'\n"
         "if mode == b'drm':\n"
-        "    print('DRM protected ' + 'x' * 10000, file=sys.stderr)\n"
+        "    print('DRM protected ' + str(p.resolve()) + ' x' * 5000, "
+        "file=sys.stderr)\n"
         "    sys.exit(1)\n"
         "if mode.startswith(b'split'):\n"
         "    retry = sys.argv[3:] == ['--flow-size', '0']\n"
@@ -351,7 +352,9 @@ def test_failure_diagnostics_bounded(worker, caplog):
     job = make_job(worker, b"drm")
     with serving(worker):
         reply = request(worker, {"job": job.name, "ext": "mobi"})
-    assert not reply["ok"] and "DRM" in reply["error"]
+    assert reply == {"ok": False, "error": "Calibre conversion failed."}
+    assert str(job) not in reply["error"]
+    assert str(job) in caplog.text and "DRM" in caplog.text
     assert len(reply["error"]) <= 200
     assert len(caplog.text) < 4500
 
@@ -399,10 +402,7 @@ def test_split_retry(worker, monkeypatch, mode):
     else:
         assert reply["ok"] is False
         assert "Calibre conversion failed" in reply["error"]
-        if mode == b"split-always":
-            assert "SplitError: retry failed" in reply["error"]
-        if mode == b"split-other-failure":
-            assert "Unrelated retry failure" in reply["error"]
+        assert reply["error"] == "Calibre conversion failed."
 
 
 def test_split_retry_shares_job_deadline(worker):
@@ -501,7 +501,7 @@ def test_hostile_spool_output_rejected(worker, tmp_path, monkeypatch, kind):
     external_dir.mkdir()
     (external_dir / "out.epub").write_bytes(b"outside output")
 
-    def hostile(settings, job):
+    def hostile(settings, job, ext, **kwargs):
         output = job / "out.epub"
         if kind == "outside_symlink":
             output.symlink_to(external_dir / "out.epub")
@@ -573,7 +573,7 @@ def test_concurrency_waits_for_slot(worker, tmp_path, monkeypatch, side):
         manager = nullcontext()
     else:
         monkeypatch.setattr(
-            converter, "run_conversion", lambda *args: work() or {"ok": True}
+            converter, "run_conversion", lambda *args, **kwargs: work() or {"ok": True}
         )
         jobs = [make_job(worker) for _ in range(2)]
 
@@ -593,7 +593,7 @@ def test_concurrency_waits_for_slot(worker, tmp_path, monkeypatch, side):
 
 
 def test_app_socket_deadline_and_cleanup(worker, tmp_path, monkeypatch):
-    def slow_worker(*args):
+    def slow_worker(*args, **kwargs):
         time.sleep(0.2)
         return {"ok": True}
 
@@ -617,7 +617,7 @@ def test_output_stream_is_bounded_even_if_stat_size_lies(worker, tmp_path, monke
         fields[6] = 0
         return os.stat_result(fields)
 
-    def huge_output(settings, job):
+    def huge_output(settings, job, ext, **kwargs):
         (job / "out.epub").write_bytes(b"x" * 1025)
         return {"ok": True}
 
@@ -768,6 +768,58 @@ def test_handler_verifies_socket_after_sweep(worker, tmp_path, monkeypatch):
     assert events[-2:] == ["sweep", "verify"]
 
 
+@pytest.mark.parametrize("mode", [b"input", b"split"])
+def test_each_attempt_verifies_socket_after_sweep(worker, monkeypatch, mode):
+    job = make_job(worker, mode)
+    events = []
+    monkeypatch.setattr(converter, "_sweep_processes", lambda: events.append("sweep"))
+    result = converter.run_conversion(
+        worker, job, verify_socket=lambda: events.append("verify")
+    )
+    assert result == {"ok": True}
+    assert events == ["sweep", "verify"] * len(attempts(job))
+
+
+def test_socket_swap_after_first_sweep_prevents_retry(worker, monkeypatch):
+    job = make_job(worker, b"split")
+
+    class Exited(BaseException):
+        pass
+
+    def exit_namespace(code):
+        assert code == 1
+        raise Exited
+
+    monkeypatch.setattr(converter.os, "_exit", exit_namespace)
+    with ConversionServer(worker) as server:
+
+        def sweep():
+            server.socket_path.rename(server.socket_path.with_name("moved.sock"))
+
+        monkeypatch.setattr(converter, "_sweep_processes", sweep)
+        with pytest.raises(Exited):
+            converter.run_conversion(worker, job, verify_socket=server.verify_socket)
+    assert len(attempts(job)) == 1
+
+
+@pytest.mark.parametrize("code", ["conversion_failed", "unsupported_format"])
+def test_worker_errors_never_expose_paths_to_clients(
+    worker, tmp_path, monkeypatch, caplog, code
+):
+    detail = f"Parser failure at {worker.convert_spool_dir}/private-job/in.mobi"
+
+    def fail(*args, **kwargs):
+        return {"ok": False, "code": code, "error": detail}
+
+    monkeypatch.setattr(converter, "run_conversion", fail)
+    with serving(worker), pytest.raises(ApiError) as error:
+        convert_with(SocketConverter(worker), tmp_path, b"input")
+    assert error.value.status == 422
+    assert error.value.code == code
+    assert str(worker.convert_spool_dir) not in error.value.detail
+    assert detail in caplog.text
+
+
 def test_repair_sends_an_epub_job(worker, tmp_path):
     # The fake ebook-convert is replaced by one that insists on in.epub.
     fake = Path(shutil.which("ebook-convert"))
@@ -828,7 +880,7 @@ def test_independent_clients_never_stage_together(worker, tmp_path, monkeypatch)
     entered, release = threading.Event(), threading.Event()
     seen = []
 
-    def parser(settings, job, ext):
+    def parser(settings, job, ext, **kwargs):
         entered.set()
         assert release.wait(5)
         seen.append(staged_inputs(worker))
@@ -861,7 +913,7 @@ def test_killed_client_process_blocks_staging_until_deadline(
     entered, release = threading.Event(), threading.Event()
     seen = []
 
-    def parser(settings, job, ext):
+    def parser(settings, job, ext, **kwargs):
         seen.append(staged_inputs(worker))
         entered.set()
         assert release.wait(10)
@@ -917,7 +969,7 @@ def test_dead_clients_inputs_are_removed_before_staging(worker, tmp_path, monkey
     abandoned = make_job(worker, b"abandoned")
     seen = []
 
-    def parser(settings, job, ext):
+    def parser(settings, job, ext, **kwargs):
         seen.append(staged_inputs(worker))
         return {"ok": False}
 
@@ -934,7 +986,9 @@ def test_connection_from_inside_the_worker_namespace_is_refused(
 ):
     monkeypatch.setattr(converter, "_peer_is_outside_namespace", peer_check)
     ran = []
-    monkeypatch.setattr(converter, "run_conversion", lambda *args: ran.append(args))
+    monkeypatch.setattr(
+        converter, "run_conversion", lambda *args, **kwargs: ran.append(args)
+    )
     # A wrongly accepted request's thread may outlive the server: don't let it
     # take the missing socket for a replaced one and exit the test process.
     monkeypatch.setattr(ConversionServer, "verify_socket", lambda self: None)

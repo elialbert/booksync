@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://booksync:booksync@localhost:5432/booksync"
     data_dir: Path = Path("data")
     max_upload_mb: int = Field(default=200, gt=0)
+    # Preserve the sync protocol's existing 4 MiB push batch allowance.
+    max_request_body_bytes: int = Field(default=4 * 1024**2, gt=0)
     convert_timeout_s: int = Field(default=120, gt=0)
     convert_concurrency: int = Field(default=1, gt=0)
     convert_spool_dir: Path = Path("/var/lib/shpindex/convert")

@@ -70,7 +70,13 @@ def session_csrf(token_hash: bytes) -> str:
 
 
 def csrf_matches(expected: str, supplied: str | None) -> bool:
-    return bool(supplied) and hmac.compare_digest(expected, supplied)
+    # compare_digest(str, str) rejects non-ASCII with TypeError. Malformed form
+    # tokens must fail authentication, including before receiving upload bytes.
+    return (
+        bool(supplied)
+        and supplied.isascii()
+        and hmac.compare_digest(expected, supplied)
+    )
 
 
 def device_cookie_id(request: Request) -> UUID | None:

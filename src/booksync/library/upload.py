@@ -2,6 +2,7 @@ import errno
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -44,8 +45,14 @@ class _MultipartUpload:
     including for chunked requests without a Content-Length.
     """
 
-    def __init__(self, incoming: IncomingBlob):
+    def __init__(
+        self,
+        incoming: IncomingBlob,
+        check_csrf: Callable[[str | None], None] | None = None,
+    ):
         self.incoming = incoming
+        self.check_csrf = check_csrf
+        self.csrf_checked = False
         self.filename: str | None = None
         self.checksum: bytes | None = None
         self.ended = False
@@ -97,6 +104,10 @@ class _MultipartUpload:
             )
         self.name = options.get(b"name", b"")
         if self.name == b"file":
+            # Browser forms put the token first. Refuse reordered/missing tokens
+            # before writing a single file byte, even on a chunked request.
+            if self.check_csrf is not None and not self.csrf_checked:
+                self.check_csrf(None)
             if self.filename is not None or b"filename" not in options:
                 raise ApiError(
                     422,
@@ -123,6 +134,9 @@ class _MultipartUpload:
             self.value.extend(data[start:end])
 
     def on_part_end(self) -> None:
+        if self.name == b"csrf" and self.check_csrf is not None:
+            self.check_csrf(bytes(self.value).decode("utf-8", "replace"))
+            self.csrf_checked = True
         if self.name == b"sha256":
             self.checksum = bytes(self.value)
         elif self.name != b"file":
@@ -136,7 +150,12 @@ class _MultipartUpload:
         self.ended = True
 
 
-async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResult:
+async def receive_upload(
+    request: Request,
+    incoming: IncomingBlob,
+    *,
+    check_csrf: Callable[[str | None], None] | None = None,
+) -> UploadResult:
     media_type, options = parse_options_header(request.headers.get("content-type"))
     if media_type != b"multipart/form-data":
         raise ApiError(
@@ -148,7 +167,7 @@ async def receive_upload(request: Request, incoming: IncomingBlob) -> UploadResu
     boundary = options.get(b"boundary", b"")
     if not boundary or len(boundary) > 70 or b"\r" in boundary or b"\n" in boundary:
         raise ApiError(400, "bad_request", "Bad request", "Invalid multipart boundary")
-    handler = _MultipartUpload(incoming)
+    handler = _MultipartUpload(incoming, check_csrf)
     callbacks = {
         name: getattr(handler, name) for name in dir(handler) if name.startswith("on_")
     }

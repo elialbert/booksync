@@ -18,10 +18,10 @@ import struct
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 from booksync.config import Settings
@@ -279,13 +279,18 @@ class SocketConverter:
                 logger.error("Converter unavailable: %s", exc)
                 raise ConverterUnavailable() from exc
             if reply.get("ok") is not True:
-                error = str(reply.get("error", "Conversion failed."))[:200]
+                error = str(reply.get("error", "Conversion failed."))
                 logger.error("Converter rejected job %s: %s", job, error)
                 if reply.get("code") == "unsupported_format":
                     raise ApiError(
-                        422, "unsupported_format", "Unsupported format", error
+                        422,
+                        "unsupported_format",
+                        "Unsupported format",
+                        "Calibre is not installed.",
                     )
-                raise conversion_failed(error)
+                # The worker and its parser can supply arbitrary paths or other
+                # private text. Diagnostics belong only in the server log.
+                raise conversion_failed("Calibre conversion failed.")
             _copy_output(spool_fd, job, output)
         finally:
             if created:
@@ -301,7 +306,13 @@ def _kill_group(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def run_conversion(settings: Settings, job_dir: Path, ext: str = "mobi") -> dict:
+def run_conversion(
+    settings: Settings,
+    job_dir: Path,
+    ext: str = "mobi",
+    *,
+    verify_socket: Callable[[], None] | None = None,
+) -> dict:
     """Runs only in converter-serve, never in the application process."""
     executable = shutil.which("ebook-convert")
     launcher = shutil.which("prlimit")
@@ -370,6 +381,8 @@ def run_conversion(settings: Settings, job_dir: Path, ext: str = "mobi") -> dict
                 raise
             finally:
                 _sweep_processes()
+                if verify_socket is not None:
+                    verify_socket()
             if not returncode:
                 if attempt:
                     os.replace(job_dir / output_name, job_dir / "out.epub")
@@ -380,10 +393,7 @@ def run_conversion(settings: Settings, job_dir: Path, ext: str = "mobi") -> dict
             logger.warning("Calibre failed: %s", diagnostics)
             if not attempt and split_error:
                 continue
-            return {
-                "ok": False,
-                "error": f"Calibre conversion failed: {diagnostics}"[:200],
-            }
+            return {"ok": False, "error": "Calibre conversion failed."}
     except subprocess.TimeoutExpired:
         logger.warning("Calibre timed out in job %s", job_dir.name)
         return {"ok": False, "error": "Conversion timed out."}
@@ -509,8 +519,7 @@ class ConversionServer(socketserver.ThreadingUnixStreamServer):
     def __init__(self, settings: Settings):
         _sweep_processes()
         self.settings = settings
-        # Mandatory serialization makes namespace-wide cleanup safe. The app
-        # semaphore remains configurable, but the isolated parser runs singly.
+        # Mandatory serialization makes namespace-wide cleanup safe.
         self.slots = threading.BoundedSemaphore(1)
         self.socket_path = settings.convert_spool_dir / "converter.sock"
         # A parser may have left anything at this path before a restart.
@@ -569,6 +578,7 @@ class ConversionServer(socketserver.ThreadingUnixStreamServer):
 
 class _ConversionHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
+        server = cast(ConversionServer, self.server)
         try:
             message = _read_line(self.request, 5)
             job = message.get("job")
@@ -577,15 +587,20 @@ class _ConversionHandler(socketserver.BaseRequestHandler):
             ext = message.get("ext")
             if ext not in INPUT_EXTENSIONS:
                 raise ValueError("Unsupported converter extension")
-            job_dir = self.server.settings.convert_spool_dir / job
+            job_dir = server.settings.convert_spool_dir / job
             if job_dir.is_symlink() or not job_dir.is_dir():
                 raise ValueError("Invalid job directory")
-            reply = run_conversion(self.server.settings, job_dir, ext)
+            reply = run_conversion(
+                server.settings,
+                job_dir,
+                ext,
+                verify_socket=server.verify_socket,
+            )
         except (OSError, ValueError):
             reply = {"ok": False, "error": "Invalid conversion request."}
         finally:
             _sweep_processes()
-            self.server.verify_socket()
+            server.verify_socket()
         try:
             self.request.sendall(json.dumps(reply).encode() + b"\n")
         except OSError:

@@ -196,6 +196,14 @@ uv run uvicorn booksync.main:create_app --factory --reload
 The Python app reads `BOOKSYNC_DATABASE_URL`, `BOOKSYNC_DATA_DIR` (default
 `data` locally), and `BOOKSYNC_LOG_LEVEL` (default `info`, case-insensitive) from
 the environment. The app configures Python logging with this level.
+`BOOKSYNC_MAX_REQUEST_BODY_BYTES` defaults to 4194304 (4 MiB) for ordinary
+requests, including JSON and web forms. Requests over this bound return 413
+before parsing, without draining oversized bodies. Streaming book uploads and
+resumable chunks retain their separate upload/chunk limits. Large sync batches
+must be split to fit; route-specific smaller limits continue to apply.
+Web uploads must send the `csrf` form field before the `file` part (the built-in
+form already does), so invalid tokens are rejected before receiving the file.
+
 Docker Compose loads `.env` for interpolation; local Python commands use
 exported environment variables. Pass `--log-level` to uvicorn for local log
 verbosity.
