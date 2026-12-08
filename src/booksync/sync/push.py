@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
+from booksync.auth.dependencies import Principal, recheck_write_auth
 from booksync.errors import ApiError, Problem
 from booksync.models import (
     Annotation,
@@ -19,6 +20,7 @@ from booksync.models import (
     Position,
     SyncState,
 )
+from booksync.sync.collections import apply_collection
 from booksync.sync.cursors import expired
 from booksync.sync.edits import AnnotationFields, BookFields, StateFields, apply_edit
 from booksync.sync.locators import validate_locator
@@ -141,6 +143,12 @@ def apply_position(
 def apply_operation(
     session: Session, user_id: UUID, tenant_id: UUID, device_id: UUID, op: Operation
 ) -> dict:
+    if op.type in {"collection", "collection_member"}:
+        if op.book is not None:
+            reject_unknown(op.book, {"sha256"})
+        return apply_collection(session, user_id, tenant_id, device_id, op)
+    if op.collection_id is not None:
+        raise invalid_op()
     field_schemas = {
         ("position", "set"): PositionFields.model_fields,
         ("annotation", "upsert"): AnnotationFields.model_fields,
@@ -174,6 +182,28 @@ def replay_result(
     if stored.tenant_id != tenant_id:
         return gone
     result = stored.result
+    if "_collection_id" in result:
+        from booksync.models import Collection
+
+        row = session.get(Collection, (user_id, UUID(result["_collection_id"])))
+        if row is None or row.deleted_at is not None:
+            return gone
+        book_id = result.get("_book_id")
+        if (
+            book_id is not None
+            and session.scalar(
+                select(Book.id).where(
+                    Book.id == UUID(book_id),
+                    Book.tenant_id == tenant_id,
+                    Book.purged_at.is_(None),
+                )
+            )
+            is None
+        ):
+            return gone
+        return {k: v for k, v in result.items() if not k.startswith("_")} | {
+            "replayed": True
+        }
     if "entity" not in result and "conflicts" not in result:
         return {**result, "replayed": True}
     entity = result.get("entity")
@@ -209,8 +239,12 @@ def push_ops(
     device_id: UUID,
     epoch: str | None,
     ops: list,
+    *,
+    principal: Principal | None = None,
 ) -> dict:
     tenant_id = locked_tenant_id(session, user_id)
+    if principal is not None:
+        recheck_write_auth(session, principal)
     state = session.get(SyncState, 1)
     # Check the complete envelope before any op, including malformed ops whose
     # base_rev is nevertheless a valid integer from another timeline.
@@ -239,6 +273,19 @@ def push_ops(
                 else:
                     result = apply_operation(session, user_id, tenant_id, device_id, op)
                     if result["status"] in {"applied", "merged", "conflict", "gone"}:
+                        stored_result = result
+                        if op.type in {"collection", "collection_member"}:
+                            stored_result = {
+                                **result,
+                                "_collection_id": str(op.id or op.collection_id),
+                            }
+                            if (
+                                op.type == "collection_member"
+                                and result["status"] != "gone"
+                            ):
+                                target = resolve_book(session, tenant_id, op)
+                                if target is not None:
+                                    stored_result["_book_id"] = str(target.id)
                         session.add(
                             AppliedOp(
                                 user_id=user_id,
@@ -246,7 +293,7 @@ def push_ops(
                                 tenant_id=tenant_id,
                                 payload_hash=digest,
                                 rev=result.get("rev"),
-                                result=result,
+                                result=stored_result,
                             )
                         )
                 session.flush()

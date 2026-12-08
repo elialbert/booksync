@@ -357,8 +357,11 @@ def apply_report(session, principal, tenant_id, device, item):
 def write_batch(
     session: Session, principal: Principal, device_id: UUID, raw, *, report=False
 ):
+    from booksync.auth.dependencies import recheck_write_auth
+
     data = parse_envelope(raw, report)
     tenant_id = locked_tenant_id(session, principal.user_id)
+    recheck_write_auth(session, principal)
     state = session.get(SyncState, 1, populate_existing=True)
     assert state is not None
     revisions = [

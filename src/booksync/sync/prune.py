@@ -15,6 +15,8 @@ from booksync.models import (
     Book,
     BookFile,
     BookState,
+    Collection,
+    CollectionMember,
     Position,
     SyncState,
     TeamVisibilityTombstone,
@@ -43,6 +45,8 @@ def prune(
     highest = 0
     counts = {}
     for model, column in (
+        (CollectionMember, CollectionMember.deleted_at),
+        (Collection, Collection.deleted_at),
         (Annotation, Annotation.deleted_at),
         (BookState, BookState.deleted_at),
         (Position, Position.deleted_at),

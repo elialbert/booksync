@@ -16,6 +16,7 @@ class Operation(BaseModel):
     action: str
     base_rev: int = Field(strict=True, ge=0)
     id: UUID | None = None
+    collection_id: UUID | None = None
     book_id: UUID | None = None
     book: dict | None = None
     fields: dict = Field(default_factory=dict)

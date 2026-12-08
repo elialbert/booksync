@@ -2,6 +2,7 @@
 
 from booksync.models.annotations import Annotation, BookState
 from booksync.models.auth import Device, SyncState, Token, User
+from booksync.models.collections import Collection, CollectionMember
 from booksync.models.device_library import (
     DeviceLibraryActivity,
     DeviceLibraryIntent,
@@ -14,6 +15,8 @@ from booksync.models.sync import AppliedOp, DevicePosition, Position
 from booksync.models.tenants import TeamVisibilityTombstone, Tenant
 
 __all__ = [
+    "Collection",
+    "CollectionMember",
     "DeviceLibraryIntent",
     "DeviceLibraryReport",
     "DeviceLibraryActivity",
