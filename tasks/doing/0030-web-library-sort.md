@@ -1,7 +1,7 @@
 ---
 id: 0030
 title: Web library page sort buttons; default date added, newest first
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: none
 branch: task/0030-web-library-sort
 ---
