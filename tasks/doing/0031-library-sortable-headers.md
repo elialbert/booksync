@@ -1,7 +1,7 @@
 ---
 id: 0031
 title: Web library: standard sortable column headers with up/down arrows
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: 0030
 branch: task/0031-library-sortable-headers
 ---
