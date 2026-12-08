@@ -51,7 +51,7 @@ Contents: [1 Principles](#1-principles) ·
 | Revisions | JSON integers (`rev`, `base_rev`, `head_rev`). |
 | Cursors / page tokens | Opaque strings. Clients store and echo them; never parse. |
 | Lists | `?limit=` (default 100, max 500) and `?page_token=`; responses carry `next_page_token` (null at end). |
-| Unknown request fields | Ignored except sync operations, library/annotation REST write bodies (§7.3), and the extension bodies in §21. Unknown response fields: clients MUST ignore. |
+| Unknown request fields | Ignored except sync operations, library/annotation REST write bodies (§7.3), and the extension bodies in §21 and §22. Unknown response fields: clients MUST ignore. |
 | Content types | `application/json`; errors `application/problem+json`; books `application/epub+zip`. |
 | Client identification | Clients SHOULD send `Booksync-Client: <name>/<version> (sync <n>)`, e.g. `vreader-ios/0.4.0 (sync 1)`. |
 
@@ -1287,7 +1287,7 @@ navigation document as JSON, both resolved strictly within `caller.tenant_id`
 | --- | --- |
 | Reading history and stats | Per-user `reading_sessions` table (Q8: history is derived from these, no position log; start simple): `user_id`, client UUID, `book_id`, `device_id`, `client_started_at`, `duration_s`, `start_progression`, `end_progression`, `pages`. Insert-only push op (`type: "session"`), idempotent by id, no conflicts. `GET /v1/stats?from=&to=` aggregates the caller's sessions. Client times are fine here: they are facts about the session, not ordering. |
 | Import/export | `GET /v1/export` streams a zip: `manifest.json` (the library's books plus the caller's positions, book states, annotations and sessions, in the feed's JSON shapes) + `books/<sha256>.epub`. `POST /v1/import` accepts the same; ids preserved, dedup by sha256. Also Markdown annotation export. |
-| Collections | `collections` + `collection_books`, both feed entities, same rules. **Shared** household shelves, like `tags` (any user edits them); no per-user collections. |
+| Collections | Superseded by §22: per-user, ordered collections. |
 | MCP server | Thin wrapper over the REST API; use the owner-created `agent` token for account and device-library management (§21.9). Existing `api` tokens remain supported. |
 | User management API | `POST/GET/PATCH /v1/users` behind an `admin` scope, if the CLI proves insufficient. |
 | Server-side conversion | Original MOBI/AZW3 stored as a `book_files` row with `role=original`; converted EPUB is the `epub` role. Identity of the logical book stays the `book_id`. |
@@ -1340,7 +1340,7 @@ The problem-type URI keeps the legacy `booksync` identifier for compatibility.
 | 400 | `bad_request` | Malformed JSON, bad header, malformed cursor, or wrong-feed cursor prefix (`ti:`/`ts:` on `/v1/sync/changes` or `i:`/`s:` on `/v1/team/changes`) |
 | 401 | `unauthenticated`, `invalid_token`, `token_revoked`, `token_expired`, `invalid_credentials`, `user_disabled` | |
 | 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token (`PATCH /v1/me` requires `write` scope only, not a device token) |
-| 404 | `not_found`, `no_cover` | Also for cross-tenant resources (books, files, covers, search `book_id`, `/team/positions`, `/team/annotations`, `/text`, `/toc`) and other users' per-user resources (devices, tokens, uploads — including sessions from a prior tenant — and annotations, including teammate-only annotation IDs on `/v1/annotations/{id}`); never `403`, so IDs never leak across tenants or users. Books within the caller's own tenant are shared among teammates. `no_cover` is returned only when the book exists in the caller's tenant without a cover. |
+| 404 | `not_found`, `no_cover` | Also for cross-tenant resources (books, files, covers, search `book_id`, `/team/positions`, `/team/annotations`, `/text`, `/toc`) and other users' per-user resources (devices, tokens, uploads — including sessions from a prior tenant — and annotations, including teammate-only annotation IDs on `/v1/annotations/{id}` — and other users' or deleted collections, except as §22.7 notes); never `403`, so IDs never leak across tenants or users. Books within the caller's own tenant are shared among teammates. `no_cover` is returned only when the book exists in the caller's tenant without a cover. |
 | 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken` | |
 | 409 | `collection_name_taken`, `collection_limit_reached`, `not_a_member`, `op_id_reused` | Collection routes only (§22.7, §22.9) |
 | 410 | `cursor_expired` (`reason`: `pruned`, `epoch_changed`, `tenant_changed`, `tenant_and_epoch_changed` per §7.2, or `team_changed` per §7.4), `gone` | |
@@ -1359,7 +1359,7 @@ read/write exclusions (§21.3).
 Inside a push response, per-op errors use the same problem object under
 `error`; the HTTP status of the push itself is 200. Per-op codes include
 `validation_failed`, `unknown_field`, `invalid_locator`, `immutable_field`,
-`op_id_reused` (all `rejected`) and `book_not_found` (`retry`, when
+`op_id_reused`, `collection_limit_reached` (§22.5) (all `rejected`) and `book_not_found` (`retry`, when
 `"book": {"sha256": "…"}` does not resolve in `caller.tenant_id`).
 
 ## 16. Client obligations
@@ -2249,8 +2249,8 @@ them without revisiting the three settled product decisions:
 
 A collection is a named, **ordered** list of books, for example "To Read".
 The reader, scripts and agents edit it, and it syncs like other per-user data.
-It is a new entity, not `books.tags`, and it supersedes the `Collections` row
-of §13 (shared household shelves). This section extends §3, §7, §8, §9, §11
+It is a new entity, not `books.tags`, and it replaces the shared household
+shelves once sketched in §13. This section extends §3, §7, §8, §9, §11
 and §14. It is a contract for follow-up implementation.
 
 A server that implements all of §22 adds `collections` to `features` in
@@ -2412,11 +2412,20 @@ new change types:
 
 §9 applies to both tables. Tombstones are pruned with the same retention;
 member tombstones are deleted before collection and book tombstones, and both
-count toward `min_valid_rev`. In `epoch_changed` recovery, collections are
-rebuilt as rows: `collection/upsert` first, then `collection_member/add`, all
-with `base_rev` 0. In tenant switches, apply the member tombstones, drop
-memberships and pending member ops for evicted books, and keep the
-collections.
+count toward `min_valid_rev`. In tenant switches, apply the member
+tombstones, drop memberships and pending member ops for evicted books, and
+keep the collections.
+
+`epoch_changed` recovery rebuilds the outbox with §9's selection, with fresh
+`op_id`s and `base_rev` 0, collection ops before member ops:
+
+| Local state | Rebuilt op |
+| --- | --- |
+| Collection or membership not in the snapshot, with no tombstone there | `collection/upsert` or `collection_member/add` (also when it had a pending rename or move: the restore lost the row) |
+| Pending collection create or rename, or member add | The same op: `collection/upsert` or `collection_member/add` |
+| Pending member move, with the member or its tombstone in the snapshot | `collection_member/move`, never `add`; on a removed member it returns `gone` |
+| Pending collection delete or member remove | `collection/delete` or `collection_member/remove` |
+| Anything else | No op. A synced, unchanged row takes the snapshot's state, so a member removed elsewhere stays removed and a newer order is kept |
 
 ### 22.7 REST API
 
@@ -2430,13 +2439,13 @@ is `404 not_found`; so is a deleted one, except as noted.
 | --- | --- |
 | `GET /v1/collections?name=&limit=&page_token=` | List. `name` is an exact, case-insensitive match (0 or 1 results). |
 | `POST /v1/collections` | Create, optionally with members. |
-| `GET /v1/collections/{id}?limit=&page_token=` | One collection with its ordered members. |
+| `GET /v1/collections/{id}` | One collection with all its ordered members. |
 | `PATCH /v1/collections/{id}` | Rename. |
 | `DELETE /v1/collections/{id}` | Delete. |
 | `POST /v1/collections/{id}/members/ops` | Add, remove and move, atomically. |
 | `PUT /v1/collections/{id}/members` | Set the whole ordered list. |
 
-`limit` and `page_token` follow §11.
+`limit` and `page_token` on the collection list follow §2 and §11.
 
 **List and read.**
 
@@ -2453,19 +2462,25 @@ GET /v1/collections?name=to%20read
 GET /v1/collections/51a0…
 
 200 OK
-ETag: "2101"
+ETag: "b7c41e…"
 {"id": "51a0…", "name": "To Read", "rev": 2101, "members_rev": 2107, "member_count": 3,
  "created_at": "…", "updated_at": "…",
  "members": [
    {"book_id": "8c1d…", "position": "V", "added_at": "…", "title": "Dune",
     "authors": [{"name": "Frank Herbert"}], "removed": false},
    {"…": "…"}
- ],
- "next_page_token": null}
+ ]}
 ```
 
-`authors` has the same shape as on a book. Member pages are not a snapshot:
-if `members_rev` changes between pages, the caller restarts.
+`authors` has the same shape as on a book. This route is not paginated (an
+exception to §2): it returns every live member, up to the 5000 limit, read in
+one database snapshot, so the list always matches the returned `members_rev`
+and can be edited and sent back with `PUT`.
+
+The `ETag` is opaque and MUST change whenever the response body changes,
+including `members_rev` and a member's `title`, `authors` or `removed` (for
+example, a hash of the body). It is not a revision: `If-Match` on `PATCH`
+takes the collection's `rev` from the body.
 
 **Create.** `id` and `book_ids` are optional.
 
