@@ -1141,3 +1141,27 @@ def test_global_and_book_hub_annotation_lists_are_bounded(
         target.replace("kind=ink", "kind=note") if kind else target + "&kind=note"
     )
     assert web.get(changed_filter).status_code == 400
+
+
+def test_create_agent_token_uses_csrf_and_fixed_scopes(
+    web: Browser, db_engine: Engine
+) -> None:
+    page = web.get("/web/devices")
+    assert 'value="agent"' in page.text
+    assert (
+        web.post(
+            "/web/tokens", {"kind": "agent", "name": "Librarian"}, csrf="wrong"
+        ).status_code
+        == 403
+    )
+    response = web.post(
+        "/web/tokens", {"kind": "agent", "name": "Librarian", "expires_days": "30"}
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    with Session(db_engine) as session:
+        token = session.scalar(select(Token).where(Token.kind == "agent"))
+        assert token.name == "Librarian"
+        assert token.expires_at > datetime.now(UTC)
+        assert token.scopes == ["read", "write"]
+        assert session.get(Device, token.device_id).platform == "agent"

@@ -68,6 +68,19 @@ class Device(Base):
     last_pull_rev: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    library_management_supported: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false")
+    )
+    library_last_reported_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    library_report_generation: Mapped[int] = mapped_column(
+        BigInteger, server_default=text("0")
+    )
+    library_activity_seq: Mapped[int] = mapped_column(
+        BigInteger, server_default=text("0")
+    )
+
     __table_args__ = (
         UniqueConstraint("id", "user_id"),
         CheckConstraint(
@@ -98,7 +111,7 @@ class Token(Base):
         ForeignKeyConstraint(
             ["device_id", "user_id"], ["devices.id", "devices.user_id"]
         ),
-        CheckConstraint("kind IN ('device', 'api')", name="kind"),
+        CheckConstraint("kind IN ('device', 'api', 'agent')", name="kind"),
         CheckConstraint("octet_length(token_hash) = 32", name="hash_length"),
         CheckConstraint("length(prefix) = 8", name="prefix_length"),
         CheckConstraint("scopes <@ ARRAY['read', 'write']::text[]", name="scopes"),

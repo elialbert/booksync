@@ -157,3 +157,36 @@ def test_positions_migration_revision_name():
     revision = scripts.get_revision("0004_positions")
     assert revision.revision == "0004_positions"
     assert revision.down_revision == "0003_library"
+
+
+def test_agent_library_rollback_preserves_credentials(db_engine, library_users):
+    from sqlalchemy.orm import Session
+
+    from booksync.auth.tokens import mint_token
+
+    user = library_users[0]
+    with Session(db_engine) as session:
+        _, token = mint_token(
+            session, user_id=user.user_id, device_id=user.device_id, kind="agent"
+        )
+        session.flush()
+        token_id, digest = token.id, token.token_hash
+        session.commit()
+    config = Config(str(ALEMBIC_INI))
+    config.set_main_option(
+        "sqlalchemy.url",
+        db_engine.url.render_as_string(hide_password=False).replace("%", "%%"),
+    )
+    command.downgrade(config, "0011_ink_annotations")
+    try:
+        with db_engine.connect() as connection:
+            assert "device_library_intents" not in inspect(connection).get_table_names()
+            row = connection.execute(
+                text("SELECT kind, token_hash, revoked_at FROM tokens WHERE id = :id"),
+                {"id": token_id},
+            ).one()
+            assert row.kind == "api"
+            assert row.token_hash == digest
+            assert row.revoked_at is not None
+    finally:
+        command.upgrade(config, "head")

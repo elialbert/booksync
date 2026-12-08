@@ -53,9 +53,11 @@
 </tr>
 {% endfor %}
 </table>
-<h2>Create an API token</h2>
+<h2>Create a token</h2>
 <form method="post" action="/web/tokens">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<label for="token-kind">Kind</label>
+<select id="token-kind" name="kind"><option value="api">API</option><option value="agent">Agent (read and write)</option></select>
 <label for="token-name">Name</label>
 <input type="text" id="token-name" name="name" required>
 <label><input type="checkbox" name="scope_write"> Allow writes (otherwise read-only)</label>

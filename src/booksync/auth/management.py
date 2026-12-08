@@ -1,15 +1,18 @@
 """User-scoped device and credential management; callers commit mutations."""
 
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from booksync.api.schemas.credentials import TokenCreate
 from booksync.auth.tokens import mint_token
 from booksync.errors import ApiError
 from booksync.models import Device, Token
+
+logger = logging.getLogger(__name__)
 
 
 def get_device(session: Session, user_id: UUID, device_id: UUID) -> Device:
@@ -26,28 +29,37 @@ def revoke_device(session: Session, user_id: UUID, device_id: UUID) -> None:
     now = datetime.now(UTC)
     if device.revoked_at is None:
         device.revoked_at = now
-    session.execute(
-        update(Token)
-        .where(
+    for token in session.scalars(
+        select(Token).where(
             Token.user_id == user_id,
             Token.device_id == device_id,
             Token.revoked_at.is_(None),
         )
-        .values(revoked_at=now)
-    )
+    ):
+        revoke_token(session, user_id, token.id, now=now)
 
 
-def revoke_token(session: Session, user_id: UUID, token_id: UUID) -> None:
+def revoke_token(
+    session: Session, user_id: UUID, token_id: UUID, *, now: datetime | None = None
+) -> None:
     token = session.scalar(
         select(Token).where(Token.id == token_id, Token.user_id == user_id)
     )
     if token is None:
         raise ApiError(404, "not_found", "Not found", "Token not found.")
     if token.revoked_at is None:
-        token.revoked_at = datetime.now(UTC)
+        revoked_at = now or datetime.now(UTC)
+        token.revoked_at = revoked_at
+        logger.info(
+            "Token revoked owner=%s token=%s kind=%s at=%s",
+            user_id,
+            token.id,
+            token.kind,
+            revoked_at.isoformat(),
+        )
 
 
-def create_api_token(
+def create_named_token(
     session: Session, user_id: UUID, data: TokenCreate
 ) -> tuple[str, Token]:
     device = Device(user_id=user_id, name=data.name, platform="agent")
@@ -57,10 +69,17 @@ def create_api_token(
         session,
         user_id=user_id,
         device_id=device.id,
-        kind="api",
+        kind=data.kind,
         name=data.name,
         scopes=list(dict.fromkeys(data.scopes)),
         expires_at=data.expires_at,
     )
     session.flush()
+    logger.info(
+        "Token created owner=%s token=%s kind=%s at=%s",
+        user_id,
+        token.id,
+        token.kind,
+        token.created_at.isoformat(),
+    )
     return secret, token

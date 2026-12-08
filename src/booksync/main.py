@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from booksync import jobs
 from booksync.api import router
 from booksync.auth.rate_limit import LoginRateLimiter
+from booksync.auth.request_budgets import budget_middleware
 from booksync.config import Settings
 from booksync.converter import SocketConverter
 from booksync.db import create_db_engine, get_session
@@ -55,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.converter = SocketConverter(settings)
     app.state.login_rate_limiter = LoginRateLimiter()
+    app.middleware("http")(budget_middleware)
     install_error_handlers(app)
     app.include_router(router)
     app.include_router(web_router)

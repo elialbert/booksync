@@ -167,6 +167,9 @@ def _discard_uploads(session: Session, user_id: UUID, tenant_id: UUID) -> list[U
 
 def _join(session: Session, user: User, tenant: Tenant) -> None:
     """Point the user at `tenant`, clear a stale marker and reseed teammates."""
+    from booksync.library.device_library import clear_user_library
+
+    clear_user_library(session, user.id)
     user.tenant_id = tenant.id
     session.execute(
         delete(TeamVisibilityTombstone).where(
@@ -230,6 +233,9 @@ def remove_member(session: Session, tenant: Tenant, user_id: UUID) -> list[UUID]
     if not others:
         raise ValueError("User is the sole member of that tenant.")
     solo = create_solo_tenant(session, user.username)
+    from booksync.library.device_library import clear_user_library
+
+    clear_user_library(session, user.id)
     user.tenant_id = solo.id
     discarded = _discard_uploads(session, user.id, tenant.id)
     hide_member(session, tenant.id, user.id)

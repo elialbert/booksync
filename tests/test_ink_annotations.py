@@ -9,6 +9,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -533,7 +534,7 @@ def test_ink_migration_upgrade_downgrade_refusal(
         with db_engine.connect() as connection:
             assert (
                 MigrationContext.configure(connection).get_current_revision()
-                == "0011_ink_annotations"
+                == ScriptDirectory.from_config(config).get_current_head()
             )
             assert set(INK_FIELDS) <= {
                 c["name"] for c in inspect(connection).get_columns("annotations")

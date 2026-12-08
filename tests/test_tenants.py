@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
@@ -649,12 +649,13 @@ def test_concurrent_removal_after_auth_never_exposes_former_tenant(
         assert client.get("/v1/me", headers=probe.headers).status_code == 200
 
         def intercept(
+            request: Request,
             credentials: Annotated[
                 HTTPAuthorizationCredentials | None, Depends(_bearer)
             ],
             session: Annotated[Session, Depends(get_session)],
         ):
-            principal = current_principal(credentials, session)
+            principal = current_principal(request, credentials, session)
             if principal.user_id == probe.user_id:
                 with Session(db_engine) as other:
                     remove_member(
@@ -916,12 +917,13 @@ def test_upload_initiation_locks_and_refreshes_membership_on_concurrent_move(
         assert client.get("/v1/me", headers=reader.headers).status_code == 200
 
         def intercept(
+            request: Request,
             credentials: Annotated[
                 HTTPAuthorizationCredentials | None, Depends(_bearer)
             ],
             session: Annotated[Session, Depends(get_session)],
         ):
-            principal = current_principal(credentials, session)
+            principal = current_principal(request, credentials, session)
             if principal.user_id == reader.user_id:
                 with Session(db_engine) as other:
                     remove_member(

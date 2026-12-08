@@ -5,11 +5,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.orm import Session
 
+from booksync.auth.request_budgets import AGENT_ROUTES
 from booksync.auth.tokens import auth_error, resolve_token
 from booksync.db import get_session
 from booksync.errors import ApiError
@@ -51,17 +52,46 @@ def tenant_read_snapshot(session: Session, user_id: UUID) -> Iterator[UUID]:
 
 
 def current_principal(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
     session: Annotated[Session, Depends(get_session)],
 ) -> Principal:
     if credentials is None:
         raise auth_error("unauthenticated")
-    return principal_for_secret(session, credentials.credentials)
+    principal = principal_for_secret(
+        session,
+        credentials.credentials,
+        resolved=getattr(request.state, "resolved_auth", None),
+    )
+    # Use the matched URL and parameter names; included routers may retain
+    # local route paths, which would lose administrative prefixes.
+    parameters = {
+        str(value): "{" + key + "}" for key, value in request.path_params.items()
+    }
+    path = "/".join(
+        parameters.get(part, part) for part in request.scope["path"].split("/")
+    )
+    agent = principal.token_kind == "agent"
+    if agent and (request.method, path) not in AGENT_ROUTES:
+        raise ApiError(
+            403, "forbidden", "Forbidden", "Agent credential cannot use this route."
+        )
+    return principal
 
 
-def principal_for_secret(session: Session, secret: str) -> Principal:
+def principal_for_secret(
+    session: Session, secret: str, *, resolved: tuple[User, Device, Token] | None = None
+) -> Principal:
     """Resolve a token secret to a principal, throttling last-used bookkeeping."""
-    user, device, token = resolve_token(session, secret)
+    if resolved is None:
+        user, device, token = resolve_token(session, secret)
+    else:
+        # The budget middleware authenticated this same request before reading
+        # its body. Attach its clean snapshots without a second token lookup;
+        # writes still resolve current membership under the sync lock.
+        user = session.merge(resolved[0], load=False)
+        device = session.merge(resolved[1], load=False)
+        token = session.merge(resolved[2], load=False)
     user_id, device_id = user.id, device.id
     token_kind, scopes = token.kind, list(token.scopes)
     now = datetime.now(UTC)
