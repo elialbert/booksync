@@ -1,7 +1,7 @@
 ---
 id: 0029
 title: Server hardening follow-ups (web redirect, converter, body limit)
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: —
 spec: docs/specs/sync-protocol.md (only if a behaviour change touches it)
 branch: task/0029-server-hardening
