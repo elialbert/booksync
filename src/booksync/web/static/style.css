@@ -29,6 +29,13 @@ blockquote { margin: .2rem 0; padding-left: .8rem; border-left: 3px solid var(--
 mark { background: #ffe38a; color: #000; }
 .annotation-filters { display: flex; flex-wrap: wrap; gap: .8rem; margin: 1rem 0; }
 .annotation-filters [aria-current=page] { font-weight: 700; }
+.library-sorts { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
+.library-sorts a { padding: .35rem .8rem; border: 1px solid var(--line); border-radius: 4px; }
+.library-sorts [aria-current=page] { font-weight: 700; border-color: var(--accent); }
+.library-table { overflow-x: auto; }
+.member-badges { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .25rem; }
+.member-badge { display: inline-block; border: 1px solid var(--accent); border-radius: 1rem; padding: 0 .4rem; font-size: .75rem; color: var(--accent); }
+.member-badge.finished { background: var(--accent); color: var(--bg); }
 .annotation { border: 1px solid var(--line); border-radius: 4px; padding: .8rem; margin: .8rem 0; overflow-wrap: anywhere; }
 .annotation p { margin: .3rem 0 .6rem; }
 .annotation-note { border-left: 4px solid var(--accent); }

@@ -303,9 +303,11 @@ def books_page(
     session: Db,
     q: Annotated[str | None, Query(max_length=1024, pattern=r"^[^\x00]*$")] = None,
     removed: bool = False,
+    sort: str = "added",
     page_token: Annotated[str | None, Query(max_length=8192)] = None,
 ) -> Response:
     q = q.strip() if q else None
+    sort = sort if sort in ("added", "title", "recent") else "added"
     with tenant_read_snapshot(session, ws.principal.user_id) as tenant_id:
         books = list_books(
             session,
@@ -314,7 +316,7 @@ def books_page(
             q=q or None,
             tag=None,
             removed=removed,
-            sort="title",
+            sort=sort,
             limit=50,
             page_token=page_token,
         )
@@ -341,6 +343,7 @@ def books_page(
         books=books,
         q=q or "",
         removed=removed,
+        sort=sort,
         hits=hits,
         reading=reading,
     )

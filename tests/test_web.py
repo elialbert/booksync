@@ -1,6 +1,8 @@
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from html import unescape
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from booksync.auth.users import create_user
 from booksync.main import create_app
-from booksync.models import Device, Token, User
+from booksync.models import Book, Device, Position, Tenant, Token, User
 from booksync.tenants import create_tenant
 from booksync.web import reading
 
@@ -308,6 +310,160 @@ def test_csrf_token_is_per_session(client: TestClient, users: None) -> None:
 
 
 # --- library ----------------------------------------------------------------
+
+
+def library_book_ids(page):
+    return re.findall(r'<td><a href="/web/books/([^"]+)">', page)
+
+
+@pytest.mark.parametrize("sort", [None, "added", "title", "recent", "invalid"])
+def test_library_sort_order_and_active_link(client, web, epub_factory, db_engine, sort):
+    ids = [upload(web, epub_factory, title) for title in ("Beta", "Alpha", "Gamma")]
+    secret = rest_login(client, "eli")["token"]
+    report_position(client, secret, ids[1], 0.2)
+    report_position(client, secret, ids[0], 0.1)
+    with Session(db_engine) as session:
+        for index, book_id in enumerate(ids):
+            session.get(Book, UUID(book_id)).created_at = datetime(
+                2026, 1, index + 1, tzinfo=UTC
+            )
+        session.commit()
+    response = web.get("/web/books", params={"sort": sort} if sort else {})
+    assert response.status_code == 200
+    active = sort if sort in ("added", "title", "recent") else "added"
+    expected = {"added": ids[::-1], "title": [ids[1], ids[0], ids[2]], "recent": ids}
+    assert library_book_ids(response.text) == expected[active]
+    links = re.findall(
+        r'<a href="([^"]+)" aria-current="page">([^<]+)</a>', response.text
+    )
+    assert len(links) == 1
+    assert parse_qs(urlsplit(unescape(links[0][0])).query)["sort"] == [active]
+    assert f'name="sort" value="{active}"' in response.text
+
+
+@pytest.mark.parametrize("sort", ["added", "title", "recent"])
+@pytest.mark.parametrize("removed", [False, True])
+def test_library_sort_pagination_preserves_filters(
+    web, epub_factory, db_engine, sort, removed
+):
+    ids = [upload(web, epub_factory, f"Match & book {index:02}") for index in range(51)]
+    with Session(db_engine) as session:
+        for index, book_id in enumerate(ids):
+            book = session.get(Book, UUID(book_id))
+            book.removed_at = datetime.now(UTC) if removed else None
+            book.created_at = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=index)
+        session.commit()
+    first = web.get(
+        "/web/books",
+        params={"sort": sort, "q": "Match &", "removed": str(removed).lower()},
+    )
+    assert first.status_code == 200
+    assert len(library_book_ids(first.text)) == 50
+    target = unescape(re.search(r'href="([^"]+)">Next page</a>', first.text).group(1))
+    params = parse_qs(urlsplit(target).query)
+    assert params["q"] == ["Match &"]
+    assert params["removed"] == [str(removed).lower()]
+    assert params["sort"] == [sort]
+    second = web.get(target)
+    assert second.status_code == 200
+    assert len(library_book_ids(second.text)) == 1
+    assert set(library_book_ids(first.text) + library_book_ids(second.text)) == set(ids)
+    assert "Next page" not in second.text
+    sort_links = re.findall(
+        r'<a href="([^"]+)"[^>]*>(Date added|Title|Recently read)</a>', first.text
+    )
+    assert len(sort_links) == 3
+    for href, label in sort_links:
+        filters = parse_qs(urlsplit(unescape(href)).query)
+        assert filters["q"] == ["Match &"]
+        assert filters["removed"] == [str(removed).lower()]
+        assert "page_token" not in filters
+        assert web.get(unescape(href)).status_code == 200
+    params["sort"] = ["title" if sort != "title" else "added"]
+    assert web.get("/web/books?" + urlencode(params, doseq=True)).status_code == 400
+
+
+def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engine):
+    ids = [
+        UUID(upload(web, epub_factory, title))
+        for title in ("Started", "Unread", "Progress only")
+    ]
+    now = datetime.now(UTC)
+    with Session(db_engine) as session:
+        users = {user.username: user for user in session.scalars(select(User))}
+        tenant_id = users["eli"].tenant_id
+        user_id = users["eli"].id
+        tenant = session.get(Tenant, tenant_id)
+        for name in ("emma", "unstarted", "disabled", "private", "deleted"):
+            users[name] = create_user(session, name, PASSWORD, tenant)
+        users["disabled"].disabled_at = now
+        users["private"].share_with_team = False
+        session.flush()
+        session.add_all(
+            [
+                Position(
+                    user_id=users["unstarted"].id,
+                    book_id=ids[0],
+                    rev=1,
+                    locator=None,
+                    total_progression=0,
+                ),
+                Position(
+                    user_id=users["sara"].id,
+                    book_id=ids[2],
+                    rev=1,
+                    locator=None,
+                    total_progression=0.979,
+                ),
+            ]
+        )
+        for name, progress in (
+            ("eli", 0),
+            ("sara", 0.98),
+            ("emma", None),
+            ("mallory", 1),
+            ("disabled", 1),
+            ("private", 1),
+            ("deleted", 1),
+        ):
+            # Include an inconsistent cross-tenant row to exercise both tenant checks.
+            session.add(
+                Position(
+                    user_id=users[name].id,
+                    book_id=ids[0],
+                    rev=1,
+                    locator={"href": "chapter.xhtml"},
+                    total_progression=progress,
+                    deleted_at=now if name == "deleted" else None,
+                )
+            )
+        session.commit()
+        statements = []
+
+        def record(connection, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db_engine, "before_cursor_execute", record)
+        try:
+            data = reading.library_reading_data(session, tenant_id, user_id, ids)
+        finally:
+            event.remove(db_engine, "before_cursor_execute", record)
+        assert (
+            len(statements) == 3
+        )  # Counts, member roster, positions for every page book.
+        assert [
+            (b["name"], b["label"], b["finished"]) for b in data[str(ids[0])]["members"]
+        ] == [("eli", "El", False), ("emma", "Em", False), ("sara", "S", True)]
+        assert data[str(ids[1])]["members"] == []
+        assert data[str(ids[2])]["members"] == [
+            {"name": "sara", "label": "S", "finished": False}
+        ]
+    page = web.get("/web/books").text
+    for name in ("eli", "emma", "sara"):
+        assert f'title="{name}' in page and f'aria-label="{name}' in page
+    assert 'class="member-badge finished"' in page and "S ✓" in page
+    for name in ("mallory", "unstarted", "disabled", "private", "deleted"):
+        assert f'title="{name}' not in page
 
 
 def test_library_upload_list_search_download_and_escaping(
