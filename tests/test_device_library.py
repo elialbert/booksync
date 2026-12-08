@@ -1189,3 +1189,76 @@ def test_concurrent_budgets_are_shared_and_atomic(db_engine, library_users):
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert sum(pool.map(reserve, range(40))) == 30
+
+
+def test_report_racing_device_revocation_has_no_deadlock(
+    client, db_engine, library_users, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic
+
+    from sqlalchemy import text
+
+    from booksync.auth.dependencies import recheck_write_auth
+    from booksync.auth.management import revoke_device
+
+    user = library_users[0]
+    assert client.get("/v1/me", headers=user.headers).status_code == 200
+    payload = {**context(db_engine, user), "items": []}
+    checked_auth, revoker_ready, continue_report = Event(), Event(), Event()
+    connections = {}
+
+    def pause_report(session, principal):
+        recheck_write_auth(session, principal)
+        connections["writer"] = session.scalar(text("SELECT pg_backend_pid()"))
+        checked_auth.set()
+        assert continue_report.wait(5)
+
+    def revoke():
+        with Session(db_engine) as session:
+            session.execute(text("SET LOCAL statement_timeout = '5s'"))
+            connections["revoker"] = session.scalar(text("SELECT pg_backend_pid()"))
+            revoker_ready.set()
+            revoke_device(session, user.user_id, user.device_id)
+            session.commit()
+
+    monkeypatch.setattr("booksync.auth.dependencies.recheck_write_auth", pause_report)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        report = pool.submit(
+            client.post, endpoint(user, "/report"), headers=user.headers, json=payload
+        )
+        try:
+            assert checked_auth.wait(5)
+            revocation = pool.submit(revoke)
+            assert revoker_ready.wait(5)
+            # Wait until the real revoker contends with the accepted report.
+            # With the old order it holds the device and waits for the token;
+            # with the fix it waits for the token before touching the device.
+            with Session(db_engine) as observer:
+                deadline = monotonic() + 5
+                while True:
+                    blockers = observer.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"),
+                        {"pid": connections["revoker"]},
+                    )
+                    if connections["writer"] in blockers:
+                        break
+                    assert monotonic() < deadline, "Revoker did not wait for report"
+                    Event().wait(0.01)
+        finally:
+            continue_report.set()
+        response = report.result(timeout=5)
+        revocation.result(timeout=5)
+    assert response.status_code == 200, response.text
+    with Session(db_engine) as session:
+        assert session.get(Token, user.token_id).revoked_at is not None
+        device = session.get(Device, user.device_id)
+        assert device.revoked_at is not None
+        assert device.library_last_reported_at is not None
+    assert (
+        client.post(
+            endpoint(user, "/report"), headers=user.headers, json=payload
+        ).status_code
+        == 401
+    )

@@ -146,3 +146,46 @@ def require_device_token(
     if principal.token_kind != "device":
         raise ApiError(403, "forbidden", "Forbidden", "A device token is required.")
     return principal
+
+
+def recheck_write_auth(session: Session, principal: Principal) -> None:
+    """Revalidate after sync_state locks; share-lock the token until commit.
+
+    Read columns from SQL rather than the identity map or middleware snapshot.
+    A revoker that commits before this check must prevent the pending write.
+    Only the token is locked here. Device revocation must lock its tokens
+    before updating the device, matching auth bookkeeping and report writers.
+    """
+    row = session.execute(
+        select(
+            Token.revoked_at,
+            Token.expires_at,
+            Device.revoked_at,
+            User.disabled_at,
+            Token.kind,
+            Token.scopes,
+        )
+        .join(
+            Device, (Device.id == Token.device_id) & (Device.user_id == Token.user_id)
+        )
+        .join(User, User.id == Token.user_id)
+        .where(
+            Token.id == principal.token.id,
+            Token.user_id == principal.user_id,
+            Token.device_id == principal.device_id,
+        )
+        .with_for_update(read=True, of=Token)
+    ).one_or_none()
+    if row is None:
+        raise auth_error("invalid_token")
+    revoked, expires, device_revoked, disabled, kind, scopes = row
+    if disabled is not None:
+        raise auth_error("user_disabled")
+    if revoked is not None or device_revoked is not None:
+        raise auth_error("token_revoked")
+    if expires is not None and expires <= datetime.now(UTC):
+        raise auth_error("token_expired")
+    if kind not in {"device", "api", "agent"}:
+        raise ApiError(403, "forbidden", "Forbidden", "Credential kind is not allowed.")
+    if "write" not in scopes:
+        raise ApiError(403, "insufficient_scope", "Forbidden", "Write scope required.")

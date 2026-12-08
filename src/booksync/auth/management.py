@@ -26,16 +26,25 @@ def get_device(session: Session, user_id: UUID, device_id: UUID) -> Device:
 
 def revoke_device(session: Session, user_id: UUID, device_id: UUID) -> None:
     device = get_device(session, user_id, device_id)
+    # Auth bookkeeping and report writers take a token lock before updating
+    # their device. Acquire every affected token first, in a stable order, so
+    # revocation cannot hold the device while waiting for a writer's token.
+    tokens = list(
+        session.scalars(
+            select(Token)
+            .where(
+                Token.user_id == user_id,
+                Token.device_id == device_id,
+                Token.revoked_at.is_(None),
+            )
+            .order_by(Token.id)
+            .with_for_update()
+        )
+    )
     now = datetime.now(UTC)
     if device.revoked_at is None:
         device.revoked_at = now
-    for token in session.scalars(
-        select(Token).where(
-            Token.user_id == user_id,
-            Token.device_id == device_id,
-            Token.revoked_at.is_(None),
-        )
-    ):
+    for token in tokens:
         revoke_token(session, user_id, token.id, now=now)
 
 

@@ -111,4 +111,5 @@ async def push_endpoint(request: Request, principal: Write, session: Db) -> dict
         device_id,
         payload.epoch,
         payload.ops,
+        principal=principal,
     )

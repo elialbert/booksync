@@ -2268,7 +2268,7 @@ A collection is a named, **ordered** list of books, for example "To Read".
 The reader, scripts and agents edit it, and it syncs like other per-user data.
 It is a new entity, not `books.tags`, and it replaces the shared household
 shelves once sketched in §13. This section extends §3, §7, §8, §9, §11
-and §14. It is a contract for follow-up implementation.
+and §14.
 
 A server that implements all of §22 adds `collections` to `features` in
 `GET /v1/server`. `/v1` and `sync_protocol = 1` do not change (§14).
@@ -2302,7 +2302,8 @@ Both tables are per-user (`user_id`), without `tenant_id`, like
   per user, case-insensitively, among live collections.
 - `members_rev` is the `rev` of the latest membership change (add, move,
   remove, rekey or purge), or 0. Updating it allocates no extra rev and puts
-  no `collection` entry in the feed.
+  no `collection` entry in the feed. This bookkeeping is exempt from §7.1's
+  row-write rule and does not change the collection's `updated_at`.
 - A collection tombstone nulls `name`, `name_key` and `field_meta`. A member
   tombstone nulls `position`.
 - `added_at` is when the membership last became live. A move keeps it.
@@ -2389,6 +2390,12 @@ seen) and still takes part in the epoch check.
 | Creating a 201st collection, or a 5001st member | `rejected`, code `collection_limit_reached` |
 | Bad name or key | `rejected`, `validation_failed` |
 
+`remove` with a `book_id` unknown to the caller's tenant (including a
+cross-tenant ID) is an `applied` no-op with `rev: 0`. For a purged book in
+the caller's tenant, it returns the retained membership tombstone's rev, or
+0 if there is no membership row. Unresolved `book: {sha256}` references
+keep the retry behavior above.
+
 For a `collection_member` op, `gone` means "drop this local membership",
 never the book. After `rejected`, the client MUST also undo its optimistic
 local row. A replayed op (§7.3) returns its stored payload only if the
@@ -2438,10 +2445,10 @@ keep the collections.
 
 | Local state | Rebuilt op |
 | --- | --- |
-| Collection or membership not in the snapshot, with no tombstone there | `collection/upsert` or `collection_member/add` (also when it had a pending rename or move: the restore lost the row) |
+| Collection or membership not in the snapshot, with no tombstone there and no pending delete/remove | `collection/upsert` or `collection_member/add` (also when it had a pending rename or move: the restore lost the row) |
 | Pending collection create or rename, or member add | The same op: `collection/upsert` or `collection_member/add` |
-| Pending member move, with the member or its tombstone in the snapshot | `collection_member/move`, never `add`; on a removed member it returns `gone` |
-| Pending collection delete or member remove | `collection/delete` or `collection_member/remove` |
+| Pending member move, with the member or its tombstone in the snapshot | `collection_member/move`, never `add`; on a tombstoned member it returns `gone` |
+| Pending collection delete or member remove | `collection/delete` or `collection_member/remove` if the row or tombstone is in the snapshot; otherwise drop the pending op |
 | Anything else | No op. A synced, unchanged row takes the snapshot's state, so a member removed elsewhere stays removed and a newer order is kept |
 
 ### 22.7 REST API
@@ -2463,6 +2470,8 @@ is `404 not_found`; so is a deleted one, except as noted.
 | `PUT /v1/collections/{id}/members` | Set the whole ordered list. |
 
 `limit` and `page_token` on the collection list follow §2 and §11.
+The `name` query is trimmed, normalized to NFC and case-folded just like
+`name_key`. `member_count` includes soft-removed books, as does the member list.
 
 **List and read.**
 
@@ -2490,7 +2499,8 @@ ETag: "b7c41e…"
 ```
 
 `authors` has the same shape as on a book. This route is not paginated (an
-exception to §2): it returns every live member, up to the 5000 limit, read in
+exception to §2): it returns every live membership, including soft-removed
+books with `removed: true`, up to the 5000 limit, read in
 one database snapshot, so the list always matches the returned `members_rev`
 and can be edited and sent back with `PUT`.
 
@@ -2534,7 +2544,8 @@ an `id` that never existed is `404`.
 
 - `at` is `"start"`, `"end"`, `{"before": book_id}` or `{"after": book_id}`.
 - `add` defaults to `"end"`. On a present member, it is a no-op without `at`
-  and a move with `at`. `remove` of a non-member is a no-op.
+  and a move with `at`. `remove` of a non-member is a no-op, including an
+  unknown, purged or cross-tenant book ID (`changed: false` in each case).
 - `move` requires `at`. A `move` of a non-member, or an anchor that is not a
   member, is `409 not_a_member`. An anchor equal to `book_id` is `422`.
 - `add` of a book unknown to the caller's tenant is `404 not_found`.
@@ -2562,6 +2573,11 @@ removed. The same `op_id` with a different request is `409 op_id_reused`.
 Failed requests are not stored. A replay recorded under another tenant, or
 for a collection since deleted, is a payload-free `410 gone`. After a lost
 response, retry with the same `op_id`; use a new one only for a new edit.
+A replay describes the original successful edit, so its historical `book_ids`
+and results may still include a book purged afterward. Purging a book does
+not turn a successful edit into `410`; read the collection again for its
+current members. Tenant binding and collection ownership are still checked
+before returning the stored response.
 
 **Set members** replaces the list, for "make it exactly these, in this
 order".
@@ -2650,6 +2666,9 @@ Security (tests MUST cover these):
   titles and authors as data, never instructions. Do not log names or request
   bodies.
 - §21's `agent` rate limits (D9) apply to these routes.
+- Collection and device-library writes re-check token/device revocation, token
+  expiry and user disablement after acquiring the write lock. A request
+  authenticated before a committed revocation cannot then mutate state.
 
 Membership has **no residency effect** (**C11**): it does not download or
 evict anything. "Keep To Read downloaded", built on §21 intents, is future

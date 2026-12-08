@@ -10,11 +10,14 @@ from booksync.models import (
     Book,
     BookFile,
     BookState,
+    Collection,
+    CollectionMember,
     Device,
     Position,
     SyncState,
     User,
 )
+from booksync.sync.collections import collection_entity, member_entity
 from booksync.sync.cursors import decode_cursor, encode_cursor, validate_cursor
 from booksync.sync.entities import annotation_entity, book_state_entity
 from booksync.sync.positions import serialize_position
@@ -26,10 +29,22 @@ def feed_branches(user_id: UUID, tenant_id: UUID) -> list:
     Per-user rows are scoped by `user_id` alone (§7.2) so payload-free
     tombstones on a former team's books still reach their owner.
     """
+    # Member rows use book_id in the union; globally unique revisions identify
+    # their composite keys when serializing the page.
     return [
-        select(literal("book").label("type"), Book.id.label("id"), Book.rev).where(
-            Book.tenant_id == tenant_id
+        select(
+            literal("book").label("type"),
+            Book.id.label("id"),
+            Book.rev,
+        ).where(Book.tenant_id == tenant_id),
+        select(literal("collection"), Collection.id, Collection.rev).where(
+            Collection.user_id == user_id
         ),
+        select(
+            literal("collection_member"),
+            CollectionMember.book_id,
+            CollectionMember.rev,
+        ).where(CollectionMember.user_id == user_id),
         select(literal("position"), Position.book_id, Position.rev).where(
             Position.user_id == user_id
         ),
@@ -113,6 +128,26 @@ def pull_changes(
             ):
                 serialized = serialize(entity)
                 private_entities[(kind, serialized["id"])] = serialized
+        collection_entities = {}
+        member_revs = [
+            row.rev for row in rows[:limit] if row.type == "collection_member"
+        ]
+        if member_revs:
+            for member in session.scalars(
+                select(CollectionMember).where(
+                    CollectionMember.user_id == user_id,
+                    CollectionMember.rev.in_(member_revs),
+                )
+            ):
+                collection_entities[member.rev] = member_entity(member)
+        collection_ids = [row.id for row in rows[:limit] if row.type == "collection"]
+        if collection_ids:
+            for collection in session.scalars(
+                select(Collection).where(
+                    Collection.user_id == user_id, Collection.id.in_(collection_ids)
+                )
+            ):
+                collection_entities[collection.rev] = collection_entity(collection)
         for row in rows[:limit]:
             if row.type == "book":
                 book = books[row.id]
@@ -125,6 +160,8 @@ def pull_changes(
                         "data": {} if book.purged_at else serialize_book(book),
                     }
                 )
+            elif row.type in {"collection", "collection_member"}:
+                changes.append(collection_entities[row.rev])
             elif row.type == "position":
                 changes.append(positions[row.id])
             else:

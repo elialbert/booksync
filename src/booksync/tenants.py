@@ -240,6 +240,9 @@ def remove_member(session: Session, tenant: Tenant, user_id: UUID) -> list[UUID]
     discarded = _discard_uploads(session, user.id, tenant.id)
     hide_member(session, tenant.id, user.id)
     old_books = select(Book.id).where(Book.tenant_id == tenant.id)
+    from booksync.sync.collections import tombstone_members
+
+    tombstone_members(session, user_id=user.id, book_ids=old_books)
     now = datetime.now(UTC)
     for model, payload in TOMBSTONE_PAYLOADS:
         for row in session.scalars(

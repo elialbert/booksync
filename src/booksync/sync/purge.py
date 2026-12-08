@@ -27,6 +27,9 @@ def purge_book(
     book = get_book(session, tenant_id, book_id)
     if base_revision(if_match, book.rev) != book.rev:
         raise precondition_failed(rest_book(book))
+    from booksync.sync.collections import tombstone_members
+
+    tombstone_members(session, book_ids=[book_id])
     now = datetime.now(UTC)
     # Keep only identity and revision bookkeeping on tombstones.
     write_fields(

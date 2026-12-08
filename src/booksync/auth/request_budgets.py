@@ -20,6 +20,13 @@ from booksync.models import Device, RequestBudget, Token, User
 AGENT_ROUTES = {
     ("POST", "/v1/auth/logout"),
     ("GET", "/v1/me"),
+    *((method, "/v1/collections") for method in ("GET", "POST")),
+    *(
+        (method, "/v1/collections/{collection_id}")
+        for method in ("GET", "PATCH", "DELETE")
+    ),
+    ("POST", "/v1/collections/{collection_id}/members/ops"),
+    ("PUT", "/v1/collections/{collection_id}/members"),
     ("PATCH", "/v1/me"),
     ("GET", "/v1/devices"),
     ("GET", "/v1/search"),

@@ -239,6 +239,8 @@ def test_prune_highest_child_revision_retention_and_gc(
     with Session(db_engine) as session:
         result = prune(session, settings)
         assert result == {
+            "collection_members": 0,
+            "collections": 0,
             "annotations": 1,
             "book_states": 1,
             "positions": 1,

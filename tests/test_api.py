@@ -34,6 +34,7 @@ def test_server(client: TestClient) -> None:
             "search",
             "agent_tokens",
             "device_library_management",
+            "collections",
         ],
     }
 
