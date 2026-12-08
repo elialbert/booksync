@@ -19,7 +19,7 @@
 <th scope="col"{% if key and sort == key %} aria-sort="{{ 'ascending' if direction == 'asc' else 'descending' }}"{% endif %}>
 {% if key %}
 {% set next_direction = ('desc' if direction == 'asc' else 'asc') if sort == key else sort_directions[key] %}
-<a class="library-sort" href="/web/books?{{ {'q': q, 'removed': 'true' if removed else 'false', 'sort': key, 'direction': next_direction} | urlencode }}"{% if key == 'recent' %} title="Sort by your last-read time"{% endif %}>{{ label }} <span class="sort-arrow{% if sort != key %} inactive{% endif %}" aria-hidden="true">{{ ('▲' if direction == 'asc' else '▼') if sort == key else '↕' }}</span><span class="visually-hidden">: sort {{ 'ascending' if next_direction == 'asc' else 'descending' }}</span></a>
+<a class="library-sort" href="/web/books?{{ {'q': q, 'removed': 'true' if removed else 'false', 'sort': key, 'direction': next_direction} | urlencode }}"{% if key == 'recent' %} title="Sort by your last-read time"{% endif %}>{{ label }} <span class="sort-arrow{% if sort != key %} inactive{% endif %}" aria-hidden="true">{{ ('▲' if direction == 'asc' else '▼') if sort == key else '↕' }}</span></a>
 {% else %}{{ label }}{% endif %}
 </th>
 {% endfor %}

@@ -7,6 +7,7 @@ header nav { display: flex; flex-wrap: wrap; gap: 1rem; flex: 1; }
 header form { margin: 0; display: inline; }
 .brand { display: inline-flex; align-items: center; gap: .5rem; }
 main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+main:has(.library-table) { max-width: 90rem; }
 a { color: var(--accent); }
 h1 { font-size: 1.4rem; margin: .5rem 0 1rem; }
 h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
