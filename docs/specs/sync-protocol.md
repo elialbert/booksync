@@ -1339,15 +1339,15 @@ The problem-type URI keeps the legacy `booksync` identifier for compatibility.
 | --- | --- | --- |
 | 400 | `bad_request` | Malformed JSON, bad header, malformed cursor, or wrong-feed cursor prefix (`ti:`/`ts:` on `/v1/sync/changes` or `i:`/`s:` on `/v1/team/changes`) |
 | 401 | `unauthenticated`, `invalid_token`, `token_revoked`, `token_expired`, `invalid_credentials`, `user_disabled` | |
-| 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token (`PATCH /v1/me` requires `write` scope only, not a device token) |
+| 403 | `insufficient_scope`, `forbidden` | `forbidden` also for credential management or purge with a non-device token (`PATCH /v1/me` requires `write` scope only, not a device token); all `/v1/tokens` methods deny `agent`, API tokens cannot write intents, and reports require a self-bound native/other device token (§21). Agent self-logout is allowed. |
 | 404 | `not_found`, `no_cover` | Also for cross-tenant resources (books, files, covers, search `book_id`, `/team/positions`, `/team/annotations`, `/text`, `/toc`) and other users' per-user resources (devices, tokens, uploads — including sessions from a prior tenant — and annotations, including teammate-only annotation IDs on `/v1/annotations/{id}` — and other users' or deleted collections, except as §22.7 notes); never `403`, so IDs never leak across tenants or users. Books within the caller's own tenant are shared among teammates. `no_cover` is returned only when the book exists in the caller's tenant without a cover. |
-| 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken` | |
+| 409 | `precondition_failed`, `upload_offset_mismatch`, `username_taken`, `device_library_unsupported` | Library pagination changes use `precondition_failed` with `reason: "library_changed"`; unsupported target devices use `device_library_unsupported` (§21). |
 | 409 | `collection_name_taken`, `collection_limit_reached`, `not_a_member`, `op_id_reused` | Collection routes only (§22.7, §22.9) |
 | 410 | `cursor_expired` (`reason`: `pruned`, `epoch_changed`, `tenant_changed`, `tenant_and_epoch_changed` per §7.2, or `team_changed` per §7.4), `gone` | |
 | 413 | `payload_too_large` | |
 | 415 | `unsupported_media_type` | |
 | 416 | `range_not_satisfiable` | |
-| 422 | `validation_failed`, `unknown_field`, `invalid_locator`, `invalid_epub`, `checksum_mismatch` | |
+| 422 | `validation_failed`, `unknown_field`, `invalid_locator`, `invalid_epub`, `checksum_mismatch`, `op_id_reused` | Intent/report item errors are carried inside `200` (§21). |
 | 426 | `client_too_old` | |
 | 429 | `rate_limited` | With `Retry-After` |
 | 500/503 | `internal`, `unavailable` | Clients back off exponentially (1 s → 5 min, jitter) |
@@ -1714,7 +1714,8 @@ the existing 30-day window (§21.4), separately from activity.
 **Newest accepted intent wins (D1, owner-may-flip).** Newness is server
 acceptance/revision order, never `client_time`. Both agent and user intents
 use the same endpoint. The server derives `actor`: `device` token → `user`;
-`agent` or legacy `api` token → `agent`. Clients cannot supply provenance.
+`agent` token → `agent`. Legacy `api` tokens cannot write
+intents. Clients cannot supply provenance.
 
 A manual download records `pinned`; a manual "remove download" records
 `evicted`, even if it reverses an agent's choice. An explicit "stop managing"
@@ -1811,12 +1812,13 @@ owner's** supported devices. Position writes use existing sync push semantics;
 there is no new position REST writer. "Everything" means these account data
 permissions, preserving teammate read-only rules and the existing purge gate.
 
-An agent MUST NEVER create, list, edit or revoke tokens (including its own),
+An agent MUST NEVER create, list, edit or revoke tokens through `/v1/tokens`,
 rename/revoke devices, authenticate as another user, manage accounts,
 membership or server administration, purge books, modify teammates' private
-data, or report a phone's holdings. All `/v1/tokens` methods and
-`POST /v1/auth/logout` return `403 forbidden` to `agent` tokens; owner
-revocation is the lifecycle path. Other credential management and purge keep
+data, or report a phone's holdings. All `/v1/tokens` methods return
+`403 forbidden` to `agent` tokens. `POST /v1/auth/logout` may revoke only
+the calling agent token, like other token kinds. Other credential management and
+purge keep
 their existing device-kind gate. An agent token is not accepted as a `/web/`
 session. Future routes must explicitly allow the kind; possession of `write`
 alone must not grant future administrative or credential permissions.
@@ -1824,8 +1826,9 @@ alone must not grant future administrative or credential permissions.
 ### 21.4 Device discovery, library reads and bulk intents
 
 **Authorization compatibility (D3, owner-may-flip):** owner `device` tokens
-and `agent` tokens can use these data routes; existing `api` tokens can too,
-with `read` for reads and `write` for intents. Every target device must belong
+and `agent` tokens can read with `read` and write intents with `write`.
+Existing `api` tokens have read-only access with `read`, even if they have
+`write`; intent writes return `403 forbidden`. Every target device must belong
 to `caller.user_id`, including in a shared tenant. Another user's device is
 `404 not_found`. A known revoked device remains readable but mutation is
 `410 gone`. No agent/token can claim another device's identity by supplying
@@ -1885,9 +1888,17 @@ For example, a cleared intent is returned as:
  "next_page_token": null}
 ```
 
-This is a **full desired-state snapshot on every foreground**, not a delta
-cursor or command queue. On an empty library it returns `items: []` and
-`next_page_token: null`. Device and agent readers may both inspect it.
+A foreground starts with a **full desired-state snapshot**. For cheap refreshes,
+`GET …/library/desired?since_rev=N` returns only stored intents with `rev > N`,
+including clears, using the same envelope and pagination. `since_rev` is a
+non-negative signed 64-bit integer; above-head values require `410
+cursor_expired` with `epoch_changed`. Bind `since_rev` into continuation tokens
+and keep it unchanged through a traversal. Merge a completed delta into the
+local snapshot; missing delta rows do not clear existing intents. Use the
+completed response's `head_rev` for the next refresh. This is not a command
+queue or a substitute for ordinary tenant/purge sync. On an empty result it
+returns `items: []` and `next_page_token: null`. All authorized readers may
+inspect it.
 
 **Pagination (D4, owner-may-flip):** both reads default to 100, max 500.
 Each page runs in a read-only repeatable-read snapshot. Opaque page tokens
@@ -2048,7 +2059,11 @@ The response has one result per item; `gone` and `rejected` follow §21.4.
 Idempotency, limits, strict fields and epoch/tenant guards are the same.
 Report writes never alter desired state or reading data. Server
 `reported_at` and device `library_last_reported_at` describe receipt time;
-each changed report advances report generation and appends activity.
+a report is changed only when `(present, file_sha256, outcome, reason,
+desired_rev)` differs from the stored row. Changed reports advance the target
+device's report generation and append activity. An unchanged new observation
+updates only `observation_seq` and `reported_at` on the report, with no activity
+or generation bump.
 An empty capability report may refresh device reporting time but emits no
 book activity. Duplicates do not refresh per-book timestamps or activity.
 
@@ -2089,9 +2104,9 @@ Do not run an unbounded foreground retry loop.
 3. Pull all desired pages and store the full snapshot atomically. Rebuild
    current inventory; report baseline observations and previously known
    absences. No intent means retain the user's existing local choice.
-4. Before committing each file installation or eviction, refresh the desired
-   snapshot and re-check the local pending-user-intent flag and desired
-   state/revision. Serialize file changes with manual actions.
+4. Refresh desired state once per batch of file operations using `since_rev`,
+   merge the completed delta, and re-check the local pending-user-intent flag
+   and desired state/revision. Serialize file changes with manual actions.
    A newer local action cancels the older operation. If an intent changes
    while a transfer is in flight, re-check before installing/removing the
    file, discard unnecessary temporary bytes, and reconcile the newer intent
@@ -2159,7 +2174,7 @@ only their own current-tenant device history. Example:
 
 On a report event `actor` identifies the reporting credential, not who caused
 the desired action; resolve the attempted intent through its revision/event.
-Log only effective intent changes and accepted new observations. Token
+Log only effective intent changes and changed reports (§21.5). Token
 creation/revocation audit is separate: record owner, token ID/kind and server
 time without secrets. Replaying a request emits no second event.
 
@@ -2216,6 +2231,8 @@ Do not log request/response bodies containing credentials or private reading
 data; audit IDs, state transitions and fixed reason codes only. No endpoint
 in this extension invokes remote commands, arbitrary URLs or filesystem
 paths. There is no account impersonation or server-administration capability.
+Allowing an agent to toggle `share_with_team` is a deliberate **owner-may-flip**
+choice: it can expose the owner's annotations and positions to eligible teammates.
 
 ### 21.9 Later agent wrapper and default index
 
@@ -2237,8 +2254,8 @@ them without revisiting the three settled product decisions:
 | --- | --- |
 | D1 | Newest server-accepted intent wins; optional exact `base_rev`, manual download/remove become pin/evict, offline manual actions win when received; no automatic rebase of conflicts; require a fresh manual action after same-tenant epoch recovery (§21.2, §21.6). |
 | D2 | Fixed `read write` agent scope, name 1–255 chars, optional expiry default null; token creation through existing owner API/web flow (§21.3). |
-| D3 | Legacy `api` tokens retain scope-based device-library access; only self-bound native/other device tokens may report, and capability is enabled by first valid self-report (§21.4–§21.5). |
-| D4 | Full desired snapshots on foreground, 100/max 500 page size, global-head/report-generation checks restart changed multi-page reads (§21.4). |
+| D3 | Legacy `api` tokens have read-only device-library access; only self-bound native/other device tokens may report, and capability is enabled by first valid self-report (§21.4–§21.5). |
+| D4 | Full desired snapshots on foreground and `since_rev` batch refreshes, 100/max 500 page size, global-head/report-generation checks restart changed multi-page reads (§21.4). |
 | D5 | 100 items/256 KiB per intent/report batch; 1-item minimum for intents, empty reports allowed for capability; duplicate book IDs reject the batch (§21.4). |
 | D6 | Keep intents/latest reports through offline/soft removal, clear on purge/tenant move; retain activity for 30 days/max 1000 per device and idempotency results for 30 days (§21.1). |
 | D7 | Fixed failed/skipped reason vocabulary and `observed` for no-op reconciliation; local-only unmapped imports are not remotely enumerated (§21.5). |

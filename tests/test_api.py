@@ -29,7 +29,12 @@ def test_server(client: TestClient) -> None:
             "pull_max_limit": 1000,
             "upload_chunk_size": 8388608,
         },
-        "features": ["resumable_uploads", "search"],
+        "features": [
+            "resumable_uploads",
+            "search",
+            "agent_tokens",
+            "device_library_management",
+        ],
     }
 
 

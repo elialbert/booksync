@@ -37,6 +37,9 @@ def prune(
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(days=settings.tombstone_retention_days)
     lock_sync_state(session)
+    from booksync.library.device_library import prune_activity
+
+    prune_activity(session, now=now)
     highest = 0
     counts = {}
     for model, column in (

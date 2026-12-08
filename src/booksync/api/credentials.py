@@ -15,7 +15,7 @@ from booksync.api.schemas.credentials import (
 )
 from booksync.auth.dependencies import Principal, require_device_token, require_scope
 from booksync.auth.management import (
-    create_api_token,
+    create_named_token,
     get_device,
     revoke_device,
     revoke_token,
@@ -34,6 +34,10 @@ def device_details(device: Device, principal: Principal) -> DeviceDetails:
     return DeviceDetails(
         **DeviceInfo.model_validate(device).model_dump(),
         current=device.id == principal.device.id,
+        library_management={
+            "supported": device.library_management_supported,
+            "last_reported_at": device.library_last_reported_at,
+        },
     )
 
 
@@ -74,8 +78,9 @@ def add_token(
             "Forbidden",
             "Requested scopes exceed the caller's.",
         )
-    secret, token = create_api_token(session, principal.user.id, data)
+    secret, token = create_named_token(session, principal.user.id, data)
     result = TokenCreated(
+        kind=token.kind,
         id=token.id,
         token=secret,
         prefix=token.prefix,
@@ -90,6 +95,10 @@ def add_token(
 
 @router.get("/tokens")
 def list_tokens(principal: Read, session: Db) -> list[TokenDetails]:
+    if principal.token_kind == "agent":
+        raise ApiError(
+            403, "forbidden", "Forbidden", "Agent tokens cannot list credentials."
+        )
     tokens = session.scalars(
         select(Token)
         .where(Token.user_id == principal.user.id)

@@ -9,6 +9,11 @@ from sqlalchemy.orm import Session
 from booksync.library.books import get_book
 from booksync.library.serialize import rest_book
 from booksync.models import Annotation, BookFile, BookState, DevicePosition, Position
+from booksync.models.device_library import (
+    DeviceLibraryActivity,
+    DeviceLibraryIntent,
+    DeviceLibraryReport,
+)
 from booksync.sync.entities import ANNOTATION_FIELDS
 from booksync.sync.rest import base_revision, precondition_failed
 from booksync.sync.revisions import locked_tenant_id
@@ -61,6 +66,8 @@ def purge_book(
             if model in (Annotation, BookState):
                 values["field_meta"] = {}
             write_fields(session, row, values)
+    for model in (DeviceLibraryIntent, DeviceLibraryReport, DeviceLibraryActivity):
+        session.execute(delete(model).where(model.book_id == book_id))
     session.execute(delete(DevicePosition).where(DevicePosition.book_id == book_id))
     session.execute(delete(BookFile).where(BookFile.book_id == book_id))
     session.commit()

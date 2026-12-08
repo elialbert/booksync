@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Request, Response
@@ -18,6 +17,7 @@ from booksync.auth.dependencies import (
     tenant_read_snapshot,
 )
 from booksync.auth.login import login
+from booksync.auth.management import revoke_token
 from booksync.auth.rate_limit import client_ip
 from booksync.db import get_session
 from booksync.errors import ApiError
@@ -46,7 +46,7 @@ def logout_endpoint(
     principal: Annotated[Principal, Depends(current_principal)],
     session: Annotated[Session, Depends(get_session)],
 ) -> None:
-    principal.token.revoked_at = datetime.now(UTC)
+    revoke_token(session, principal.user_id, principal.token.id)
     session.commit()
 
 

@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from booksync.api.schemas.credentials import TokenCreate
-from booksync.auth.management import create_api_token
+from booksync.auth.management import create_named_token
 from booksync.auth.passwords import hash_password
 from booksync.auth.users import create_user, find_user
 from booksync.config import Settings
@@ -91,6 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     token_add = token_actions.add_parser("add")
     token_add.add_argument("user")
     token_add.add_argument("name")
+    token_add.add_argument("--kind", choices=("api", "agent"), default="api")
     token_add.add_argument("--scope", choices=("read", "write"), action="append")
     token_add.add_argument("--expires-days", type=int)
     books = commands.add_parser("books")
@@ -183,12 +184,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     data = TokenCreate(
                         name=args.name,
-                        scopes=args.scope if args.scope is not None else ["read"],
+                        kind=args.kind,
+                        scopes=args.scope
+                        if args.scope is not None
+                        else (["read", "write"] if args.kind == "agent" else ["read"]),
                         expires_at=expires_at,
                     )
                 except (ValidationError, OverflowError) as error:
                     raise ValueError("Invalid token name or expiry.") from error
-                secret, _ = create_api_token(session, existing.id, data)
+                secret, _ = create_named_token(session, existing.id, data)
             elif args.action == "add":
                 if existing is not None:
                     raise ValueError("Username already exists.")

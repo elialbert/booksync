@@ -5,7 +5,7 @@ from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from itertools import groupby
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -24,7 +24,7 @@ from booksync.api.schemas.credentials import DeviceRename, TokenCreate
 from booksync.auth.dependencies import tenant_read_snapshot
 from booksync.auth.login import login
 from booksync.auth.management import (
-    create_api_token,
+    create_named_token,
     get_device,
     revoke_device,
     revoke_token,
@@ -746,6 +746,7 @@ def token_create(
     session: Db,
     name: Annotated[str, Form()] = "",
     scope_write: Annotated[bool, Form()] = False,
+    kind: Annotated[Literal["api", "agent"], Form()] = "api",
     expires_days: Annotated[str, Form()] = "",
     csrf: Csrf = None,
 ) -> Response:
@@ -756,7 +757,8 @@ def token_create(
             raise ValueError
         data = TokenCreate(
             name=name.strip(),
-            scopes=["read", "write"] if scope_write else ["read"],
+            kind=kind,
+            scopes=["read", "write"] if scope_write or kind == "agent" else ["read"],
             expires_at=datetime.now(UTC) + timedelta(days=days) if days else None,
         )
     except (ValueError, ValidationError) as error:
@@ -773,7 +775,7 @@ def token_create(
             "Forbidden",
             "Requested scopes exceed the caller's.",
         )
-    secret, token = create_api_token(session, ws.principal.user.id, data)
+    secret, token = create_named_token(session, ws.principal.user.id, data)
     scopes, prefix = list(token.scopes), token.prefix
     session.commit()
     return render(

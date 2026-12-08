@@ -201,3 +201,45 @@ def test_token_add_missing_user(
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(Token)) == 0
         assert session.scalar(select(func.count()).select_from(Device)) == 0
+
+
+def test_cli_can_mint_agent_token(cli_database, db_engine, library_users, capsys):
+    assert (
+        main(
+            [
+                "token",
+                "add",
+                "reader-0",
+                "Librarian",
+                "--kind",
+                "agent",
+                "--expires-days",
+                "30",
+            ]
+        )
+        == 0
+    )
+    secret = capsys.readouterr().out.strip()
+    assert secret.startswith("bks_")
+    with Session(db_engine) as session:
+        token = session.scalar(
+            select(Token).where(Token.token_hash == hash_token(secret))
+        )
+        assert token.kind == "agent"
+        assert token.expires_at > datetime.now(UTC)
+        assert token.scopes == ["read", "write"]
+    assert (
+        main(
+            [
+                "token",
+                "add",
+                "reader-0",
+                "Limited",
+                "--kind",
+                "agent",
+                "--scope",
+                "read",
+            ]
+        )
+        == 1
+    )
