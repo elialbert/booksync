@@ -30,3 +30,10 @@ hard-coded to `sort="title"`. `list_books` already supports `title`, `added`
 - Tests: default order is added-desc; each sort works; params survive
   pagination; bad sort value is safe; active button marked.
 - Style matches the existing CSS; works at phone width.
+
+## Scope addition (Eli 2026-12-08)
+
+"there should be little "S" "E" or whatever icons next to each book that has
+been started by a user on the team, and then something like that for finished
+as well." Per-member initial badges (started vs finished, finished = progress
+≥ 98%, owner-may-flip), same-tenant only, batched queries, distinct initials.
