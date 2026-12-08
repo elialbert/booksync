@@ -53,6 +53,7 @@ Contents: [1 Principles](#1-principles) ·
 | Lists | `?limit=` (default 100, max 500) and `?page_token=`; responses carry `next_page_token` (null at end). |
 | Unknown request fields | Ignored except sync operations, library/annotation REST write bodies (§7.3), and the extension bodies in §21 and §22. Unknown response fields: clients MUST ignore. |
 | Content types | `application/json`; errors `application/problem+json`; books `application/epub+zip`. |
+| Request body size | Ordinary requests (including JSON and web forms) are bounded before parsing by `BOOKSYNC_MAX_REQUEST_BODY_BYTES` (default 4194304 bytes / 4 MiB, preserving §7.3’s push allowance). Oversized declared lengths are rejected before reading; missing or understated lengths are bounded while reading, returning `413 payload_too_large` without draining the remainder. Streaming `POST /v1/books`, `POST /web/books/upload`, and `PATCH /v1/uploads/{id}` retain their existing file/chunk limits (§10). Route-specific smaller limits still apply. Clients split large sync batches when they receive 413. |
 | Client identification | Clients SHOULD send `Booksync-Client: <name>/<version> (sync <n>)`, e.g. `vreader-ios/0.4.0 (sync 1)`. |
 
 ## 3. Identities and auth
@@ -1645,7 +1646,9 @@ working like any token (§3.1). Every response is `Cache-Control: no-store`.
 session's token: an HMAC of the session token's server-side digest, so it is
 bound to the login, unguessable from another origin and never stored. The login
 form, which has no session yet, uses a double-submit cookie. The multipart
-upload form carries the field as a form part. A missing or wrong token is
+upload form carries the field as a form part **before the file part**; it is
+validated as that field finishes, before accepting any file bytes. A missing,
+wrong, or reordered token is
 `403 csrf_failed`. `SameSite=Lax` and a restrictive Content-Security-Policy are
 defence in depth.
 
