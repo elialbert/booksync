@@ -17,6 +17,7 @@ from booksync.sync.entities import rest_annotation
 from booksync.team import eligible_teammates, team_annotation_data
 
 KINDS = ("highlight", "note", "bookmark", "ink")
+FINISHED_PROGRESSION = 0.98
 
 
 def visible_annotations(tenant_id: UUID, user_id: UUID):
@@ -170,25 +171,66 @@ def library_reading_data(
             .group_by(Annotation.book_id)
         ).all()
     )
-    positions = dict(
+    # Resolve labels across the visible roster so initials stay consistent even
+    # when a member has not started a particular book or is on another page.
+    members = list(
         session.execute(
-            select(Position.book_id, Position.total_progression)
-            .join(Book, Book.id == Position.book_id)
+            select(User.id, User.username)
             .where(
-                Book.tenant_id == tenant_id,
-                Position.user_id == user_id,
-                Position.deleted_at.is_(None),
-                Position.book_id.in_(book_ids),
+                User.tenant_id == tenant_id,
+                User.disabled_at.is_(None),
+                or_(User.id == user_id, User.share_with_team.is_(True)),
             )
-        ).all()
+            .order_by(User.username, User.id)
+        )
     )
-    return {
-        str(book_id): {
-            "count": counts.get(book_id, 0),
-            "progress": positions.get(book_id),
-        }
+    labels = {}
+    for member_id, name in members:
+        length = 1
+        while length < len(name) and any(
+            other_id != member_id
+            and other_name[:length].casefold() == name[:length].casefold()
+            for other_id, other_name in members
+        ):
+            length += 1
+        labels[member_id] = name[:1].upper() + name[1:length]
+    rows = session.execute(
+        select(
+            Position.book_id,
+            Position.user_id,
+            Position.total_progression,
+            Position.locator.is_not(None).label("has_position"),
+        )
+        .join(Book, Book.id == Position.book_id)
+        .where(
+            Book.tenant_id == tenant_id,
+            Book.purged_at.is_(None),
+            Position.user_id.in_([member_id for member_id, _ in members]),
+            Position.deleted_at.is_(None),
+            Position.book_id.in_(book_ids),
+        )
+    )
+    names = dict(members)
+    data = {
+        str(book_id): {"count": counts.get(book_id, 0), "progress": None, "members": []}
         for book_id in book_ids
     }
+    for book_id, member_id, progress, has_position in rows:
+        summary = data[str(book_id)]
+        if member_id == user_id:
+            summary["progress"] = progress
+        if has_position or (progress is not None and progress > 0):
+            summary["members"].append(
+                {
+                    "name": names[member_id],
+                    "label": labels[member_id],
+                    "finished": progress is not None
+                    and progress >= FINISHED_PROGRESSION,
+                }
+            )
+    for summary in data.values():
+        summary["members"].sort(key=lambda member: member["name"])
+    return data
 
 
 def ink_color(value: str | None) -> str:
