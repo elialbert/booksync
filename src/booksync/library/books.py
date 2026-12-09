@@ -106,9 +106,10 @@ def list_books(
             )
         )
     elif sort == "size":
-        statement = statement.join(
+        # Outer joins: a book without an epub file sorts last, not out of the list.
+        statement = statement.outerjoin(
             BookFile, (BookFile.book_id == Book.id) & (BookFile.role == "epub")
-        ).join(Blob, Blob.sha256 == BookFile.blob_sha256)
+        ).outerjoin(Blob, Blob.sha256 == BookFile.blob_sha256)
         key = Blob.size
     else:
         key = func.lower(Book.sort_title) if sort == "title" else Book.created_at
@@ -146,8 +147,8 @@ def list_books(
                         and value == datetime.min.replace(tzinfo=UTC)
                     ):
                         value = None
-            elif sort in ("added", "size"):
-                # These keys are non-nullable in the database.
+            elif sort == "added":
+                # This key is non-nullable in the database.
                 raise ValueError
             book_id = UUID(token["id"])
         except (KeyError, ValueError, TypeError, AttributeError) as exc:

@@ -240,15 +240,25 @@ def test_converter_queue_timeout_is_retryable(client, library_users, path):
     converter = SocketConverter(client.app.state.settings)
     converter.queue_timeout = 0.01
     client.app.state.converter = converter
-    # Release eventually even against the buggy implementation, so the
-    # regression reports a failure rather than hanging the suite.
+    # Hold the only slot until the request has returned: releasing on a short
+    # timer raced the resumable path's several requests, so the conversion could
+    # find the slot free and fail for another reason (422). The safety timer
+    # only keeps a regression from hanging the suite.
     converter.slots.acquire()
-    release = threading.Timer(0.2, converter.slots.release)
-    release.start()
+    released = threading.Event()
+
+    def release_once():
+        if not released.is_set():
+            released.set()
+            converter.slots.release()
+
+    safety = threading.Timer(30, release_once)
+    safety.start()
     try:
         response = send(client, library_users[0], path=path)
     finally:
-        release.join()
+        safety.cancel()
+        release_once()
     assert response.status_code == 503, response.text
     assert response.headers["Retry-After"] == "1"
 

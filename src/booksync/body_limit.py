@@ -3,6 +3,7 @@
 import re
 
 from starlette.datastructures import Headers
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from booksync.errors import ApiError, problem_response
@@ -35,7 +36,9 @@ class BodyLimitMiddleware:
             while True:
                 message = await receive()
                 if message["type"] == "http.disconnect":
-                    return
+                    # Starlette treats this quietly; returning without a response
+                    # made BaseHTTPMiddleware log "No response returned".
+                    raise ClientDisconnect()
                 chunk = message.get("body", b"")
                 if len(body) + len(chunk) > self.max_bytes:
                     oversized = True

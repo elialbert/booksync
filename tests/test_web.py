@@ -488,6 +488,51 @@ def test_library_sort_headers_and_keyset_pagination(
         assert seen == expected
 
 
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_size_sort_keeps_books_without_an_epub_file_last(
+    db_engine, sortable_library, direction, monkeypatch
+):
+    from booksync.models import BookFile
+
+    # serialize_book assumes an epub exists, so test the query, not the JSON.
+    monkeypatch.setattr(
+        "booksync.library.books.rest_book", lambda book: {"id": str(book.id)}
+    )
+
+    ids, keys, tenant_id, user_id = sortable_library
+    with Session(db_engine) as session:
+        # An import path that left no epub behind must not drop the book.
+        session.execute(
+            BookFile.__table__.delete().where(BookFile.book_id == UUID(ids[0]))
+        )
+        session.commit()
+        values = [
+            None if book == ids[0] else keys["size"][i] for i, book in enumerate(ids)
+        ]
+        expected = expected_library_order(ids, values, direction)
+        seen, token = [], None
+        for _ in ids:
+            page = list_books(
+                session,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                q=None,
+                tag=None,
+                removed=False,
+                sort="size",
+                direction=direction,
+                limit=3,
+                page_token=token,
+            )
+            seen.extend(book["id"] for book in page["items"])
+            token = page["next_page_token"]
+            if token is None:
+                break
+    assert token is None
+    assert seen == expected
+    assert ids[0] in seen
+
+
 @pytest.mark.parametrize("sort", ["title", "added", "recent"])
 def test_library_api_sort_compatibility(client, sortable_library, sort):
     ids, keys, _, _ = sortable_library
@@ -647,9 +692,9 @@ def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engi
             data = reading.library_reading_data(session, tenant_id, user_id, ids)
         finally:
             event.remove(db_engine, "before_cursor_execute", record)
-        assert (
-            len(statements) == 3
-        )  # Counts, member roster, positions for every page book.
+        # Counts, member roster, positions: a constant number of queries per
+        # page, never one per book or member.
+        assert len(statements) <= 3
         assert [
             (b["name"], b["label"], b["finished"]) for b in data[str(ids[0])]["members"]
         ] == [("eli", "El", False), ("emma", "Em", False), ("sara", "S", True)]
@@ -663,6 +708,35 @@ def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engi
     assert 'class="member-badge finished"' in page and "S ✓" in page
     for name in ("mallory", "unstarted", "disabled", "private", "deleted"):
         assert f'title="{name}' not in page
+
+
+def test_library_member_labels_are_case_insensitive_and_escaped(
+    web: Browser, epub_factory, db_engine: Engine
+) -> None:
+    book = UUID(upload(web, epub_factory, "Shared"))
+    with Session(db_engine) as session:
+        eli = session.scalar(select(User).where(User.username == "eli"))
+        tenant = session.get(Tenant, eli.tenant_id)
+        # Usernames are unique case-insensitively, so only prefixes can collide.
+        names = ("Dana", "danny", "<script>x</script>")
+        for name in names:
+            user = create_user(session, name, PASSWORD, tenant)
+            session.add(
+                Position(
+                    user_id=user.id,
+                    book_id=book,
+                    rev=1,
+                    locator={"href": "c.xhtml"},
+                    total_progression=0.5,
+                )
+            )
+        session.commit()
+        data = reading.library_reading_data(session, eli.tenant_id, eli.id, [book])
+    members = {m["name"]: m["label"] for m in data[str(book)]["members"]}
+    assert members["Dana"] == "Dana" and members["danny"] == "Dann"
+    page = web.get("/web/books").text
+    assert "<script>x" not in page
+    assert "&lt;script&gt;x&lt;/script&gt;" in page
 
 
 def test_library_upload_list_search_download_and_escaping(
@@ -1068,6 +1142,22 @@ def test_team_page_and_share_toggle(
     cursor = feed(client, sara)["cursor"]
     web.post("/web/team/share", {})
     assert feed(client, sara, cursor) is not None
+
+
+def test_stylesheet_link_carries_content_hash_cache_buster(web: Browser) -> None:
+    import hashlib
+
+    from booksync.web.routes import HERE
+
+    expected = hashlib.sha256((HERE / "static" / "style.css").read_bytes()).hexdigest()[
+        :12
+    ]
+    for path in ("/web/books", "/web/login"):
+        page = web.get(path).text
+        assert f'href="/web/static/style.css?v={expected}"' in page
+    # The static mount ignores the query string.
+    assert web.get(f"/web/static/style.css?v={expected}").status_code == 200
+    assert "visually-hidden" not in web.get("/web/static/style.css").text
 
 
 def test_static_css_and_no_management_routes(client: TestClient, web: Browser) -> None:

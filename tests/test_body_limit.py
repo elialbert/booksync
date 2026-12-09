@@ -150,3 +150,28 @@ def test_authenticated_upload_exceeds_ordinary_body_limit(
                 files={"file": ("book.epub", data, "application/epub+zip")},
             )
     assert response.status_code == 201, response.text
+
+
+def test_client_disconnect_mid_body_is_a_quiet_disconnect_not_a_missing_response():
+    from starlette.requests import ClientDisconnect
+
+    from booksync.body_limit import BodyLimitMiddleware
+
+    async def app(scope, receive, send):  # pragma: no cover - must not be reached
+        raise AssertionError("handler ran after a disconnect")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):  # pragma: no cover - no response is sent
+        raise AssertionError(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/sync/push",
+        "query_string": b"",
+        "headers": [],
+    }
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(BodyLimitMiddleware(app, 1024)(scope, receive, send))

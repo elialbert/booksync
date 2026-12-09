@@ -119,3 +119,25 @@ def test_fragmented_multipart_checksum_after_file(tmp_path):
         assert result.filename == "book.epub"
         assert incoming.path.read_bytes() == b"bytes"
     assert not list((tmp_path / "tmp").iterdir())
+
+
+def test_web_upload_without_any_part_is_csrf_403_not_missing_file_422(tmp_path):
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        sent = True
+        return {"type": "http.request", "body": b"--b--\r\n", "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"content-type", b"multipart/form-data; boundary=b")],
+        },
+        receive,
+    )
+    ws = WebSession(principal=None, csrf="correct", username="reader")
+    with pytest.raises(ApiError) as error:
+        with IncomingBlob(tmp_path, 2048) as incoming:
+            asyncio.run(receive_upload(request, incoming, check_csrf=ws.check_csrf))
+    assert sent and error.value.status == 403
