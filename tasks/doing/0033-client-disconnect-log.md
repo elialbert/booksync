@@ -1,7 +1,7 @@
 ---
 id: 0033
 title: Client disconnect mid-request logs a traceback
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: none
 branch: task/0033-client-disconnect-log
 ---
