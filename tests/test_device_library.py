@@ -1262,3 +1262,24 @@ def test_report_racing_device_revocation_has_no_deadlock(
         ).status_code
         == 401
     )
+
+
+def test_clearing_a_missing_intent_is_a_noop(client, db_engine, library_users, book):
+    user = library_users[0]
+    register(client, db_engine, user)
+    with Session(db_engine) as session:
+        before = session.scalar(select(func.count()).select_from(Activity))
+    response = client.post(
+        endpoint(user, "/desired"),
+        headers=user.headers,
+        json={
+            **context(db_engine, user),
+            "items": [intent(book["id"], desired_state=None)],
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["results"][0]
+    assert result["status"] == "applied"
+    assert result["desired"]["rev"] == 0 and result["desired"]["state"] is None
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Activity)) == before

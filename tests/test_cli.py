@@ -243,3 +243,14 @@ def test_cli_can_mint_agent_token(cli_database, db_engine, library_users, capsys
         )
         == 1
     )
+
+
+def test_agent_token_with_read_only_scope_explains_why(
+    db_engine: Engine, cli_database: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with Session(db_engine) as session:
+        create_user(session, "eli", "password")
+        session.commit()
+    args = ["token", "add", "eli", "bot", "--kind", "agent", "--scope", "read"]
+    assert main(args) == 1
+    assert "read and write scopes" in capsys.readouterr().err

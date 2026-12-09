@@ -176,6 +176,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ValueError("User not found.")
                 if args.expires_days is not None and args.expires_days <= 0:
                     raise ValueError("Expiry days must be positive.")
+                if args.kind == "agent" and args.scope is not None:
+                    if set(args.scope) != {"read", "write"}:
+                        raise ValueError("Agent tokens require read and write scopes.")
                 try:
                     expires_at = (
                         datetime.now(UTC) + timedelta(days=args.expires_days)

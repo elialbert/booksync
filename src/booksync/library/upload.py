@@ -192,6 +192,9 @@ async def receive_upload(
         ) from exc
     if not handler.ended:
         raise ApiError(400, "bad_request", "Bad request", "Incomplete multipart body")
+    if check_csrf is not None and not handler.csrf_checked:
+        # No csrf part and no file part: still a missing token (403), not a 422.
+        check_csrf(None)
     if handler.filename is None:
         raise ApiError(
             422, "validation_failed", "Validation failed", "Missing file field"
