@@ -1,7 +1,7 @@
 ---
 id: 0032
 title: Cleanup epic 1 — shpindex review follow-ups batch
-owner: unassigned
+owner: codex (coordinator t1b)
 depends-on: none
 branch: task/0032-cleanup-followups
 ---
