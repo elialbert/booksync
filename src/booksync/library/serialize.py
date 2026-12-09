@@ -9,7 +9,7 @@ def _time(value: datetime) -> str:
 
 def serialize_book(book: Book) -> dict:
     """The protocol's book.data shape, shared by REST, sync and search."""
-    file = next(file for file in book.files if file.role == "epub")
+    file = next((file for file in book.files if file.role == "epub"), None)
     return {
         "title": book.title,
         "sort_title": book.sort_title,
@@ -30,9 +30,11 @@ def serialize_book(book: Book) -> dict:
             "size": file.blob.size,
             "fingerprint": f"epub:{file.blob_sha256}:{file.blob.size}",
             "url": f"/v1/books/{book.id}/file",
-        },
+        }
+        if file is not None
+        else None,
         "cover_url": f"/v1/books/{book.id}/cover" if book.cover_sha256 else None,
-        "search_index": file.index_state,
+        "search_index": file.index_state if file is not None else None,
         "created_at": _time(book.created_at),
         "updated_at": _time(book.updated_at),
     }
