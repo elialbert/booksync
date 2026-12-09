@@ -1356,6 +1356,9 @@ The problem-type URI keeps the legacy `booksync` identifier for compatibility.
 §21.8 extends this table for device-library capability, pagination and
 per-item intent/report errors; `agent` tokens also have explicit credential
 read/write exclusions (§21.3).
+Error codes are interpreted with their route and HTTP status: `op_id_reused`
+is 409 for collection operations, and a 422 per-item error inside a 200 response
+for device-library intent/report batches.
 
 Inside a push response, per-op errors use the same problem object under
 `error`; the HTTP status of the push itself is 200. Per-op codes include
