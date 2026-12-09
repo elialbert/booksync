@@ -275,12 +275,7 @@ def apply_intent(session, principal, tenant_id, device, item):
         "actor_device_id": principal.device_id,
         "actor_token_id": principal.token.id,
     }
-    if row is None and item.desired_state is None:
-        # Clearing an intent that does not exist changes nothing: no row, rev or event.
-        pass
-    elif row is None or any(
-        getattr(row, key) != value for key, value in values.items()
-    ):
+    if row is None or any(getattr(row, key) != value for key, value in values.items()):
         if row is None:
             row = Intent(
                 user_id=principal.user_id,

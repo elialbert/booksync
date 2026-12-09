@@ -494,14 +494,9 @@ def test_library_sort_headers_and_keyset_pagination(
 
 @pytest.mark.parametrize("direction", ["asc", "desc"])
 def test_size_sort_keeps_books_without_an_epub_file_last(
-    db_engine, sortable_library, direction, monkeypatch
+    db_engine, sortable_library, direction
 ):
     from booksync.models import BookFile
-
-    # serialize_book assumes an epub exists, so test the query, not the JSON.
-    monkeypatch.setattr(
-        "booksync.library.books.rest_book", lambda book: {"id": str(book.id)}
-    )
 
     ids, keys, tenant_id, user_id = sortable_library
     with Session(db_engine) as session:
@@ -529,6 +524,10 @@ def test_size_sort_keeps_books_without_an_epub_file_last(
                 page_token=token,
             )
             seen.extend(book["id"] for book in page["items"])
+            for book in page["items"]:
+                if values[ids.index(book["id"])] is None:
+                    assert book["file"] is None
+                    assert book["search_index"] is None
             token = page["next_page_token"]
             if token is None:
                 break
