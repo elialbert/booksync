@@ -175,3 +175,79 @@ def test_client_disconnect_mid_body_is_a_quiet_disconnect_not_a_missing_response
     }
     with pytest.raises(ClientDisconnect):
         asyncio.run(BodyLimitMiddleware(app, 1024)(scope, receive, send))
+
+
+def test_client_disconnect_through_full_app_is_quiet(caplog, tmp_path):
+    """App startup -> BodyLimit/budget middleware stack: no exception, no traceback."""
+    import logging
+
+    app = create_app()
+    sent = []
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/sync/push",
+        "raw_path": b"/v1/sync/push",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"t"), (b"content-length", b"10")],
+        "client": ("127.0.0.1", 1),
+        "server": ("t", 80),
+        "app": app,
+    }
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(app(scope, receive, send))
+    assert not [r for r in caplog.records if r.exc_info]
+    assert any("disconnected" in r.getMessage() for r in caplog.records)
+
+
+def test_client_disconnect_mid_upload_stream_cleans_temp_and_is_quiet(caplog, tmp_path):
+    import logging
+
+    from starlette.requests import ClientDisconnect
+
+    from booksync.storage import IncomingBlob
+
+    app = create_app(Settings(data_dir=tmp_path))
+
+    @app.post("/v1/disconnect-probe")
+    async def probe(request: Request):
+        with IncomingBlob(tmp_path, 1024) as blob:
+            blob.write(b"partial")
+            raise ClientDisconnect()
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        pass
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/disconnect-probe",
+        "raw_path": b"/v1/disconnect-probe",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"t")],
+        "client": ("127.0.0.1", 1),
+        "server": ("t", 80),
+        "app": app,
+    }
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(app(scope, receive, send))
+    assert list((tmp_path / "tmp").iterdir()) == []
+    assert not [r for r in caplog.records if r.exc_info]

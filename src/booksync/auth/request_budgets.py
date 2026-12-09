@@ -1,5 +1,6 @@
 """Database-backed UTC-minute budgets, shared by all server processes."""
 
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -10,10 +11,13 @@ from sqlalchemy import Engine, delete, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from booksync.auth.tokens import resolve_token
 from booksync.errors import ApiError, problem_response
 from booksync.models import Device, RequestBudget, Token, User
+
+logger = logging.getLogger(__name__)
 
 # Explicit existing account-data routes allowed to agent credentials. New routes
 # must opt in here; scope alone never grants new administrative permissions.
@@ -160,4 +164,13 @@ async def budget_middleware(
             request.state.resolved_auth = await run_in_threadpool(reserve)
         except ApiError as exc:
             return problem_response(exc)
-    return await call_next(request)
+    try:
+        return await call_next(request)
+    except ClientDisconnect:
+        # The client went away mid-body (e.g. a cancelled upload). Handlers'
+        # context managers have already cleaned up; nobody is left to answer,
+        # so log one line instead of letting uvicorn print a traceback.
+        logger.info(
+            "Client disconnected mid-request: %s %s", request.method, request.url.path
+        )
+        return Response(status_code=499)
