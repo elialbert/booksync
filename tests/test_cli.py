@@ -21,6 +21,19 @@ def cli_database(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_agent_read_only_scope_has_actionable_error(db_engine, cli_database, capsys):
+    with Session(db_engine) as session:
+        create_user(session, "eli", "password")
+        session.commit()
+    assert (
+        main(["token", "add", "eli", "agent", "--kind", "agent", "--scope", "read"])
+        == 1
+    )
+    assert "Agent tokens require read and write scopes." in capsys.readouterr().err
+    with Session(db_engine) as session:
+        assert session.scalar(select(func.count()).select_from(Token)) == 0
+
+
 def test_user_add_stdin(
     db_engine: Engine,
     cli_database: None,

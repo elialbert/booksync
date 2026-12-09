@@ -39,7 +39,7 @@
 <td>{{ book.authors | map(attribute="name") | join(", ") }}</td>
 <td>{{ reading[book.id].progress | percent or 'Unread' }}</td>
 <td>{{ reading[book.id].count }}</td>
-<td>{{ book.file.size | filesize }}</td>
+<td>{{ (book.file.size if book.file else none) | filesize }}</td>
 <td>{{ book.created_at | date }}</td>
 </tr>
 {% else %}

@@ -240,25 +240,14 @@ def test_converter_queue_timeout_is_retryable(client, library_users, path):
     converter = SocketConverter(client.app.state.settings)
     converter.queue_timeout = 0.01
     client.app.state.converter = converter
-    # Hold the only slot until the request has returned: releasing on a short
-    # timer raced the resumable path's several requests, so the conversion could
-    # find the slot free and fail for another reason (422). The safety timer
-    # only keeps a regression from hanging the suite.
+    # Hold through the request: a timer may expire during resumable upload
+    # setup under suite load, letting conversion reach an absent worker (422).
+    # Semaphore.acquire has its own bounded timeout, so no release timer is needed.
     converter.slots.acquire()
-    released = threading.Event()
-
-    def release_once():
-        if not released.is_set():
-            released.set()
-            converter.slots.release()
-
-    safety = threading.Timer(30, release_once)
-    safety.start()
     try:
         response = send(client, library_users[0], path=path)
     finally:
-        safety.cancel()
-        release_once()
+        converter.slots.release()
     assert response.status_code == 503, response.text
     assert response.headers["Retry-After"] == "1"
 

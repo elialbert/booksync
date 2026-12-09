@@ -1,3 +1,4 @@
+import hashlib
 import re
 from datetime import UTC, datetime, timedelta
 from html import unescape
@@ -348,7 +349,7 @@ def sortable_library(web, epub_factory, db_engine):
         "title": ["beta", "alpha", "gamma", "alpha", None, "foxtrot", "hotel", None],
         "author": ["able", "baker", "zed", "baker", None, None, "unknown", None],
         "added": [3, 1, 2, 1, 5, 6, 4, 6],
-        "size": [300, 100, 200, 100, 500, 600, 400, 600],
+        "size": [300, 100, 200, 100, None, 600, 400, None],
         "recent": [3, 1, None, 1, None, None, 2, None],
     }
     authors = [
@@ -370,7 +371,10 @@ def sortable_library(web, epub_factory, db_engine):
             book.sort_title = keys["title"][index]
             book.authors = authors[index]
             book.created_at = datetime(2026, 1, keys["added"][index], tzinfo=UTC)
-            book.files[0].blob.size = keys["size"][index]
+            if keys["size"][index] is None:
+                session.delete(book.files[0])
+            else:
+                book.files[0].blob.size = keys["size"][index]
             day = keys["recent"][index]
             if day is not None or index == 5:
                 session.add(
@@ -490,14 +494,9 @@ def test_library_sort_headers_and_keyset_pagination(
 
 @pytest.mark.parametrize("direction", ["asc", "desc"])
 def test_size_sort_keeps_books_without_an_epub_file_last(
-    db_engine, sortable_library, direction, monkeypatch
+    db_engine, sortable_library, direction
 ):
     from booksync.models import BookFile
-
-    # serialize_book assumes an epub exists, so test the query, not the JSON.
-    monkeypatch.setattr(
-        "booksync.library.books.rest_book", lambda book: {"id": str(book.id)}
-    )
 
     ids, keys, tenant_id, user_id = sortable_library
     with Session(db_engine) as session:
@@ -525,6 +524,10 @@ def test_size_sort_keeps_books_without_an_epub_file_last(
                 page_token=token,
             )
             seen.extend(book["id"] for book in page["items"])
+            for book in page["items"]:
+                if values[ids.index(book["id"])] is None:
+                    assert book["file"] is None
+                    assert book["search_index"] is None
             token = page["next_page_token"]
             if token is None:
                 break
@@ -627,6 +630,19 @@ def test_library_sort_pagination_preserves_filters(
         assert len(library_book_ids(restarted.text)) == 50
 
 
+def test_library_badge_labels_distinguish_case_only_names():
+    book_id, first, second = uuid4(), uuid4(), uuid4()
+    session = Mock()
+    session.execute.side_effect = [
+        Mock(all=lambda: []),
+        [(first, "Eli"), (second, "eli")],
+        [(book_id, first, 0, True), (book_id, second, 0, True)],
+    ]
+    data = reading.library_reading_data(session, uuid4(), first, [book_id])
+    labels = [member["label"] for member in data[str(book_id)]["members"]]
+    assert labels == ["Eli 1", "Eli 2"]
+
+
 def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engine):
     ids = [
         UUID(upload(web, epub_factory, title))
@@ -638,7 +654,7 @@ def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engi
         tenant_id = users["eli"].tenant_id
         user_id = users["eli"].id
         tenant = session.get(Tenant, tenant_id)
-        for name in ("emma", "unstarted", "disabled", "private", "deleted"):
+        for name in ("emma", "unstarted", "disabled", "private", "deleted", "<script>"):
             users[name] = create_user(session, name, PASSWORD, tenant)
         users["disabled"].disabled_at = now
         users["private"].share_with_team = False
@@ -669,6 +685,7 @@ def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engi
             ("disabled", 1),
             ("private", 1),
             ("deleted", 1),
+            ("<script>", 0),
         ):
             # Include an inconsistent cross-tenant row to exercise both tenant checks.
             session.add(
@@ -697,7 +714,12 @@ def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engi
         assert len(statements) <= 3
         assert [
             (b["name"], b["label"], b["finished"]) for b in data[str(ids[0])]["members"]
-        ] == [("eli", "El", False), ("emma", "Em", False), ("sara", "S", True)]
+        ] == [
+            ("<script>", "<", False),
+            ("eli", "El", False),
+            ("emma", "Em", False),
+            ("sara", "S", True),
+        ]
         assert data[str(ids[1])]["members"] == []
         assert data[str(ids[2])]["members"] == [
             {"name": "sara", "label": "S", "finished": False}
@@ -706,6 +728,9 @@ def test_library_member_badges_are_scoped_and_batched(web, epub_factory, db_engi
     for name in ("eli", "emma", "sara"):
         assert f'title="{name}' in page and f'aria-label="{name}' in page
     assert 'class="member-badge finished"' in page and "S ✓" in page
+    assert 'title="&lt;script&gt;' in page
+    assert 'aria-label="&lt;script&gt;' in page
+    assert "<script>" not in page
     for name in ("mallory", "unstarted", "disabled", "private", "deleted"):
         assert f'title="{name}' not in page
 
@@ -1161,9 +1186,14 @@ def test_stylesheet_link_carries_content_hash_cache_buster(web: Browser) -> None
 
 
 def test_static_css_and_no_management_routes(client: TestClient, web: Browser) -> None:
-    assert "<title>Library · Shpindex</title>" in web.get("/web/books").text
-    css = web.get("/web/static/style.css")
+    page = web.get("/web/books")
+    assert "<title>Library · Shpindex</title>" in page.text
+    href = re.search(r'href="(/web/static/style.css\?v=[0-9a-f]{12})"', page.text)
+    assert href
+    css = web.get(href[1])
     assert css.status_code == 200 and "text/css" in css.headers["content-type"]
+    assert href[1].endswith(hashlib.sha256(css.content).hexdigest()[:12])
+    assert page.headers["cache-control"] == "no-store"
     for path in ("/web/users", "/web/tenants", "/web/admin"):
         assert web.get(path).status_code == 404
 

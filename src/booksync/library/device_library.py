@@ -191,14 +191,17 @@ def prune_activity(session, *, now=None, device=None):
     session.execute(
         delete(Activity).where(Activity.created_at < now - timedelta(days=30))
     )
-    devices = [device] if device else session.scalars(select(Device)).all()
-    for row in devices:
-        session.execute(
-            delete(Activity).where(
-                Activity.device_id == row.id,
-                Activity.seq <= row.library_activity_seq - 1000,
-            )
-        )
+    excess = select(Device.id).where(
+        Device.id == Activity.device_id,
+        Activity.seq <= Device.library_activity_seq - 1000,
+    )
+    if device is not None:
+        excess = excess.where(Device.id == device.id)
+    session.execute(
+        delete(Activity)
+        .where(excess.exists())
+        .execution_options(synchronize_session=False)
+    )
 
 
 def clear_user_library(session, user_id):
@@ -217,6 +220,8 @@ def clear_user_library(session, user_id):
         stored.rev = None
     for model in (Intent, Report, Activity):
         session.execute(delete(model).where(model.user_id == user_id))
+    # Keep activity sequence numbers monotonic across tenant rejoins, so old
+    # activity cursors cannot refer to new events.
     session.execute(
         update(Device)
         .where(Device.user_id == user_id)
@@ -224,7 +229,6 @@ def clear_user_library(session, user_id):
             library_management_supported=False,
             library_last_reported_at=None,
             library_report_generation=0,
-            library_activity_seq=0,
         )
     )
 
@@ -262,6 +266,8 @@ def apply_intent(session, principal, tenant_id, device, item):
                 item.op_id, "conflict", invalid("precondition_failed", 409)
             )["error"],
         }
+    if row is None and item.desired_state is None:
+        return {"status": "applied", "desired": desired(None)}
     actor = "user" if principal.token_kind == "device" else "agent"
     values = {
         "desired_state": item.desired_state,
@@ -269,12 +275,7 @@ def apply_intent(session, principal, tenant_id, device, item):
         "actor_device_id": principal.device_id,
         "actor_token_id": principal.token.id,
     }
-    if row is None and item.desired_state is None:
-        # Clearing an intent that does not exist changes nothing: no row, rev or event.
-        pass
-    elif row is None or any(
-        getattr(row, key) != value for key, value in values.items()
-    ):
+    if row is None or any(getattr(row, key) != value for key, value in values.items()):
         if row is None:
             row = Intent(
                 user_id=principal.user_id,

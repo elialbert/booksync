@@ -194,6 +194,13 @@ def library_reading_data(
         ):
             length += 1
         labels[member_id] = name[:1].upper() + name[1:length]
+        identical = [
+            other_id
+            for other_id, other_name in members
+            if other_name.casefold() == name.casefold()
+        ]
+        if len(identical) > 1:
+            labels[member_id] += f" {identical.index(member_id) + 1}"
     rows = session.execute(
         select(
             Position.book_id,

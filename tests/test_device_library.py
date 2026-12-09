@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.orm import Session
 
 from booksync.auth.tokens import mint_token
@@ -101,6 +101,27 @@ def test_register_intent_replay_and_inventory(
         )
         == 1
     )
+
+
+def test_clearing_absent_intent_is_a_replayable_noop(
+    client, db_engine, library_users, book
+):
+    user = library_users[0]
+    register(client, db_engine, user)
+    item = intent(book["id"], desired_state=None, base_rev=0)
+    before = client.get(endpoint(user), headers=user.headers).json()["head_rev"]
+    response = post_items(client, db_engine, user, [item]).json()
+    result = response["results"][0]
+    assert result["status"] == "applied"
+    assert result["desired"]["rev"] == 0
+    assert response["head_rev"] == before
+    assert post_items(client, db_engine, user, [item]).json()["results"][0] == {
+        **result,
+        "replayed": True,
+    }
+    with Session(db_engine) as session:
+        for model in (Intent, Activity):
+            assert session.scalar(select(func.count()).select_from(model)) == 0
 
 
 @pytest.fixture
@@ -794,6 +815,11 @@ def test_membership_move_clears_capability_history_and_replay(
     item = intent(book["id"])
     post_items(client, db_engine, user, [item])
     post_items(client, db_engine, user, [observation(book)], "/report")
+    old_activity = client.get(
+        endpoint(user, "/activity"), headers=user.headers, params={"limit": 1}
+    ).json()
+    assert old_activity["next_page_token"]
+    old_seq = old_activity["events"][0]["seq"]
     old_context = context(db_engine, user)
     with Session(db_engine) as session:
         remove_member(session, session.get(Tenant, user.tenant_id), user.user_id)
@@ -840,6 +866,59 @@ def test_membership_move_clears_capability_history_and_replay(
         client.get(endpoint(user, "/desired"), headers=user.headers).json()["items"]
         == []
     )
+    post_items(client, db_engine, user, [intent(book["id"])])
+    fresh = client.get(endpoint(user, "/activity"), headers=user.headers).json()
+    assert fresh["events"][0]["seq"] > old_seq
+    continued = client.get(
+        endpoint(user, "/activity"),
+        headers=user.headers,
+        params={"page_token": old_activity["next_page_token"]},
+    )
+    assert continued.status_code == 200
+    assert continued.json()["events"] == []
+
+
+def test_activity_pruning_is_batched_and_scoped(db_engine, library_users, book):
+    from booksync.library.device_library import prune_activity
+
+    now = datetime.now(UTC)
+    with Session(db_engine) as session:
+        devices = [session.get(Device, user.device_id) for user in library_users]
+        for user, device in zip(library_users, devices):
+            device.library_activity_seq = 1002
+            for seq in (1, 1001, 1002):
+                session.add(
+                    Activity(
+                        user_id=user.user_id,
+                        tenant_id=user.tenant_id,
+                        device_id=device.id,
+                        book_id=UUID(book["id"]),
+                        seq=seq,
+                        payload={"event": "device_report"},
+                        created_at=now - timedelta(days=31) if seq == 1001 else now,
+                    )
+                )
+        session.flush()
+        prune_activity(session, now=now, device=devices[0])
+        assert set(session.execute(select(Activity.device_id, Activity.seq))) == {
+            (devices[0].id, 1002),
+            (devices[1].id, 1),
+            (devices[1].id, 1002),
+        }
+        statements = []
+
+        def record(connection, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(db_engine, "before_cursor_execute", record)
+        try:
+            prune_activity(session, now=now)
+        finally:
+            event.remove(db_engine, "before_cursor_execute", record)
+        assert len(statements) <= 2  # Independent of the number of devices.
+        assert set(session.execute(select(Activity.device_id, Activity.seq))) == {
+            (device.id, 1002) for device in devices
+        }
 
 
 def test_activity_pruning_and_idempotency_expiry(
@@ -1138,6 +1217,41 @@ def test_auth_lifecycle_on_every_route(
             "device_revoked": "token_revoked",
         }[condition]
     )
+
+
+@pytest.mark.parametrize("report", [False, True])
+def test_write_rechecks_revocation_after_lock_with_stale_auth(
+    client, db_engine, library_users, book, monkeypatch, report
+):
+    from booksync.library import device_library
+
+    user = library_users[0]
+    register(client, db_engine, user)
+    caller = user if report else credential(db_engine, user)
+    lock = device_library.locked_tenant_id
+
+    def revoke_before_lock(session, user_id):
+        # Middleware has already authenticated. Commit the revoke before the
+        # writer acquires sync_state, as if it waited behind the revoker.
+        with Session(db_engine) as revoker:
+            revoker.get(Token, caller.token_id).revoked_at = datetime.now(UTC)
+            revoker.commit()
+        return lock(session, user_id)
+
+    monkeypatch.setattr(device_library, "locked_tenant_id", revoke_before_lock)
+    response = post_items(
+        client,
+        db_engine,
+        user,
+        [observation(book) if report else intent(book["id"])],
+        "/report" if report else "/desired",
+        headers=caller.headers,
+    )
+    assert response.status_code == 401
+    assert response.json()["code"] == "token_revoked"
+    with Session(db_engine) as session:
+        for model in (Intent, Report, Activity, AppliedOp):
+            assert session.scalar(select(func.count()).select_from(model)) == 0
 
 
 def test_concurrent_identical_intents_commit_once(

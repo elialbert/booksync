@@ -47,6 +47,35 @@ def test_web_csrf_rejected_before_receiving_file(tmp_path, csrf):
     assert not list((tmp_path / "tmp").iterdir())
 
 
+@pytest.mark.parametrize("csrf", [None, "correct"])
+def test_web_upload_without_file_still_checks_csrf(tmp_path, csrf):
+    body = b'--b\r\nContent-Disposition: form-data; name="other"\r\n\r\nx\r\n'
+    if csrf:
+        body += (
+            b'--b\r\nContent-Disposition: form-data; name="csrf"\r\n\r\n'
+            + csrf.encode()
+            + b"\r\n"
+        )
+    body += b"--b--\r\n"
+
+    async def receive():
+        return {"type": "http.request", "body": body}
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"content-type", b"multipart/form-data; boundary=b")],
+        },
+        receive,
+    )
+    ws = WebSession(principal=None, csrf="correct", username="reader")
+    with IncomingBlob(tmp_path, 2048) as incoming, pytest.raises(ApiError) as error:
+        asyncio.run(receive_upload(request, incoming, check_csrf=ws.check_csrf))
+    assert error.value.status == (403 if csrf is None else 422)
+    assert error.value.code == ("csrf_failed" if csrf is None else "validation_failed")
+    assert not list((tmp_path / "tmp").iterdir())
+
+
 def test_limit_stops_receiving_body_and_cleans_temp(tmp_path):
     consumed = 0
 

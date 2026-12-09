@@ -69,6 +69,42 @@ def test_body_limit_stops_before_unbounded_remainder(path, content_type, length)
     assert consumed == (0 if length == b"1000000" else 3)
 
 
+def test_disconnect_during_buffering_returns_without_unhandled_error(caplog):
+    app = create_app()
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"partial", "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+    sent = []
+
+    async def receive():
+        return next(messages, {"type": "http.disconnect"})
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(
+        app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "scheme": "http",
+                "method": "POST",
+                "path": "/v1/auth/login",
+                "query_string": b"",
+                "headers": [],
+            },
+            receive,
+            send,
+        )
+    )
+    assert sent[0]["status"] == 499
+    assert "Unhandled request exception" not in caplog.text
+
+
 def test_body_limit_accepts_exact_boundary_and_replays_body():
     body = b'{"username":"reader"}'
     with TestClient(create_app(Settings(max_request_body_bytes=len(body)))) as client:
