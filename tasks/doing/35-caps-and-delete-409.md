@@ -3,7 +3,7 @@ id: 0035
 title: Cap tags/authors per book; stale If-Match on DELETE returns 409 with the current row
 owner: claude-sonnet (coordinator t1b)
 depends-on: none
-branch: task/0035-caps-and-delete-409
+branch: task/35-caps-and-delete-409
 ---
 
 # 0035 Metadata caps and the DELETE precondition
