@@ -1,7 +1,7 @@
 ---
 id: 0034
 title: Robustness bundle (NUL tag 422, IPv4-mapped rate limit, book_states index, nullable file)
-owner: claude-sonnet (coordinator t1b)
+owner: claude (coordinator t1b)
 depends-on: none
 branch: task/0034-robustness-bundle
 ---
