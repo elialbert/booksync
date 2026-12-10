@@ -35,8 +35,13 @@ from booksync.sync.writes import write_fields
 
 SHORT_TEXT_LIMIT = 1024
 LONG_TEXT_LIMIT = 64 * 1024
-BOOK_COLLECTION_LIMIT = 100
+MAX_TAGS = 64
+MAX_AUTHORS = 32
+MAX_TAG_LENGTH = 256
+MAX_AUTHOR_FIELD_LENGTH = 256
 ShortText = Annotated[str, Field(max_length=SHORT_TEXT_LIMIT)]
+TagText = Annotated[str, Field(max_length=MAX_TAG_LENGTH)]
+AuthorText = Annotated[str, Field(max_length=MAX_AUTHOR_FIELD_LENGTH)]
 
 
 def bounded_long_text(value: str) -> str:
@@ -121,17 +126,17 @@ def validate_layout(layout: object) -> None:
 class Author(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: ShortText
-    sort_name: ShortText | None = None
-    role: ShortText | None = None
+    name: AuthorText
+    sort_name: AuthorText | None = None
+    role: AuthorText | None = None
 
 
 class BookFields(BaseModel):
     title: ShortText = Field(min_length=1)
-    authors: list[Author] = Field(max_length=BOOK_COLLECTION_LIMIT)
+    authors: list[Author] = Field(max_length=MAX_AUTHORS)
     series: ShortText | None
     series_index: Decimal | None = Field(allow_inf_nan=False)
-    tags: list[ShortText] = Field(max_length=BOOK_COLLECTION_LIMIT)
+    tags: list[TagText] = Field(max_length=MAX_TAGS)
     removed: StrictBool
     language: ShortText | None
     description: LongText | None
@@ -184,7 +189,7 @@ def persist_merge(
         atomic=isinstance(row, Annotation)
         and (row.kind or fields.get("kind")) == "ink",
     )
-    if tags and len(accepted.get("tags", [])) > BOOK_COLLECTION_LIMIT:
+    if tags and len(accepted.get("tags", [])) > MAX_TAGS:
         raise invalid_op()
     values = dict(accepted)
     if "removed" in values:

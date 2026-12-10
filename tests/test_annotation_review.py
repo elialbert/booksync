@@ -145,6 +145,8 @@ def test_book_text_bounds(client, readers, epub_factory, field):
     reader = readers[0]
     book = upload(client, reader, epub_factory)
     limit = 65536 if field == "description" else 1024
+    if field.startswith("author_") or field == "tag":
+        limit = 256
 
     def fields(value):
         if field.startswith("author_"):

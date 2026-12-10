@@ -24,6 +24,7 @@ from booksync.models import (
     Token,
 )
 from booksync.storage import BlobStore
+from booksync.sync.edits import MAX_AUTHORS, MAX_TAGS
 from booksync.sync.prune import prune
 
 readers = sync_readers
@@ -63,7 +64,11 @@ def test_tag_nul_is_validation_error(client, readers):
 @pytest.mark.parametrize("field", ["tags", "authors"])
 def test_metadata_collection_limits(client, readers, epub_factory, field):
     book = upload(client, readers[0], epub_factory)
-    values = [str(i) if field == "tags" else {"name": str(i)} for i in range(101)]
+    values = [
+        str(i) if field == "tags" else {"name": str(i)}
+        for i in range(MAX_TAGS + 1 if field == "tags" else MAX_AUTHORS + 1)
+    ]
+    limit = len(values) - 1
     path = f"/v1/books/{book['id']}"
     assert (
         client.patch(path, headers=readers[0].headers, json={field: values}).status_code
@@ -71,7 +76,7 @@ def test_metadata_collection_limits(client, readers, epub_factory, field):
     )
     assert (
         client.patch(
-            path, headers=readers[0].headers, json={field: values[:100]}
+            path, headers=readers[0].headers, json={field: values[:limit]}
         ).status_code
         == 200
     )
@@ -90,7 +95,9 @@ def test_metadata_collection_limits(client, readers, epub_factory, field):
         op["fields"] = {"tags": ["extra"]}
         result = push(client, readers[1], op).json()["results"][0]
         assert result["status"] == "rejected"
-        assert len(client.get(path, headers=readers[0].headers).json()["tags"]) == 100
+        assert (
+            len(client.get(path, headers=readers[0].headers).json()["tags"]) == MAX_TAGS
+        )
 
 
 def test_shared_remove_unremove_purge_and_token_kind(
@@ -435,3 +442,17 @@ def test_reimport_cannot_lose_blob_to_concurrent_gc(
     assert new["id"] != book["id"]
     response = client.get(f"/v1/books/{new['id']}/file", headers=reader.headers)
     assert response.status_code == 200 and response.content == epub_factory("Sync book")
+
+
+def test_over_long_tag_and_author_text_is_422(client, readers, epub_factory):
+    book = upload(client, readers[0], epub_factory)
+    path = f"/v1/books/{book['id']}"
+    for body in (
+        {"tags": ["x" * 257]},
+        {"authors": [{"name": "x" * 257}]},
+        {"authors": [{"name": "ok", "role": "x" * 257}]},
+    ):
+        response = client.patch(path, headers=readers[0].headers, json=body)
+        assert response.status_code == 422
+    ok = {"tags": ["x" * 256], "authors": [{"name": "y" * 256}]}
+    assert client.patch(path, headers=readers[0].headers, json=ok).status_code == 200

@@ -208,7 +208,7 @@ def test_long_and_many_values_are_bounded(tmp_path, epub_factory):
         ),
     )
     assert len(result.title) == 1024
-    assert len(result.authors) == 100
+    assert len(result.authors) == 100  # extractor cap; stored cap is lower
     assert len(result.description) == 64 * 1024
 
 
@@ -675,3 +675,19 @@ def test_riff_padding_byte_is_required():
 )
 def test_malformed_webp_structure_is_rejected(data):
     assert sniff_image(data) is None
+
+
+def test_extracted_authors_are_truncated_to_stored_limits(caplog):
+    import logging
+
+    from booksync.library.extract import bounded_authors
+    from booksync.sync.edits import MAX_AUTHOR_FIELD_LENGTH, MAX_AUTHORS
+
+    authors = [{"name": "n" * 1000, "role": "aut"} for _ in range(MAX_AUTHORS + 10)]
+    with caplog.at_level(logging.INFO, logger="booksync.library.extract"):
+        result = bounded_authors(authors)
+    assert len(result) == MAX_AUTHORS
+    assert all(len(a["name"]) == MAX_AUTHOR_FIELD_LENGTH for a in result)
+    assert "Truncated extracted authors" in caplog.text
+    short = [{"name": "A"}]
+    assert bounded_authors(short) == short
