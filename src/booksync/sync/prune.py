@@ -20,6 +20,7 @@ from booksync.models import (
     Position,
     SyncState,
     TeamVisibilityTombstone,
+    UserPref,
 )
 from booksync.storage import BlobStore
 from booksync.sync.revisions import lock_sync_state
@@ -47,6 +48,7 @@ def prune(
     for model, column in (
         (CollectionMember, CollectionMember.deleted_at),
         (Collection, Collection.deleted_at),
+        (UserPref, UserPref.deleted_at),
         (Annotation, Annotation.deleted_at),
         (BookState, BookState.deleted_at),
         (Position, Position.deleted_at),

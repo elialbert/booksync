@@ -57,6 +57,7 @@ def server_info(request: Request) -> ServerInfo:
             "agent_tokens",
             "device_library_management",
             "collections",
+            "prefs",
         ],
         limits=ServerLimits(
             max_upload_mb=settings.max_upload_mb,
