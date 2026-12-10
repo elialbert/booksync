@@ -11,6 +11,9 @@ Addendum 2026-12-07: §22 specifies per-user ordered collections, synced and
 editable by agents. It is also a contract for follow-up implementation; nothing
 in it is implemented yet.
 
+Addendum 2026-12-10: §23 specifies per-user preferences, synced between one
+user's devices. The server side is implemented with it.
+
 This is the contract between Shpindex and its clients: the iOS reader
 Shpindle (a VReader fork on Readium), scripts and AI agents. It is written
 to be implemented directly. Where it says MUST, tests should check it.
@@ -27,7 +30,8 @@ Contents: [1 Principles](#1-principles) ·
 [18 Decisions](#18-decisions) ·
 [19 Changes after review](#19-changes-after-review) · [20 Web UI](#20-web-ui) ·
 [21 Agent-managed device library](#21-agent-managed-device-library) ·
-[22 Collections](#22-collections)
+[22 Collections](#22-collections) ·
+[23 User preferences](#23-user-preferences)
 
 ## 1. Principles
 
@@ -51,7 +55,7 @@ Contents: [1 Principles](#1-principles) ·
 | Revisions | JSON integers (`rev`, `base_rev`, `head_rev`). |
 | Cursors / page tokens | Opaque strings. Clients store and echo them; never parse. |
 | Lists | `?limit=` (default 100, max 500) and `?page_token=`; responses carry `next_page_token` (null at end). |
-| Unknown request fields | Ignored except sync operations, library/annotation REST write bodies (§7.3), and the extension bodies in §21 and §22. Unknown response fields: clients MUST ignore. |
+| Unknown request fields | Ignored except sync operations, library/annotation REST write bodies (§7.3), and the extension bodies in §21, §22 and §23. Unknown response fields: clients MUST ignore. |
 | Content types | `application/json`; errors `application/problem+json`; books `application/epub+zip`. |
 | Request body size | Ordinary requests (including JSON and web forms) are bounded before parsing by `BOOKSYNC_MAX_REQUEST_BODY_BYTES` (default 4194304 bytes / 4 MiB, preserving §7.3’s push allowance). Oversized declared lengths are rejected before reading; missing or understated lengths are bounded while reading, returning `413 payload_too_large` without draining the remainder. Streaming `POST /v1/books`, `POST /web/books/upload`, and `PATCH /v1/uploads/{id}` retain their existing file/chunk limits (§10). Route-specific smaller limits still apply. Clients split large sync batches when they receive 413. |
 | Client identification | Clients SHOULD send `Booksync-Client: <name>/<version> (sync <n>)`, e.g. `vreader-ios/0.4.0 (sync 1)`. |
@@ -1357,6 +1361,7 @@ The problem-type URI keeps the legacy `booksync` identifier for compatibility.
 | 415 | `unsupported_media_type` | |
 | 416 | `range_not_satisfiable` | |
 | 422 | `validation_failed`, `unknown_field`, `invalid_locator`, `invalid_epub`, `checksum_mismatch`, `op_id_reused` | Intent/report item errors are carried inside `200` (§21). |
+| 422 | `pref_limit_reached` | `PATCH /v1/prefs` only (§23.6) |
 | 426 | `client_too_old` | |
 | 429 | `rate_limited` | With `Retry-After` |
 | 500/503 | `internal`, `unavailable` | Clients back off exponentially (1 s → 5 min, jitter) |
@@ -2706,3 +2711,273 @@ All are **owner-may-flip**.
 | C9 | Reading progress never changes membership (§22.8). |
 | C10 | 200 collections, 5000 members, 500 ops, 256 KiB (§22.9). |
 | C11 | No automatic download or eviction (§22.9). |
+
+## 23. User preferences
+
+A preference is one setting of the reader app, such as the theme or the font
+size. Each user's preferences are stored on the server and synced between that
+user's devices. This section extends §5, §7, §9, §14 and §15.
+
+A server that implements §23 adds `prefs` to `features` in `GET /v1/server`.
+`/v1` and `sync_protocol = 1` do not change (§14). Values marked
+**owner-may-flip** are defaults, indexed in §23.9.
+
+### 23.1 Scope
+
+- Preferences belong to one **user**. There are no team or shared defaults. No
+  other user, teammates included, can read or write them, and they never
+  appear in `/v1/team/*`. `share_with_team` does not affect them, and neither
+  does joining or leaving a team.
+- The server stores values without interpreting them. It does not know which
+  keys exist, so a new app version can add a preference without a server
+  change.
+
+### 23.2 Data model
+
+A user's preferences are a set of entries, each identified by **(scope, key)**:
+
+| Part | Rule |
+| --- | --- |
+| `key` | Dotted and namespaced, lowercase ASCII, at least two segments: `^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$`, at most 128 characters. Examples: `reader.theme`, `library.sort`. |
+| `scope` | `global` (all the user's devices) or `device_type:<t>` (all the user's devices of that type). `<t>` matches `^[a-z][a-z0-9_]{0,31}$`. Clients use `phone` and `tablet`; later types need no server change. |
+| `value` | Any JSON value except `null`, at most 4096 bytes as compact UTF-8 JSON and at most 16 nested arrays/objects. Strings must be valid Unicode. |
+
+The same key in two scopes is two independent entries, each with its own value
+and `rev`.
+
+| Table | Columns | Constraints and indexes |
+| --- | --- | --- |
+| `user_prefs` | `user_id → users`, `scope text`, `key text`, `rev bigint`, `value json`, `device_id` (last writer), `updated_at`, `deleted_at` | PK `(user_id, scope, key)`; FK `(device_id, user_id) → devices`; index `(user_id, rev)`; `value` is null exactly when `deleted_at` is set |
+
+`user_prefs` is a per-user table (§5) without `tenant_id`. The migration is
+additive, with no backfill. Downgrade drops the table and its data.
+
+### 23.3 Which scope a key uses
+
+**The client decides** the scope of each key, and the server stores what it is
+sent. All clients of one user must agree, so they SHOULD follow this table:
+
+| Scope | Keys |
+| --- | --- |
+| `device_type:<t>` — anything about size or layout | `reader.font_size`, `reader.margins`, `reader.line_spacing`, `reader.paragraph_spacing`, `reader.letter_spacing`, `reader.word_spacing`, `reader.page_layout` (paged/scrolled), `reader.columns` |
+| `global` — everything else | `reader.theme`, `reader.font_family`, `reader.text_align`, `reader.gestures`, `tts.voice`, `tts.rate`, `library.sort`, `library.filter`, `library.auto_download`, … |
+
+A client reads a key by taking the first that exists: its own device type's
+entry, the `global` entry, the app's built-in default. It never uses another
+device type's entry.
+
+A client MUST ignore entries whose key it does not know, and treat a value of
+an unexpected type or range as absent. It MUST NOT delete or overwrite either
+of them unless the user changes that preference: they may come from a newer
+version of the app. To change the type or meaning of a value, use a new key.
+
+**Never synced.** Keep-awake and screen brightness belong to one physical
+device. Clients keep them local and MUST NOT send them. The server rejects any
+change, in any scope, to a key whose **last segment** is `keep_awake`,
+`brightness` or `screen_brightness` (`422 validation_failed`, with code
+`never_synced` in `errors`).
+
+### 23.4 Versions and conflicts
+
+Every entry has a `rev` from the server's one counter (§7.1). **The last write
+to reach the server wins, per entry.** A writer can add a precondition to find
+out that another device got there first.
+
+This fits better than the alternatives. One version for the whole set would
+make a font change on the phone conflict with a theme change on the tablet.
+Merging two values, as §8 does for notes, has no meaning for a setting. Per-entry
+revs are what collection memberships (§22.4) already use, and the precondition
+follows §8: a write is **stale** if the entry's `rev` is greater than the
+`base_rev` given, the last writer was another device, and the value differs.
+As in §8, a device's own earlier writes never make its later ones stale, so
+retrying after a lost response is safe, and no rule reads a client clock.
+
+A write that does not change the stored value allocates no `rev`.
+
+**Delete.** Deleting an entry resets the preference to its default. It leaves a
+tombstone with a new `rev`, so other devices learn of it, and follows the same
+conflict rule. Unlike an annotation, a deleted entry can be set again.
+
+### 23.5 REST API
+
+`GET` needs scope `read` and `PATCH` needs `write`. `device` and `api` tokens
+are allowed. `agent` tokens get `403 forbidden` on both routes (**P1,
+owner-may-flip**), though an agent that pulls the change feed sees its owner's
+preferences there. Both routes act only on the caller's own preferences; no
+parameter names a user.
+
+**Read.** `GET /v1/prefs` returns all live entries, in all scopes, in `rev`
+order. It is not paginated (an exception to §2).
+
+```http
+GET /v1/prefs
+
+200 OK
+ETag: "3107"
+{"prefs": [
+   {"key": "reader.theme", "scope": "global", "rev": 3101, "deleted": false,
+    "value": "sepia", "updated_at": "2026-12-10T09:00:00Z"},
+   {"key": "reader.font_size", "scope": "device_type:phone", "rev": 3102, "deleted": false,
+    "value": 18, "updated_at": "2026-12-10T09:00:00Z"}
+ ],
+ "epoch": "k3J9", "head_rev": 3107}
+```
+
+`GET /v1/prefs?since=<rev>` returns only entries with a greater `rev`,
+**including tombstones**, which have no `value` or `updated_at`:
+
+```json
+{"key": "reader.theme", "scope": "global", "rev": 3108, "deleted": true}
+```
+
+`since` is the `head_rev` of an earlier `GET /v1/prefs`, whose `epoch` must
+equal the one now returned; if it differs, discard the result and read again
+without `since`. `410 cursor_expired` also means to read again without `since`:
+`reason` is `pruned` if tombstones after `since` may have been pruned, or
+`epoch_changed` if `since` is ahead of the server. The entries of a read
+without `since` replace all synced entries the client holds.
+
+The `ETag` is the quoted `head_rev`. It may change when no preference did.
+
+**Write.** `PATCH /v1/prefs` sets and deletes 1–512 entries:
+
+```http
+PATCH /v1/prefs
+{"epoch": "k3J9",
+ "changes": [
+   {"key": "reader.theme", "scope": "global", "value": "dark", "base_rev": 3101},
+   {"key": "reader.font_size", "scope": "device_type:phone", "value": null, "base_rev": 3102}
+ ]}
+
+200 OK
+{"prefs": [
+   {"key": "reader.theme", "scope": "global", "rev": 3108, "deleted": false,
+    "value": "dark", "updated_at": "2026-12-10T09:05:00Z"},
+   {"key": "reader.font_size", "scope": "device_type:phone", "rev": 3109, "deleted": true}
+ ]}
+```
+
+| Field | Rule |
+| --- | --- |
+| `key`, `scope` | Required. An entry may appear only once per request. |
+| `value` | Required. `null` deletes the entry. Leaving `value` out is an error, not a delete. |
+| `base_rev` | Optional: the entry's `rev` the client last saw, or 0 if it never saw one. |
+| `epoch` | Optional: the `epoch` the `base_rev`s came from. Clients that sync SHOULD send it. |
+
+- The header `If-Match: "<rev>"` (for example, the `ETag` of a `GET`) is the
+  `base_rev` of every change that has none of its own. A change with neither
+  is unconditional. Any other form of `If-Match` is `400 bad_request`.
+- The response lists the resulting entries in request order. Deleting an entry
+  the server never had succeeds with `rev` 0. The response has no `head_rev`
+  because it would not be a valid `since`: another device may have written in
+  between.
+- The request is **all or nothing**. If any change is stale, nothing is written
+  and the answer is `409 precondition_failed`. `entity.prefs` holds the current
+  entry (or tombstone) for each stale change, and `errors` gives its index:
+
+```json
+{"title": "Precondition failed", "status": 409, "code": "precondition_failed", "…": "…",
+ "errors": [{"path": "changes[0]", "code": "conflict"}],
+ "entity": {"prefs": [{"key": "reader.theme", "scope": "global", "rev": 3105, "deleted": false,
+                       "value": "black", "updated_at": "2026-12-10T09:04:00Z"}]}}
+```
+
+- An `epoch` other than the server's, or a `base_rev` above `head_rev`, is
+  `410 cursor_expired` with `reason: "epoch_changed"` (as in §7.3).
+
+There is no push op for preferences: setting a value is idempotent, so they do
+not need `op_id`s (**P2, owner-may-flip**).
+
+### 23.6 Limits and errors
+
+| Limit (**P3, owner-may-flip**) | Value | Over the limit |
+| --- | --- | --- |
+| Key length | 128 characters | `422 validation_failed` |
+| Value size | 4096 bytes | `422 validation_failed` |
+| Value nesting | 16 | `422 validation_failed` |
+| Live entries per user, all scopes together | 512 | `422 pref_limit_reached` |
+| Changes per `PATCH` | 512 | `422 validation_failed` |
+| Request body | 256 KiB | `413 payload_too_large`; split the changes |
+
+Tombstones do not count as live entries. Unknown body fields are
+`422 unknown_field`. `errors[].code` is `never_synced` or `duplicate` for those
+cases and `invalid` for other bad fields. An error never echoes request values,
+and a request that fails writes nothing.
+
+As in §22.9, writes re-check the token, device and user after taking the write
+lock. Values are untrusted input to the client.
+
+### 23.7 Change feed and resync
+
+`GET /v1/sync/changes` (§7.2) includes the caller's preferences, tombstones
+too, as a new change type. A device that already pulls the feed learns of
+changes at no extra cost, so a syncing client SHOULD rely on the feed and use
+`GET /v1/prefs` only for the first load. `since` is for scripts.
+
+```json
+{"type": "pref", "id": "b4d2…", "rev": 3108, "deleted": false,
+ "data": {"key": "reader.theme", "scope": "global", "value": "dark",
+          "updated_at": "2026-12-10T09:05:00Z"}}
+{"type": "pref", "id": "77c0…", "rev": 3109, "deleted": true,
+ "data": {"key": "reader.font_size", "scope": "device_type:phone"}}
+```
+
+- `id` is an opaque UUID, stable for one user's `(scope, key)`. Clients key
+  entries on `(scope, key)`.
+- Older clients skip the type (§14).
+- Tombstones are pruned like all others and count toward `min_valid_rev` (§9).
+- On every full resync (§9), the snapshot contains all live preferences. Synced
+  entries missing from it are deleted locally, except after `epoch_changed`
+  and `tenant_and_epoch_changed` (a restored server may have lost them; they
+  are the user's own, whatever the tenant). Then the client keeps them and
+  sends them again with `base_rev` 0, along with its pending changes, also
+  with `base_rev` 0, and the new `epoch`.
+
+### 23.8 Client behaviour
+
+1. **Reading never waits.** The client reads preferences from its local store,
+   which holds each entry's value and server `rev`, and works offline.
+2. **Applying.** Pulled preferences are stored at once but take effect only
+   when a book is **next opened or the app next comes to the foreground, never
+   mid-read**: the page the user is reading must not reflow or change colour
+   because of another device. The server does not enforce this. A change the
+   user makes on this device applies immediately.
+3. **Recording a change.** In one local transaction, store the new value and
+   mark the entry pending, with the `rev` it had then as its `base_rev` (0 if
+   none). Later edits to a pending entry replace its value and keep that
+   `base_rev`, so a slider needs one pending entry, not one per step.
+4. **Sending.** In the §16.5 loop, send pending entries with `PATCH` before
+   pulling, including `epoch`; also a few seconds after the last edit. On
+   `200`, store each returned `rev`, and clear the pending mark unless the user
+   changed the entry again after the request was sent (then the returned `rev`
+   becomes its `base_rev`).
+5. **Conflict (`409`).** Adopt the entries in `entity.prefs`, clear their
+   pending marks, and resend the rest. The other device's value wins; there is
+   nothing to ask the user. Adopted values follow rule 2.
+6. **Pulled entries.** Ignore a row whose `rev` is not greater than the stored
+   one. If the entry is pending, keep the local value and its `base_rev`; the
+   next `PATCH` settles it. A tombstone removes the entry, so §23.3's lookup
+   applies.
+7. **Other errors.** On `410`, resync (§23.7). After `422`, drop the changes
+   named in `errors` from the pending set, keep their values locally, and
+   resend the rest; on `pref_limit_reached`, keep the values local and log it.
+8. **First use.** When the client gains this feature, or first sees `prefs`
+   advertised, or signs in: `GET /v1/prefs`, adopt every entry it knows, then
+   send the local preferences the user had changed from their defaults and the
+   server lacks, with `base_rev` 0. No full feed resync is needed, because this
+   read supplies any rows the cursor has already passed.
+9. **Reset.** "Reset to default" sends `value: null`.
+10. **Old servers.** Without `prefs` in `features`, keep changes pending
+    locally and do not call these routes.
+11. **Accounts.** Preferences are partitioned per account like other synced
+    state (§16.9).
+
+### 23.9 Default index
+
+All are **owner-may-flip**.
+
+| ID | Default |
+| --- | --- |
+| P1 | `agent` tokens cannot use the preference routes (§23.5). |
+| P2 | `PATCH /v1/prefs` is the only way to write; there is no push op (§23.5). |
+| P3 | 128-character keys, 4 KiB values, 512 entries per user (§23.6). |

@@ -16,11 +16,13 @@ from booksync.models import (
     Position,
     SyncState,
     User,
+    UserPref,
 )
 from booksync.sync.collections import collection_entity, member_entity
 from booksync.sync.cursors import decode_cursor, encode_cursor, validate_cursor
 from booksync.sync.entities import annotation_entity, book_state_entity
 from booksync.sync.positions import serialize_position
+from booksync.sync.prefs import pref_entity
 
 
 def feed_branches(user_id: UUID, tenant_id: UUID) -> list:
@@ -53,6 +55,10 @@ def feed_branches(user_id: UUID, tenant_id: UUID) -> list:
         ),
         select(literal("book_state"), BookState.book_id, BookState.rev).where(
             BookState.user_id == user_id
+        ),
+        # Prefs have no UUID of their own; they too are found by revision.
+        select(literal("pref"), UserPref.user_id, UserPref.rev).where(
+            UserPref.user_id == user_id
         ),
     ]
 
@@ -148,6 +154,15 @@ def pull_changes(
                 )
             ):
                 collection_entities[collection.rev] = collection_entity(collection)
+        pref_revs = [row.rev for row in rows[:limit] if row.type == "pref"]
+        prefs = {}
+        if pref_revs:
+            for pref in session.scalars(
+                select(UserPref).where(
+                    UserPref.user_id == user_id, UserPref.rev.in_(pref_revs)
+                )
+            ):
+                prefs[pref.rev] = pref_entity(pref)
         for row in rows[:limit]:
             if row.type == "book":
                 book = books[row.id]
@@ -162,6 +177,8 @@ def pull_changes(
                 )
             elif row.type in {"collection", "collection_member"}:
                 changes.append(collection_entities[row.rev])
+            elif row.type == "pref":
+                changes.append(prefs[row.rev])
             elif row.type == "position":
                 changes.append(positions[row.id])
             else:

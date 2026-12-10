@@ -35,6 +35,7 @@ def test_server(client: TestClient) -> None:
             "agent_tokens",
             "device_library_management",
             "collections",
+            "prefs",
         ],
     }
 
