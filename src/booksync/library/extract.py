@@ -13,6 +13,7 @@ from booksync.epub.metadata import MAX_COVER_SIZE, EpubMetadata, extract_metadat
 from booksync.library.cleanup import clean_metadata
 from booksync.models import Blob, Book
 from booksync.storage import BlobStore, IncomingBlob
+from booksync.sync.edits import MAX_AUTHOR_FIELD_LENGTH, MAX_AUTHORS
 from booksync.sync.revisions import allocate_rev, lock_sync_state
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,17 @@ class StoredCover:
     sha256: str
     size: int
     media_type: str
+
+
+def bounded_authors(authors: list[dict]) -> list[dict]:
+    """Truncate hostile or broken OPF authors to the REST/push limits."""
+    result = [
+        {key: value[:MAX_AUTHOR_FIELD_LENGTH] for key, value in author.items()}
+        for author in authors[:MAX_AUTHORS]
+    ]
+    if len(authors) > MAX_AUTHORS or result != authors:
+        logger.info("Truncated extracted authors to %d entries", MAX_AUTHORS)
+    return result
 
 
 @dataclass
@@ -37,7 +49,7 @@ class Extracted:
         return {
             "title": title,
             "sort_title": meta.sort_title or title,
-            "authors": meta.authors,
+            "authors": bounded_authors(meta.authors),
             "language": meta.language,
             "publisher": meta.publisher,
             "published": meta.published,

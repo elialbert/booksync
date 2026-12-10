@@ -314,9 +314,16 @@ stroke (Q22, §18). Multiple `ink` records may exist on the same page.
 
 `kind`, `book_id` and `client_created_at` are immutable after creation
 (`rejected`, `immutable_field`); resubmitting the same value is allowed.
-Annotation titles and book short text (title, series, language, author
-names/sort names/roles, and individual tags) are limited to 1024 characters;
-book descriptions are limited to 64 KiB of UTF-8 text.
+Annotation titles and book short text (title, series, language) are limited to
+1024 characters; book descriptions are limited to 64 KiB of UTF-8 text.
+
+**Book metadata caps.** A book has at most 64 `tags` (`MAX_TAGS`) and 32
+`authors` (`MAX_AUTHORS`); each tag and each author `name`, `sort_name` and
+`role` is at most 256 characters (`MAX_TAG_LENGTH`, `MAX_AUTHOR_FIELD_LENGTH`).
+Client-sent values over a limit (REST `PATCH`, push `book/update`) are rejected
+(`422 validation_failed` / `rejected`); a concurrent tag union that would exceed
+64 is likewise rejected. Authors extracted from an uploaded EPUB's OPF are
+silently truncated to the same limits (an info-level log line records it).
 
 ### 5.1 Migration from the household model
 
@@ -1095,7 +1102,7 @@ where noted in §3.1).
 | `GET /v1/books?q=&tag=&removed=false&sort=title\|added\|recent&limit=&page_token=` | List the caller's tenant library. `q` matches title, author, series. `sort=recent` uses the caller's positions. |
 | `GET /v1/books/{id}` | One book in the caller's tenant, with the caller's `position` and `favorite` embedded (`favorite: false` when the caller has no book state row). |
 | `PATCH /v1/books/{id}` | Edit metadata (any member of the tenant). A `favorite` field in the body writes the caller's book state in the same transaction (last-writer-wins: `If-Match` applies to the book row only); changing both the book and the book state allocates two consecutive revs. The response embeds `favorite` like `GET`. `409 precondition_failed` with the current row when `If-Match` is stale and a field conflicts. |
-| `DELETE /v1/books/{id}` | Soft remove for the caller's tenant: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed. `?purge=true` purges within the caller's tenant, tombstoning every live position, book state and annotation on it in that tenant (with global blob GC across all tenants); requires a `device`-kind token (`403 forbidden`). |
+| `DELETE /v1/books/{id}` | Soft remove for the caller's tenant: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed A stale `If-Match` returns `409 precondition_failed` with the current row (`entity`) when `removed` was changed by another device after that revision (§8, same rule as `PATCH`); a stale `If-Match` with no conflicting `removed` change still applies, per field-level merge. `?purge=true` purges within the caller's tenant, tombstoning every live position, book state and annotation on it in that tenant (with global blob GC across all tenants); requires a `device`-kind token (`403 forbidden`). |
 | `GET /v1/books/{id}/positions` | The caller's current position plus each of the caller's devices' last reported position (for "furthest read"). Caller-only. |
 | `GET /v1/books/{id}/team/positions` | Read-only current positions of eligible teammates (`user_id != caller.id`, `share_with_team = true`, `disabled_at IS NULL`) on this book (scope `read`). |
 | `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `kind` accepts `highlight`, `note`, `bookmark`, `ink`. `?format=markdown` exports (for `ink`, emits a brief summary with color, stroke count and location). Caller-only. |

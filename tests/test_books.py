@@ -498,3 +498,40 @@ def test_content_disposition_sanitizes_untrusted_filename(
     for forbidden in ['"', "\r", "\n", "/", "\\"]:
         assert forbidden not in decoded
     assert "injected" not in response.headers
+
+
+def test_upload_with_many_authors_is_stored_truncated(
+    client, library_users, epub_factory
+):
+    from epub_builders import OPF_PATH, opf
+
+    creators = "".join(f"<dc:creator>Author {n}</dc:creator>" for n in range(60))
+    data = epub_factory(
+        overrides={OPF_PATH: opf(f"<dc:title>Many</dc:title>{creators}")}
+    )
+    book = post_book(client, library_users[0], data).json()["book"]
+    assert len(book["authors"]) == 32
+
+
+def test_delete_stale_if_match_conflict_returns_current_row(
+    client, library_users, epub_factory
+):
+    first, second = library_users
+    book = post_book(client, first, epub_factory()).json()["book"]
+    path = f"/v1/books/{book['id']}"
+    stale = f'"{book["rev"]}"'
+    # Another device un-removes/edits the same field after `stale`.
+    assert client.delete(path, headers=first.headers).status_code == 204
+    post_book(client, first, epub_factory())  # re-upload restores (new rev)
+    current = client.get(path, headers=first.headers).json()
+    assert current["rev"] > book["rev"] and current["removed"] is False
+    response = client.delete(path, headers={**second.headers, "If-Match": stale})
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "precondition_failed"
+    assert body["entity"]["rev"] == current["rev"]
+    fresh = f'"{current["rev"]}"'
+    assert (
+        client.delete(path, headers={**second.headers, "If-Match": fresh}).status_code
+        == 204
+    )
