@@ -552,8 +552,9 @@ ordered by `rev`, up to `limit` (max 1000).
   user).
 - `book.data` fields: `title`, `sort_title`, `authors`, `language`,
   `publisher`, `published`, `description`, `identifiers`, `series`,
-  `series_index`, `tags`, `removed`, `file`, `cover_url` (`null`
-  when there is no cover), `search_index`, `created_at`, `updated_at`.
+  `series_index`, `tags`, `removed`, `file` (`null` when the book has no EPUB),
+  `cover_url` (`null` when there is no cover), `search_index` (`null` when
+  there is no EPUB to index), `created_at`, `updated_at`.
 - `epoch` and `tenant_id` are returned in every pull response. The client
   stores both **with the cursor, in the same local transaction**, sends the
   stored `epoch` on push (§7.3), and compares the stored `tenant_id` against
