@@ -1,7 +1,7 @@
 ---
 id: 0036
 title: Sync user preferences (spec + server)
-owner: unclaimed
+owner: claude-opus (coordinator t1b)
 depends-on: none
 branch: task/36-prefs-sync
 spec: docs/specs/sync-protocol.md (new section 23)
