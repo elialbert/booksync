@@ -46,8 +46,22 @@ def redact(text: str) -> str:
     return _SECRET_RE.sub("[redacted]", text)
 
 
+def redact_data(value: Any) -> Any:
+    """Redact every string in a JSON-able structure (before serializing)."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [redact_data(v) for v in value]
+    if isinstance(value, dict):
+        return {redact(str(k)): redact_data(v) for k, v in value.items()}
+    return value
+
+
 class CliError(Exception):
     """A user-facing failure; exit code 2."""
+
+    # True when an earlier attempt of the request may have been processed.
+    uncertain = False
 
 
 # --------------------------------------------------------------------- config
@@ -137,6 +151,7 @@ class Api:
         headers = {"Authorization": f"Bearer {self.config.token}"}
         redirects = 0
         attempts = 0
+        uncertain = False
         while True:
             try:
                 response = self.client.request(
@@ -151,10 +166,13 @@ class Api:
                 # The request may or may not have been processed; callers send
                 # idempotent op_ids, so resend the identical payload.
                 attempts += 1
+                uncertain = True
                 if attempts >= MAX_ATTEMPTS:
-                    raise CliError(
+                    failure = CliError(
                         f"Network error talking to the server ({type(error).__name__})."
-                    ) from None
+                    )
+                    failure.uncertain = True
+                    raise failure from None
                 self._log(f"network error ({type(error).__name__}); retrying")
                 _sleep(2**attempts)
                 continue
@@ -183,15 +201,20 @@ class Api:
                     )
             elif response.status_code in (500, 502, 503, 504):
                 retry_after = 2 ** (attempts + 1)
+                uncertain = True
             if retry_after is not None:
                 attempts += 1
                 if attempts >= MAX_ATTEMPTS:
-                    raise _http_error(response)
+                    failure = _http_error(response)
+                    failure.uncertain = uncertain
+                    raise failure
                 self._log(f"waiting {retry_after}s before retrying")
                 _sleep(retry_after)
                 continue
             if response.status_code >= 400:
-                raise _http_error(response)
+                failure = _http_error(response)
+                failure.uncertain = uncertain
+                raise failure
             if response.status_code == 204 or not response.content:
                 return None
             try:
@@ -358,7 +381,10 @@ def resolve_books(api: Api, names: list[str]) -> list[str]:
 
 
 def emit(args: argparse.Namespace, data: Any, text: str) -> None:
-    print(redact(json.dumps(data, indent=2) if args.json else text))
+    if args.json:
+        print(json.dumps(redact_data(data), indent=2))
+    else:
+        print(redact(text))
 
 
 def author_names(book: dict) -> list[str]:
@@ -504,7 +530,11 @@ def cmd_intent(api: Api, args: argparse.Namespace, state: str | None) -> int:
             fatal = error
             # A whole-request 4xx applied nothing; anything else (timeout, 5xx)
             # may have committed, so its outcome is unknown.
-            applied_nothing = isinstance(error, HttpProblem) and error.status < 500
+            applied_nothing = (
+                isinstance(error, HttpProblem)
+                and error.status < 500
+                and not error.uncertain
+            )
             for item in batch:
                 results.append(
                     {

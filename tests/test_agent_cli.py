@@ -683,3 +683,43 @@ def test_real_app_title_resolution(
     assert code == 2 and "no title exactly" in err and "Shared Title Two" in err
     code, out, err = run_real(client, alpha, monkeypatch, capsys, ["pin", "Zzz"])
     assert code == 2 and "No book matches" in err
+
+
+def test_json_output_stays_valid_when_redacting(fake, capsys):
+    fake.post_responses = [
+        httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "book_id": BOOK_A,
+                        "status": "rejected",
+                        "error": {"detail": f"sent Bearer {TOKEN}"},
+                    }
+                ]
+            },
+        )
+    ]
+    assert fake.run(["pin", BOOK_A, "--json"]) == 1
+    out = capsys.readouterr().out
+    assert TOKEN not in out
+    data = json.loads(out)  # still valid JSON
+    assert "[redacted]" in data["results"][0]["error"]["detail"]
+
+
+def test_timeout_then_403_is_unknown_not_not_applied(fake, capsys):
+    calls = []
+
+    def handler(request):
+        if request.method == "POST":
+            calls.append(json.loads(request.content))
+            if len(calls) == 1:
+                raise httpx.ReadTimeout("slow")
+            return httpx.Response(403, json={"code": "forbidden", "detail": "no"})
+        return fake(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert main(["pin", BOOK_A, "--json"], client=client) == 2
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert [r["status"] for r in results] == ["unknown"]
+    assert calls[0] == calls[1]
