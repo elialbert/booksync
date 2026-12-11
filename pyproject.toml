@@ -10,6 +10,7 @@ dependencies = [
     "defusedxml>=0.7,<1",
     "fastapi>=0.115,<1",
     "fastapi-swagger>=0.4,<0.5",
+    "httpx>=0.28,<1",
     "jinja2>=3.1,<4",
     "psycopg[binary]>=3.2,<4",
     "pydantic-settings>=2.7,<3",
@@ -20,13 +21,13 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28,<1",
     "pytest>=8,<10",
     "ruff>=0.9,<1",
 ]
 
 [project.scripts]
 booksync = "booksync.cli:main"
+shpindex-agent = "booksync.agent_cli:entry"
 
 [build-system]
 requires = ["uv_build>=0.9,<1"]
