@@ -52,7 +52,7 @@ class Fake:
             },
         ]
         self.books = [
-            {"id": BOOK_A, "title": "Dune", "authors": ["Frank Herbert"]},
+            {"id": BOOK_A, "title": "Dune", "authors": [{"name": "Frank Herbert"}]},
             {"id": BOOK_B, "title": "Dune Messiah", "authors": []},
         ]
         self.items = [
@@ -94,6 +94,12 @@ class Fake:
             return httpx.Response(200, json={"items": found, "next_page_token": None})
         if path.endswith("/library") and request.method == "GET":
             self.library_hits += 1
+            if self.library_changed_once and not q.get("page_token"):
+                stale = {**self.items[0], "desired": desired("pinned", 9)}
+                page = self._page([stale], "p2")
+                return httpx.Response(
+                    200, json={**page.json(), "epoch": "stale", "head_rev": 0}
+                )
             if q.get("page_token") == "p2":
                 if self.library_changed_once:
                     self.library_changed_once = False
@@ -105,8 +111,6 @@ class Fake:
                         },
                     )
                 return self._page(self.items[1:], None)
-            if self.library_changed_once:
-                return self._page(self.items[:1], "p2")
             return self._page(self.items, None)
         if path.endswith("/library/desired") and request.method == "POST":
             body = json.loads(request.content)
@@ -238,12 +242,87 @@ def test_batch_failure_stops_and_exits_2(fake, capsys):
     ]
     assert fake.run(["pin", *ids]) == 2
     assert len(fake.posts) == 2
-    assert "not_sent" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert out.count("not_applied") == 50 and "unknown" not in out
+
+
+def test_unknown_outcome_vs_not_attempted(fake, capsys):
+    ids = [str(uuid.uuid4()) for _ in range(150)]
+    fake.post_responses = [httpx.Response(503, json={}) for _ in range(10)]
+    assert fake.run(["pin", *ids, "--json"]) == 2
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert [r["status"] for r in results] == ["unknown"] * 100 + ["not_attempted"] * 50
+    sent = {i["op_id"] for i in fake.posts[0]["items"]}
+    assert {r["op_id"] for r in results[:100]} == sent
+    assert len(fake.posts) == 4  # retried with the same payload, then gave up
+    assert all(p == fake.posts[0] for p in fake.posts)
+
+
+def test_retry_keeps_op_ids_after_5xx_and_network_error(fake, capsys):
+    fake.post_responses = [httpx.Response(503, json={})]
+    assert fake.run(["pin", BOOK_A]) == 0
+    assert len(fake.posts) == 2 and fake.posts[0] == fake.posts[1]
+    capsys.readouterr()
+    calls = []
+
+    def handler(request):
+        if request.method == "POST":
+            calls.append(json.loads(request.content))
+            if len(calls) == 1:
+                raise httpx.ReadTimeout("slow")
+        return fake(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert main(["pin", BOOK_A], client=client) == 0
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def test_server_text_is_redacted(fake, capsys):
+    fake.post_responses = [
+        httpx.Response(
+            400, json={"code": "bad_request", "detail": f"bad header Bearer {TOKEN}"}
+        )
+    ]
+    assert fake.run(["pin", BOOK_A]) == 2
+    streams = capsys.readouterr()
+    assert TOKEN not in streams.err + streams.out
+    assert "[redacted]" in streams.err
+    fake.post_responses = [
+        httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "book_id": BOOK_A,
+                        "status": "rejected",
+                        "error": {"detail": f"echo {TOKEN}"},
+                    }
+                ]
+            },
+        )
+    ]
+    assert fake.run(["pin", BOOK_A]) == 1
+    streams = capsys.readouterr()
+    assert TOKEN not in streams.err + streams.out
+
+
+def test_argparse_errors_do_not_echo_values(capsys):
+    for argv in (["pin", "--token", TOKEN], ["--bogus", TOKEN], [TOKEN]):
+        with pytest.raises(SystemExit) as exit_:
+            main(argv)
+        assert exit_.value.code == 2
+        streams = capsys.readouterr()
+        assert TOKEN not in streams.err + streams.out
 
 
 def test_paging_restart_on_library_changed(fake, capsys):
     fake.library_changed_once = True
-    assert fake.run(["library"]) == 0
+    fake.items[0]["desired"] = desired("pinned", 1)
+    assert fake.run(["library", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    # stale page discarded: fresh epoch, fresh revision, no duplicates
+    assert data["epoch"] == "e1"
+    assert [(i["book_id"], i["desired"]["rev"]) for i in data["items"]] == [(BOOK_A, 1)]
     assert fake.library_hits == 3  # page 1, page 2 (409), restart: page 1
 
 
@@ -297,6 +376,44 @@ def test_status_pending_then_outcome(fake, capsys):
     fake.items[0]["on_device"]["desired_rev"] = 4
     fake.run(["status"])
     assert "pending until app foreground" in capsys.readouterr().out
+
+
+def test_activity_intent_cleared(fake, monkeypatch, capsys):
+    def handler(request):
+        if request.url.path.endswith("/activity"):
+            return httpx.Response(
+                200,
+                json={
+                    "events": [
+                        {
+                            "event": "intent_cleared",
+                            "actor": "agent",
+                            "book_id": BOOK_A,
+                            "desired_rev": 2,
+                            "created_at": "t",
+                        }
+                    ],
+                    "next_page_token": None,
+                },
+            )
+        return fake(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert main(["activity"], client=client) == 0
+    assert "Dune: agent cleared the intent (rev 2)" in capsys.readouterr().out
+
+
+def test_authors_as_strings_still_listed(fake, capsys):
+    fake.books[0]["authors"] = ["Frank Herbert"]
+    fake.books.append({"id": str(uuid.uuid4()), "title": "Dune", "authors": []})
+    assert fake.run(["pin", "Dune"]) == 2
+    assert "Frank Herbert" in capsys.readouterr().err
+
+
+def test_ambiguous_title_lists_object_authors(fake, capsys):
+    fake.books.append({"id": str(uuid.uuid4()), "title": "Dune", "authors": []})
+    assert fake.run(["pin", "Dune"]) == 2
+    assert "Frank Herbert" in capsys.readouterr().err
 
 
 def test_activity(fake, capsys):

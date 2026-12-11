@@ -71,3 +71,7 @@ app foreground".
 | 0 | Success; every item applied. |
 | 1 | Some items were not applied (conflict, gone, rejected). |
 | 2 | Usage, configuration, unresolved title/device, network or server error. |
+
+## Failure statuses and redaction
+
+If a batch fails, each item reports `not_applied` (the server refused the whole request), `unknown` (the request may have reached the server; the op_id is shown, so check `status` before re-running) or `not_attempted` (an earlier batch failed). Retries reuse the same op_ids. Server-provided text is redacted of the token and any `Bearer` value before printing, and argument errors never echo argument values.

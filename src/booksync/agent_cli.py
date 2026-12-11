@@ -14,6 +14,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -34,6 +35,15 @@ MAX_REDIRECTS = 3
 PENDING = "pending until app foreground"
 
 _sleep = time.sleep  # patched in tests
+_secrets: set[str] = set()
+_SECRET_RE = re.compile(r"(?i)bearer\s+\S+|bks_[A-Za-z0-9_\-]+")
+
+
+def redact(text: str) -> str:
+    """Scrub the token and anything bearer-shaped from text we print."""
+    for secret in _secrets:
+        text = text.replace(secret, "[redacted]")
+    return _SECRET_RE.sub("[redacted]", text)
 
 
 class CliError(Exception):
@@ -47,6 +57,7 @@ class Config:
     def __init__(self, url: str, token: str, verbose: bool = False):
         self.url = url.rstrip("/")
         self.token = token
+        _secrets.add(token)
         self.verbose = verbose
 
 
@@ -116,7 +127,7 @@ class Api:
 
     def _log(self, text: str) -> None:
         if self.config.verbose:
-            print(text, file=sys.stderr)
+            print(redact(text), file=sys.stderr)
 
     def request(
         self, method: str, path: str, *, params: dict | None = None, body: Any = None
@@ -137,9 +148,16 @@ class Api:
                     follow_redirects=False,
                 )
             except httpx.HTTPError as error:
-                raise CliError(
-                    f"Network error talking to the server ({type(error).__name__})."
-                ) from None
+                # The request may or may not have been processed; callers send
+                # idempotent op_ids, so resend the identical payload.
+                attempts += 1
+                if attempts >= MAX_ATTEMPTS:
+                    raise CliError(
+                        f"Network error talking to the server ({type(error).__name__})."
+                    ) from None
+                self._log(f"network error ({type(error).__name__}); retrying")
+                _sleep(2**attempts)
+                continue
             self._log(f"{method} {path} -> {response.status_code}")
             if response.is_redirect:
                 redirects += 1
@@ -330,7 +348,7 @@ def resolve_books(api: Api, names: list[str]) -> list[str]:
         lines = [f"{name!r} {head}; candidates:"]
         lines += [
             f"  {b['id']}  {b['title']}"
-            + (f" — {', '.join(b['authors'])}" if b.get("authors") else "")
+            + (f" — {', '.join(author_names(b))}" if author_names(b) else "")
             for b in shown[:10]
         ]
         problems.append("\n".join(lines))
@@ -340,7 +358,16 @@ def resolve_books(api: Api, names: list[str]) -> list[str]:
 
 
 def emit(args: argparse.Namespace, data: Any, text: str) -> None:
-    print(json.dumps(data, indent=2) if args.json else text)
+    print(redact(json.dumps(data, indent=2) if args.json else text))
+
+
+def author_names(book: dict) -> list[str]:
+    names = []
+    for author in book.get("authors") or []:
+        name = author.get("name") if isinstance(author, dict) else author
+        if name:
+            names.append(str(name))
+    return names
 
 
 def short(book_id: str) -> str:
@@ -475,8 +502,25 @@ def cmd_intent(api: Api, args: argparse.Namespace, state: str | None) -> int:
             )
         except CliError as error:
             fatal = error
-            for item in items[start:]:
-                results.append({"book_id": item["book_id"], "status": "not_sent"})
+            # A whole-request 4xx applied nothing; anything else (timeout, 5xx)
+            # may have committed, so its outcome is unknown.
+            applied_nothing = isinstance(error, HttpProblem) and error.status < 500
+            for item in batch:
+                results.append(
+                    {
+                        "book_id": item["book_id"],
+                        "op_id": item["op_id"],
+                        "status": "not_applied" if applied_nothing else "unknown",
+                    }
+                )
+            for item in items[start + BATCH :]:
+                results.append(
+                    {
+                        "book_id": item["book_id"],
+                        "op_id": item["op_id"],
+                        "status": "not_attempted",
+                    }
+                )
             break
         results.extend(response["results"])
     verb = {"pinned": "pin", "evicted": "evict", None: "clear"}[state]
@@ -489,8 +533,15 @@ def cmd_intent(api: Api, args: argparse.Namespace, state: str | None) -> int:
             detail = (r.get("error") or {}).get("detail", "")
         elif r["status"] == "gone":
             detail = "book not found in your library"
-        elif r["status"] == "not_sent":
-            detail = "not sent (request failed)"
+        elif r["status"] == "not_applied":
+            detail = "the server refused the whole request; nothing applied"
+        elif r["status"] == "unknown":
+            detail = (
+                f"outcome unknown (op_id {r['op_id']}); check `status` "
+                "before running again"
+            )
+        elif r["status"] == "not_attempted":
+            detail = "not attempted (an earlier batch failed)"
         elif r["status"] == "applied":
             detail = "intent cleared" if state is None else f"{verb}: {PENDING}"
         lines.append(
@@ -564,8 +615,14 @@ def cmd_activity(api: Api, args: argparse.Namespace) -> int:
     lines = []
     for e in events:
         if e["event"] == "intent_set":
-            state = e.get("desired_state") or "cleared"
-            what = f"{e['actor']} set {state} (rev {e['desired_rev']})"
+            what = (
+                f"{e['actor']} set {e.get('desired_state') or 'cleared'} "
+                f"(rev {e['desired_rev']})"
+            )
+        elif e["event"] == "intent_cleared":
+            what = f"{e['actor']} cleared the intent (rev {e['desired_rev']})"
+        elif e["event"] != "device_report":
+            what = f"{e['event']} (rev {e.get('desired_rev')})"
         else:
             what = (
                 f"device reported {e.get('outcome')}"
@@ -586,8 +643,15 @@ def cmd_activity(api: Api, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------- main
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):  # never echo argv values (could be a secret)
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: invalid arguments (see --help)", file=sys.stderr)
+        sys.exit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="shpindex-agent",
         description="Manage which books are on a phone (spec §21.9). "
         "Exit codes: 0 all applied, 1 some items not applied, "
@@ -641,7 +705,7 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             return cmd_status(api, args)
         return cmd_activity(api, args)
     except CliError as error:
-        print(f"error: {error}", file=sys.stderr)
+        print(f"error: {redact(str(error))}", file=sys.stderr)
         return 2
 
 
