@@ -1,9 +1,9 @@
 ---
 id: 37
 title: Agent CLI for the device library (spec §21.9)
-owner:
+owner: claude (coordinator t1b)
 depends-on: none
-branch:
+branch: task/37-agent-cli
 ---
 
 # 37 Agent CLI for the device library
