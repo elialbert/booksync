@@ -136,6 +136,11 @@ positions, manage devices and API tokens, and see your team and toggle sharing.
 Serve it over HTTPS in production (see Reverse proxies) so the session cookie is
 marked `Secure`. Design notes are in section 20 of the protocol spec.
 
+## Agent CLI
+
+`shpindex-agent` pins and evicts books on a phone through an agent token; see
+[docs/agent-cli.md](docs/agent-cli.md).
+
 ## Reverse proxies
 
 Use HTTPS for deployments outside a trusted LAN. Login permits 10 failed
