@@ -1,7 +1,7 @@
 ---
 id: 38
 title: Server robustness bundle 2 (no-EPUB books, web device name, proxy proto, spool check, budget lock)
-owner: unassigned
+owner: claude (coordinator t1b)
 depends-on: none
 branch: task/38-robustness-2
 ---
