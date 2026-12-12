@@ -61,7 +61,9 @@ def download_book(
     if_range: str | None,
     if_none_match: str | None,
 ) -> Response:
-    file = next(file for file in book.files if file.role == "epub")
+    file = next((file for file in book.files if file.role == "epub"), None)
+    if file is None:
+        raise ApiError(404, "not_found", "Not found", "The book has no EPUB file.")
     sha256, size = file.blob_sha256, file.blob.size
     etag = f'"sha256:{sha256}"'
     digest = base64.b64encode(bytes.fromhex(sha256)).decode()
