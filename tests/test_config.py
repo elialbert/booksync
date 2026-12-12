@@ -95,3 +95,23 @@ def test_trusted_proxies_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BOOKSYNC_TRUSTED_PROXIES", '["not-an-ip"]')
     with pytest.raises(ValidationError):
         Settings()
+
+
+@pytest.mark.parametrize(
+    "spool", ["/srv/data", "/srv/data/convert", "/srv", "/srv/data/../data"]
+)
+def test_convert_spool_dir_must_not_overlap_data_dir(
+    monkeypatch: pytest.MonkeyPatch, spool: str
+) -> None:
+    monkeypatch.setenv("BOOKSYNC_DATA_DIR", "/srv/data")
+    monkeypatch.setenv("BOOKSYNC_CONVERT_SPOOL_DIR", spool)
+    with pytest.raises(ValidationError, match="convert_spool_dir"):
+        Settings()
+
+
+def test_convert_spool_dir_outside_data_dir_is_fine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BOOKSYNC_DATA_DIR", "/srv/data")
+    monkeypatch.setenv("BOOKSYNC_CONVERT_SPOOL_DIR", "/var/lib/shpindex/convert")
+    assert Settings().convert_spool_dir == Path("/var/lib/shpindex/convert")

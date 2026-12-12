@@ -1,5 +1,6 @@
 import hashlib
 import shutil
+import signal
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -235,6 +236,10 @@ def test_original_precheck_rechecked_under_lock(
     assert converted.calls == 2
 
 
+def _queue_timeout_hang(signum, frame):
+    pytest.fail("queue timeout did not fire within 30 s (would hang)")
+
+
 @pytest.mark.parametrize("path", ["single", "resumable"])
 def test_converter_queue_timeout_is_retryable(client, library_users, path):
     converter = SocketConverter(client.app.state.settings)
@@ -244,9 +249,14 @@ def test_converter_queue_timeout_is_retryable(client, library_users, path):
     # setup under suite load, letting conversion reach an absent worker (422).
     # Semaphore.acquire has its own bounded timeout, so no release timer is needed.
     converter.slots.acquire()
+    # Safety net: a regression must fail the test, not hang the suite.
+    previous = signal.signal(signal.SIGALRM, _queue_timeout_hang)
+    signal.alarm(30)
     try:
         response = send(client, library_users[0], path=path)
     finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
         converter.slots.release()
     assert response.status_code == 503, response.text
     assert response.headers["Retry-After"] == "1"

@@ -169,7 +169,11 @@ def reextract_books(engine: Engine, data_dir: Path) -> ReextractSummary:
         summary.checked += 1
         with Session(engine) as session:
             book = session.get(Book, book_id)
-            file = next(file for file in book.files if file.role == "epub")
+            file = next((file for file in book.files if file.role == "epub"), None)
+            if file is None:
+                logger.warning("Book %s: no EPUB file", book_id)
+                summary.failed += 1
+                continue
             path = store.path(file.blob_sha256)
             filename = file.filename
             session.rollback()

@@ -201,6 +201,18 @@ def library_reading_data(
         ]
         if len(identical) > 1:
             labels[member_id] += f" {identical.index(member_id) + 1}"
+    # A numbered label can still equal another member's prefix label ("Eli 1"
+    # vs a user named "Eli 1"); bump the later one until every label is unique.
+    seen: set[str] = set()
+    for member_id, _ in members:
+        label = labels[member_id]
+        taken = seen | {v for k, v in labels.items() if k != member_id}
+        base, n = label, 1
+        while label in taken:
+            n += 1
+            label = f"{base} {n}"
+        labels[member_id] = label
+        seen.add(label)
     rows = session.execute(
         select(
             Position.book_id,

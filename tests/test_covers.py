@@ -12,7 +12,7 @@ from test_books import post_book
 
 from booksync.cli import main
 from booksync.library.serialize import serialize_book
-from booksync.models import Blob, Book, SyncState, Token
+from booksync.models import Blob, Book, BookFile, SyncState, Token
 from booksync.storage import BlobStore
 
 METADATA = (
@@ -239,3 +239,21 @@ def test_extreme_series_index_still_uploads(
     )
     assert response.status_code == 201
     assert response.json()["book"]["series_index"] == 0.0
+
+
+def test_reextract_skips_book_without_epub_file(
+    client, db_engine, library_users, epub_factory, cli_env, capsys, caplog
+):
+    user = library_users[0]
+    book_id = UUID(
+        post_book(client, user, book_epub(epub_factory)).json()["book"]["id"]
+    )
+    with Session(db_engine) as session:
+        for file in session.scalars(
+            select(BookFile).where(BookFile.book_id == book_id)
+        ):
+            session.delete(file)
+        session.commit()
+    assert main(["books", "reextract"]) == 1
+    assert "1 failed" in capsys.readouterr().out
+    assert "no EPUB file" in caplog.text

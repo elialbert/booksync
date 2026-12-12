@@ -12,7 +12,12 @@ from booksync.models import Device, User
 
 
 def login(
-    session: Session, data: LoginInput, limiter: LoginRateLimiter, ip: str
+    session: Session,
+    data: LoginInput,
+    limiter: LoginRateLimiter,
+    ip: str,
+    *,
+    keep_device_name: bool = False,
 ) -> LoginResult:
     with limiter.attempt(data.username, ip) as reservation:
         user = find_user(session, data.username)
@@ -42,7 +47,9 @@ def login(
     if device is None:
         device = Device(user_id=user.id)
         session.add(device)
-    device.name = data.device.name
+        device.name = data.device.name
+    elif not keep_device_name:
+        device.name = data.device.name
     device.platform = data.device.platform
     device.client_version = data.device.client_version
     # Authentication requests are activity too; throttle reuse of an existing device.

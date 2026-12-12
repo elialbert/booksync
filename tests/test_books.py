@@ -554,3 +554,18 @@ def test_delete_stale_if_match_without_conflict_still_deletes(
     response = client.delete(path, headers={**second.headers, "If-Match": stale})
     assert response.status_code == 204
     assert client.get(path, headers=first.headers).json()["removed"] is True
+
+
+def test_download_of_book_without_epub_file_is_404(
+    client, db_engine, library_users, epub_factory
+):
+    user = library_users[0]
+    book = post_book(client, user, epub_factory()).json()["book"]
+    with Session(db_engine) as session:
+        for file in session.scalars(
+            select(BookFile).where(BookFile.book_id == UUID(book["id"]))
+        ):
+            session.delete(file)
+        session.commit()
+    response = client.get(f"/v1/books/{book['id']}/file", headers=user.headers)
+    assert response.status_code == 404, response.text
