@@ -1,7 +1,7 @@
 ---
 id: 40
 title: Web login lasts a year (persistent session cookie)
-owner: unassigned
+owner: claude (coordinator t1b)
 depends-on: none
 branch: task/40-web-login-year
 ---
