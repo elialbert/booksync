@@ -3,7 +3,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,17 @@ class Settings(BaseSettings):
     log_level: Literal["critical", "error", "warning", "info", "debug", "trace"] = (
         "info"
     )
+
+    @model_validator(mode="after")
+    def spool_dir_outside_data_dir(self) -> "Settings":
+        # Spool cleanup removes non-socket entries, so it must never reach data.
+        data, spool = self.data_dir.resolve(), self.convert_spool_dir.resolve()
+        if spool == data or data in spool.parents or spool in data.parents:
+            raise ValueError(
+                f"convert_spool_dir ({spool}) must differ from, and not contain "
+                f"or sit inside, data_dir ({data})"
+            )
+        return self
 
     @field_validator("convert_concurrency")
     @classmethod
