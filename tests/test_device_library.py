@@ -1397,3 +1397,42 @@ def test_clearing_a_missing_intent_is_a_noop(client, db_engine, library_users, b
     assert result["desired"]["rev"] == 0 and result["desired"]["state"] is None
     with Session(db_engine) as session:
         assert session.scalar(select(func.count()).select_from(Activity)) == before
+
+
+def test_budget_checks_of_different_users_do_not_block_each_other(
+    client, db_engine, library_users
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import text
+
+    from booksync.auth.request_budgets import enforce_budgets, user_lock_key
+
+    first, second = library_users[0], library_users[1]
+    kwargs = {"agent": True, "library": False, "mutation": False}
+    with Session(db_engine) as holder:
+        # Another user's budget check is stuck holding its lock.
+        holder.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": user_lock_key(first.user_id)},
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            other = pool.submit(
+                enforce_budgets,
+                db_engine,
+                token_id=second.token_id,
+                user_id=second.user_id,
+                **kwargs,
+            )
+            other.result(timeout=10)  # would hang on one global lock
+            same = pool.submit(
+                enforce_budgets,
+                db_engine,
+                token_id=first.token_id,
+                user_id=first.user_id,
+                **kwargs,
+            )
+            with pytest.raises(TimeoutError):
+                same.result(timeout=0.5)
+            holder.rollback()
+            same.result(timeout=10)
