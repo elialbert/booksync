@@ -1,6 +1,7 @@
 """Extract plain text in spine order using the bounded archive reader."""
 
 import codecs
+import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from defusedxml.ElementTree import parse
 
 from booksync.epub.metadata import CONTAINER, _local, _resolve
 from booksync.epub.safezip import SafeZip, UnsafeZip
+
+logger = logging.getLogger(__name__)
 
 CHUNK_CHARS = 2000
 BLOCKS = frozenset(
@@ -141,5 +144,12 @@ def extract_text(path: Path) -> Iterator[TextChunk]:
             href = _resolve(opf_path, item.get("href"))
             if href is None:
                 raise UnsafeZip("Unsafe spine href")
-            for start, value in _chunks(_blocks(archive, href)):
+            try:
+                # Materialize one chapter so a decode error late in the file
+                # cannot leave half of it indexed.
+                chunks = list(_chunks(_blocks(archive, href)))
+            except UnicodeDecodeError as error:
+                logger.warning("Skipping %s in search index: %s", href, error)
+                continue
+            for start, value in chunks:
                 yield TextChunk(href, index, start, value)
