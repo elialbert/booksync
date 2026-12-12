@@ -34,7 +34,13 @@ def is_https(request: Request) -> bool:
     return (
         peer is not None
         and any(peer in network for network in trusted)
-        and request.headers.get("x-forwarded-proto", "").lower() == "https"
+        # The last hop is the one our trusted proxy appended; earlier ones can
+        # be client-supplied.
+        and ",".join(request.headers.getlist("x-forwarded-proto"))
+        .rsplit(",", 1)[-1]
+        .strip()
+        .lower()
+        == "https"
     )
 
 
