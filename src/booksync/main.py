@@ -22,6 +22,7 @@ from booksync.db import create_db_engine, get_session
 from booksync.errors import install_error_handlers
 from booksync.web import router as web_router
 from booksync.web.routes import HERE as WEB_DIR
+from booksync.web.session import renew_session_cookie
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     # Budget reservation stays outside body buffering, before reading any bytes.
     app.middleware("http")(budget_middleware)
+    app.middleware("http")(renew_session_cookie)
     install_error_handlers(app)
     app.include_router(router)
     app.include_router(web_router)

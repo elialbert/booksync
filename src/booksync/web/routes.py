@@ -54,8 +54,10 @@ from booksync.web.reading import (
 )
 from booksync.web.session import (
     DEVICE_COOKIE,
+    DEVICE_COOKIE_MAX_AGE,
     LOGIN_CSRF_COOKIE,
     SESSION_COOKIE,
+    SESSION_COOKIE_MAX_AGE,
     Web,
     clear_cookie,
     csrf_matches,
@@ -283,13 +285,19 @@ def login_submit(
             response.headers.update(error.headers)
         return response
     response = redirect("/books")
-    set_cookie(request, response, SESSION_COOKIE, result.token)
+    set_cookie(
+        request,
+        response,
+        SESSION_COOKIE,
+        result.token,
+        max_age=SESSION_COOKIE_MAX_AGE,
+    )
     set_cookie(
         request,
         response,
         DEVICE_COOKIE,
         str(result.device_id),
-        max_age=400 * 24 * 3600,
+        max_age=DEVICE_COOKIE_MAX_AGE,
     )
     clear_cookie(response, LOGIN_CSRF_COOKIE)
     return response
