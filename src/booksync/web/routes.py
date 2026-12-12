@@ -258,7 +258,11 @@ def login_submit(
             ),
         )
         result = login(
-            session, data, request.app.state.login_rate_limiter, client_ip(request)
+            session,
+            data,
+            request.app.state.login_rate_limiter,
+            client_ip(request),
+            keep_device_name=True,  # the user may have renamed this browser
         )
     except (ApiError, ValidationError) as error:
         status = error.status if isinstance(error, ApiError) else 401
