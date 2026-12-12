@@ -1,7 +1,7 @@
 ---
 id: 39
 title: Test gaps and spec touch-ups from 0016 / #42 / #43 reviews
-owner: unassigned
+owner: claude (coordinator t1b)
 depends-on: none
 branch: task/39-test-gaps-spec-touchups
 ---
