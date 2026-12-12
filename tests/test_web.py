@@ -1645,8 +1645,9 @@ def test_create_agent_token_uses_csrf_and_fixed_scopes(
 def test_web_search_snippets_escape_hostile_text_and_wildcards(
     client: TestClient, db_engine: Engine, web: Browser, epub_factory
 ) -> None:
-    from booksync.search.indexer import index_pending
     from test_search import search_epub as search_epub_fixture
+
+    from booksync.search.indexer import index_pending
 
     make = search_epub_fixture.__wrapped__(epub_factory)
     hostile = (
