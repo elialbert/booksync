@@ -1417,22 +1417,26 @@ def test_budget_checks_of_different_users_do_not_block_each_other(
             {"key": user_lock_key(first.user_id)},
         )
         with ThreadPoolExecutor(max_workers=2) as pool:
-            other = pool.submit(
-                enforce_budgets,
-                db_engine,
-                token_id=second.token_id,
-                user_id=second.user_id,
-                **kwargs,
-            )
-            other.result(timeout=10)  # would hang on one global lock
-            same = pool.submit(
-                enforce_budgets,
-                db_engine,
-                token_id=first.token_id,
-                user_id=first.user_id,
-                **kwargs,
-            )
-            with pytest.raises(TimeoutError):
-                same.result(timeout=0.5)
-            holder.rollback()
-            same.result(timeout=10)
+            try:
+                other = pool.submit(
+                    enforce_budgets,
+                    db_engine,
+                    token_id=second.token_id,
+                    user_id=second.user_id,
+                    **kwargs,
+                )
+                other.result(timeout=10)  # would hang on one global lock
+                same = pool.submit(
+                    enforce_budgets,
+                    db_engine,
+                    token_id=first.token_id,
+                    user_id=first.user_id,
+                    **kwargs,
+                )
+                with pytest.raises(TimeoutError):
+                    same.result(timeout=0.5)
+                holder.rollback()
+                same.result(timeout=10)
+            finally:
+                # Never leave the lock held: executor shutdown would wait forever.
+                holder.rollback()
