@@ -1640,3 +1640,33 @@ def test_create_agent_token_uses_csrf_and_fixed_scopes(
         assert token.expires_at > datetime.now(UTC)
         assert token.scopes == ["read", "write"]
         assert session.get(Device, token.device_id).platform == "agent"
+
+
+def test_library_badge_labels_are_unique_within_the_team():
+    book_id, ids = uuid4(), [uuid4() for _ in range(4)]
+    names = ["Eli", "Eli 1", "Eli 1b", "eli"]
+    session = Mock()
+    session.execute.side_effect = [
+        Mock(all=lambda: []),
+        list(zip(ids, names, strict=True)),
+        [(book_id, i, 0, True) for i in ids],
+    ]
+    data = reading.library_reading_data(session, uuid4(), ids[0], [book_id])
+    labels = [member["label"] for member in data[str(book_id)]["members"]]
+    assert len(labels) == 4 and len(set(labels)) == 4
+
+
+def test_web_relogin_keeps_a_renamed_device_name(
+    client: TestClient, db_engine: Engine, users: None
+) -> None:
+    browser = Browser(client.app)
+    assert browser.login("eli").status_code == 303
+    with Session(db_engine) as session:
+        device = session.scalar(select(Device).where(Device.platform == "web"))
+        device.name = "Kitchen tablet"
+        session.commit()
+    browser.post("/web/logout")
+    assert browser.login("eli").status_code == 303
+    with Session(db_engine) as session:
+        names = session.scalars(select(Device.name).where(Device.platform == "web"))
+        assert list(names) == ["Kitchen tablet"]

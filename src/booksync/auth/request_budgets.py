@@ -1,5 +1,6 @@
 """Database-backed UTC-minute budgets, shared by all server processes."""
 
+import hashlib
 import logging
 import re
 import time
@@ -73,6 +74,13 @@ AGENT_ROUTES = {
 }
 
 
+def user_lock_key(user_id: UUID) -> int:
+    """Signed 63-bit advisory-lock key for one user's budget reservations."""
+    # Namespaced so it cannot collide with other advisory locks in this app.
+    digest = hashlib.sha256(f"budget:{user_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
+
+
 def enforce_budgets(
     engine: Engine,
     *,
@@ -100,10 +108,29 @@ def enforce_budgets(
     now = int(time.time())
     window = now // 60
     with Session(engine) as session:
-        # One short, independent transaction serializes reservation and pruning.
-        # This lock is separate from sync_state; never hold it while doing work.
-        session.execute(text("SELECT pg_advisory_xact_lock(2126026)"))
-        session.execute(delete(RequestBudget).where(RequestBudget.window < window))
+        # One short, independent transaction serializes this user's reservations.
+        # The lock is per user (token budgets belong to one user), so users never
+        # queue behind each other. Separate from sync_state; never hold it while
+        # doing work.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": user_lock_key(user_id)},
+        )
+        # Our own stale rows are covered by our lock; everyone else's are pruned
+        # opportunistically, skipping rows another pruner already holds.
+        session.execute(
+            delete(RequestBudget).where(
+                RequestBudget.window < window,
+                RequestBudget.key.in_([key for key, _ in budgets]),
+            )
+        )
+        session.execute(
+            text(
+                "DELETE FROM request_budgets WHERE key IN (SELECT key FROM "
+                'request_budgets WHERE "window" < :window FOR UPDATE SKIP LOCKED)'
+            ),
+            {"window": window},
+        )
         for key, limit in sorted(budgets):
             row = session.get(RequestBudget, key)
             if row is not None and row.count >= limit:
