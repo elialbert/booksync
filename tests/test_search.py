@@ -543,3 +543,32 @@ def test_non_utf8_chapter_is_skipped_and_the_rest_indexed(
     got = client.get(f"/v1/books/{book['id']}", headers=library_users[0].headers)
     assert got.json()["search_index"] == "ready"
     assert query(client, library_users[0], "jumps")["hits"]
+
+
+def test_late_decode_failure_leaves_no_partial_chapter(
+    client, db_engine, library_users, search_epub, tmp_path
+):
+    from booksync.epub.safezip import CHUNK_SIZE
+
+    para = b"<p>" + b"alpha beta gamma. " * 40 + b"</p>"
+    body = para * (3 * CHUNK_SIZE // len(para) + 1)
+    assert len(body) > 2 * CHUNK_SIZE
+    raw = b"<html><body>" + body + b"<p>bad \xff\xfe tail</p></body></html>"
+    data = search_epub(
+        chapters=["<p>Runs fine.</p>", "<p>placeholder</p>", "<p>Jumps too.</p>"],
+        raw={1: raw},
+    )
+    path = tmp_path / "book.epub"
+    path.write_bytes(data)
+    chunks = list(extract_text(path))
+    assert [c.spine_index for c in chunks] == [0, 2]
+    book = upload(client, library_users[0], data)
+    sweep(client, db_engine)
+    with db_engine.connect() as conn:
+        spines = set(
+            conn.execute(text("select distinct spine_index from book_text")).scalars()
+        )
+    assert spines == {0, 2}
+    assert query(client, library_users[0], "jumps")["hits"]
+    assert not query(client, library_users[0], "alpha")["hits"]
+    assert book["id"]

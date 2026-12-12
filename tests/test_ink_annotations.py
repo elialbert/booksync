@@ -3,6 +3,7 @@
 import copy
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -589,11 +590,35 @@ def test_ink_shape_is_checked_before_size(bad):
         patch(ink(layout={**ink()["layout"], "aspect_ratio": bad}))
 
 
-def test_ink_explicit_null_opacity_is_rejected_on_create_and_update():
+def test_ink_explicit_null_opacity_is_rejected_on_create():
     # Documented in §10: omitted opacity defaults to 0.35, explicit null is invalid.
     with pytest.raises(ApiError):
         patch(ink(opacity=None))
     assert patch(ink())["opacity"] == 0.35
+
+
+def test_ink_explicit_null_opacity_is_rejected_on_update(client, readers, epub_factory):
+    reader = readers[0]
+    book = upload(client, reader, epub_factory)
+    created = client.post(
+        f"/v1/books/{book['id']}/annotations",
+        headers=reader.headers,
+        json=ink(opacity=0.5),
+    )
+    assert created.status_code == 201, created.text
+    path = f"/v1/annotations/{created.json()['id']}"
+    before = client.get(path, headers=reader.headers).json()
+    assert before["opacity"] == 0.5
+    rejected = client.patch(
+        path,
+        headers={**reader.headers, "If-Match": f'"{before["rev"]}"'},
+        json={"opacity": None},
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert client.get(path, headers=reader.headers).json() == before
+    # Library-level partial update against the stored row, not row=None.
+    with pytest.raises(ApiError):
+        patch({"opacity": None}, row=SimpleNamespace(kind="ink"))
 
 
 def test_ink_markdown_export_escapes_the_colour(client, readers, epub_factory):

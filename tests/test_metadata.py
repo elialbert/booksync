@@ -732,3 +732,10 @@ def test_bounded_authors_never_splits_a_combining_sequence(tail):
     # An all-combining string still gets cut at the cap rather than emptied.
     (hostile,) = bounded_authors([{"name": "́" * 1000}])
     assert len(hostile["name"]) == MAX_AUTHOR_FIELD_LENGTH
+
+
+def test_truncate_text_drops_an_oversized_cluster_whole():
+    from booksync.library.extract import truncate_text
+
+    assert truncate_text("x" + "́" * 300, 256) == ""
+    assert truncate_text("́" * 300, 256) == "́" * 256

@@ -41,14 +41,19 @@ def truncate_text(value: str, limit: int) -> str:
     """Cut `value` to at most `limit` characters without splitting a cluster.
 
     Backs off to the start of the cluster the cut would land in. A string with
-    no usable boundary (all combining marks) is cut at the limit instead.
+    no usable boundary (all combining marks) is cut at the limit instead. A
+    cluster with a base that is itself longer than the limit is dropped whole.
     """
     if len(value) <= limit:
         return value
     cut = limit
     while cut > 0 and _continues_cluster(value[cut - 1], value[cut]):
         cut -= 1
-    return value[:cut] if cut > 0 else value[:limit]
+    if cut > 0:
+        return value[:cut]
+    # The whole prefix is one cluster. Drop it unless it has no base at all
+    # (the string starts with a mark), where there is nothing to keep it with.
+    return "" if not _continues_cluster("", value[0]) else value[:limit]
 
 
 def bounded_authors(authors: list[dict]) -> list[dict]:
