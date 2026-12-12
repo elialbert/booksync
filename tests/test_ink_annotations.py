@@ -170,7 +170,7 @@ def test_ink_nonfinite_numbers_rejected(field, value):
 @pytest.mark.parametrize("field", ("aspect_ratio", "font_size"))
 @pytest.mark.parametrize("value", (float("nan"), float("inf"), -float("inf")))
 def test_ink_nonfinite_layout_rejected(field, value):
-    with pytest.raises((ValueError, ApiError)):
+    with pytest.raises(ApiError):
         patch(ink(layout={**ink()["layout"], field: value}))
 
 
@@ -573,3 +573,40 @@ def test_ink_maximum_strokes_roundtrip(client, readers, epub_factory):
     assert result["status"] == "applied"
     rows = [c for c in pull(client, owner)["changes"] if c["type"] == "annotation"]
     assert len(rows) == 2 and all(c["data"]["strokes"] == strokes for c in rows)
+
+
+@pytest.mark.parametrize("bad", (float("nan"), float("inf"), 1e999))
+def test_ink_shape_is_checked_before_size(bad):
+    # json.dumps(allow_nan=False) would raise ValueError (a 500) on these if
+    # the size check ran before the shape check.
+    with pytest.raises(ApiError):
+        validate_strokes([[bad, 0]])
+    with pytest.raises(ApiError):
+        patch(ink(strokes=[[bad, 0]]))
+    with pytest.raises(ApiError):
+        patch(ink(layout={**ink()["layout"], "layout_id": bad}))
+    with pytest.raises(ApiError):
+        patch(ink(layout={**ink()["layout"], "aspect_ratio": bad}))
+
+
+def test_ink_explicit_null_opacity_is_rejected_on_create_and_update():
+    # Documented in §10: omitted opacity defaults to 0.35, explicit null is invalid.
+    with pytest.raises(ApiError):
+        patch(ink(opacity=None))
+    assert patch(ink())["opacity"] == 0.35
+
+
+def test_ink_markdown_export_escapes_the_colour(client, readers, epub_factory):
+    reader = readers[0]
+    book = upload(client, reader, epub_factory)
+    response = client.post(
+        f"/v1/books/{book['id']}/annotations",
+        headers=reader.headers,
+        json=ink(color="*x*\n# Injected <b>"),
+    )
+    assert response.status_code == 201, response.text
+    text = client.get(
+        f"/v1/books/{book['id']}/annotations?format=markdown", headers=reader.headers
+    ).text
+    assert "Ink: \\*x\\* \\# Injected \\<b\\>, 2 stroke(s)" in text
+    assert not any(line.startswith("# Injected") for line in text.splitlines())
