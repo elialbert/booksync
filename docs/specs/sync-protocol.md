@@ -1658,7 +1658,7 @@ username and password and uses the same `login` function and rate limiter as
 sending `X-Forwarded-Proto: https`). A second cookie remembers the web device
 id so logging in again from the same browser reuses that device. Only a
 `device` token of a `web` device is accepted from the cookie; a pasted API or app
-token is not a login. `POST /web/logout` revokes the token. Disabled users
+token is not a login. The session cookie lasts 365 days, renewed on each authenticated page load; the token itself never expires. `POST /web/logout` revokes the token. Disabled users
 cannot log in, and an existing session of a user who is then disabled stops
 working like any token (§3.1). Every response is `Cache-Control: no-store`.
 

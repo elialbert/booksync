@@ -20,6 +20,7 @@ DEVICE_COOKIE = "booksync_device"
 LOGIN_CSRF_COOKIE = "booksync_login_csrf"
 WEB_PATH = "/web"
 DEVICE_COOKIE_MAX_AGE = 400 * 24 * 3600
+SESSION_COOKIE_MAX_AGE = 365 * 24 * 3600
 
 
 def is_https(request: Request) -> bool:
@@ -119,6 +120,8 @@ def web_session(
     # Only sessions this UI created: a pasted app or API token is not a login.
     if principal.token_kind != "device" or principal.device.platform != "web":
         raise auth_error("invalid_token")
+    # Sliding renewal: renew_session_cookie re-sets the cookie on the response.
+    request.state.renew_session = secret
     return WebSession(
         principal=principal,
         csrf=session_csrf(bytes(principal.token.token_hash)),
@@ -127,3 +130,22 @@ def web_session(
 
 
 Web = Annotated[WebSession, Depends(web_session)]
+
+
+async def renew_session_cookie(request: Request, call_next) -> Response:
+    """Re-set the session cookie after each authenticated web request.
+
+    The year then counts from last use. No database work: the token itself
+    never expires. Responses that already set or clear the cookie are left
+    alone, so logout and rejected sessions still end it.
+    """
+    response = await call_next(request)
+    secret = getattr(request.state, "renew_session", None)
+    if secret and not any(
+        value.startswith(f"{SESSION_COOKIE}=")
+        for value in response.headers.getlist("set-cookie")
+    ):
+        set_cookie(
+            request, response, SESSION_COOKIE, secret, max_age=SESSION_COOKIE_MAX_AGE
+        )
+    return response

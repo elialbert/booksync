@@ -1733,3 +1733,55 @@ def test_web_relogin_keeps_a_renamed_device_name(
     with Session(db_engine) as session:
         names = session.scalars(select(Device.name).where(Device.platform == "web"))
         assert list(names) == ["Kitchen tablet"]
+
+
+def _cookie_header(response, name: str) -> str | None:
+    return next(
+        (
+            c
+            for c in response.headers.get_list("set-cookie")
+            if c.startswith(f"{name}=")
+        ),
+        None,
+    )
+
+
+def test_session_cookie_lasts_a_year_and_renews_on_use(
+    client: TestClient, db_engine: Engine, users: None
+) -> None:
+    browser = Browser(client.app)
+    response = browser.login("eli")
+    year = 365 * 24 * 3600
+    assert f"Max-Age={year}" in _cookie_header(response, "booksync_session")
+    with Session(db_engine) as session:
+        # Nothing server-side expires: neither the login token nor the device.
+        assert session.scalar(select(Token)).expires_at is None
+    page = browser.get("/web/books")
+    renewed = _cookie_header(page, "booksync_session")
+    assert renewed is not None and f"Max-Age={year}" in renewed
+    assert "HttpOnly" in renewed and "SameSite=lax" in renewed
+    assert "Path=/web" in renewed
+    # Anonymous pages do not mint a session cookie.
+    assert (
+        _cookie_header(Browser(client.app).get("/web/login"), "booksync_session")
+        is None
+    )
+
+
+def test_logout_clears_long_lived_cookie_and_revoked_token_is_rejected(
+    client: TestClient, users: None
+) -> None:
+    browser = Browser(client.app)
+    browser.login("eli")
+    secret = browser.http.cookies.get("booksync_session")
+    csrf = CSRF.search(browser.get("/web/books").text).group(1)
+    out = browser.http.post("/web/logout", data={"csrf": csrf})
+    cleared = _cookie_header(out, "booksync_session")
+    assert cleared is not None and "Max-Age=0" in cleared
+    assert len(out.headers.get_list("set-cookie")) >= 1
+    stale = Browser(client.app)
+    stale.http.cookies.set("booksync_session", secret, path="/web")
+    rejected = stale.get("/web/books")
+    assert rejected.headers["location"] == "/web/login"
+    cleared = _cookie_header(rejected, "booksync_session")
+    assert cleared is not None and "Max-Age=0" in cleared
