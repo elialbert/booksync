@@ -1,6 +1,7 @@
 """Extract plain text in spine order using the bounded archive reader."""
 
 import codecs
+import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from defusedxml.ElementTree import parse
 
 from booksync.epub.metadata import CONTAINER, _local, _resolve
 from booksync.epub.safezip import SafeZip, UnsafeZip
+
+logger = logging.getLogger(__name__)
 
 CHUNK_CHARS = 2000
 BLOCKS = frozenset(
@@ -60,17 +63,30 @@ class _Blocks(HTMLParser):
             self.parts.append(re.sub(r"\s", " ", data))
 
 
+def _decoder(data: bytes) -> codecs.IncrementalDecoder:
+    encoding = (
+        "utf-16"
+        if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+        else "utf-8-sig"
+    )
+    return codecs.getincrementaldecoder(encoding)()
+
+
+def _check_decodes(archive: SafeZip, href: str) -> None:
+    decoder = None
+    for data in archive.chunks(href):
+        decoder = decoder or _decoder(data)
+        decoder.decode(data)
+    if decoder is not None:
+        decoder.decode(b"", final=True)
+
+
 def _blocks(archive: SafeZip, href: str) -> Iterator[str]:
     parser = _Blocks()
     decoder = None
     for data in archive.chunks(href):
         if decoder is None:
-            encoding = (
-                "utf-16"
-                if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
-                else "utf-8-sig"
-            )
-            decoder = codecs.getincrementaldecoder(encoding)()
+            decoder = _decoder(data)
         parser.feed(decoder.decode(data))
         yield from parser.blocks
         parser.blocks.clear()
@@ -141,5 +157,13 @@ def extract_text(path: Path) -> Iterator[TextChunk]:
             href = _resolve(opf_path, item.get("href"))
             if href is None:
                 raise UnsafeZip("Unsafe spine href")
+            try:
+                # Decode once without keeping anything, so a bad byte late in
+                # the file cannot leave half of the chapter indexed. Memory
+                # stays bounded however large the chapter is.
+                _check_decodes(archive, href)
+            except UnicodeDecodeError as error:
+                logger.warning("Skipping %s in search index: %s", href, error)
+                continue
             for start, value in _chunks(_blocks(archive, href)):
                 yield TextChunk(href, index, start, value)

@@ -457,3 +457,57 @@ def test_over_long_tag_and_author_text_is_422(client, readers, epub_factory):
         assert response.status_code == 422
     ok = {"tags": ["x" * 256], "authors": [{"name": "y" * 256}]}
     assert client.patch(path, headers=readers[0].headers, json=ok).status_code == 200
+
+
+def test_push_over_long_tag_and_author_text_is_rejected(client, readers, epub_factory):
+    book = upload(client, readers[0], epub_factory)
+    for fields in (
+        {"tags": ["x" * 257]},
+        {"authors": [{"name": "x" * 257}]},
+        {"authors": [{"name": "ok", "sort_name": "x" * 257}]},
+        {"authors": [{"name": "ok", "role": "x" * 257}]},
+    ):
+        op = dict(
+            op_id=str(uuid4()),
+            type="book",
+            action="update",
+            id=book["id"],
+            base_rev=0,
+            fields=fields,
+        )
+        assert push(client, readers[0], op).json()["results"][0]["status"] == "rejected"
+    path = f"/v1/books/{book['id']}"
+    assert client.get(path, headers=readers[0].headers).json()["rev"] == book["rev"]
+
+
+def test_tag_union_of_exactly_the_cap_succeeds_and_one_more_is_rejected(
+    client, readers, epub_factory
+):
+    book = upload(client, readers[0], epub_factory)
+    path = f"/v1/books/{book['id']}"
+    first = [str(i) for i in range(MAX_TAGS - 1)]
+    assert (
+        client.patch(path, headers=readers[0].headers, json={"tags": first}).status_code
+        == 200
+    )
+
+    def tags_op(tags):
+        return dict(
+            op_id=str(uuid4()),
+            type="book",
+            action="update",
+            id=book["id"],
+            base_rev=0,
+            fields={"tags": tags},
+        )
+
+    # 63 stored + 1 concurrent new tag = exactly 64: accepted, union stored.
+    result = push(client, readers[1], tags_op(["fits"])).json()["results"][0]
+    assert result["status"] in {"applied", "merged"}
+    stored = client.get(path, headers=readers[0].headers).json()["tags"]
+    assert len(stored) == MAX_TAGS and "fits" in stored
+    # One more concurrent tag would make 65: rejected, nothing stored.
+    result = push(client, readers[0], tags_op(["one-too-many"])).json()["results"][0]
+    assert result["status"] == "rejected"
+    stored = client.get(path, headers=readers[0].headers).json()["tags"]
+    assert len(stored) == MAX_TAGS and "one-too-many" not in stored

@@ -537,6 +537,25 @@ def test_delete_stale_if_match_conflict_returns_current_row(
     )
 
 
+def test_delete_stale_if_match_without_conflict_still_deletes(
+    client, library_users, epub_factory
+):
+    first, second = library_users
+    book = post_book(client, first, epub_factory()).json()["book"]
+    path = f"/v1/books/{book['id']}"
+    stale = f'"{book["rev"]}"'
+    # An unrelated field changes after `stale`; `removed` is untouched.
+    assert (
+        client.patch(path, headers=first.headers, json={"tags": ["later"]}).status_code
+        == 200
+    )
+    current = client.get(path, headers=first.headers).json()
+    assert current["rev"] > book["rev"]
+    response = client.delete(path, headers={**second.headers, "If-Match": stale})
+    assert response.status_code == 204
+    assert client.get(path, headers=first.headers).json()["removed"] is True
+
+
 def test_download_of_book_without_epub_file_is_404(
     client, db_engine, library_users, epub_factory
 ):

@@ -17,7 +17,7 @@ from booksync.search.query import SEARCH_SQL
 
 @pytest.fixture
 def search_epub(epub_factory):
-    def make(*, language="en", title="Search book", chapters=None):
+    def make(*, language="en", title="Search book", chapters=None, raw=None):
         chapters = (
             chapters
             if chapters is not None
@@ -41,17 +41,16 @@ def search_epub(epub_factory):
             f"<dc:title>{title}</dc:title><dc:language>{language}</dc:language>"
             f"</metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"
         )
-        return epub_factory(
-            overrides={"OEBPS/book.opf": opf.encode()},
-            extra={
-                f"OEBPS/Text/{i}.xhtml": (
-                    '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
-                    "<title>Hidden title</title><style>hiddenstyle</style></head>"
-                    f"<body>{body}</body></html>"
-                ).encode()
-                for i, body in enumerate(chapters)
-            },
-        )
+        files = {
+            f"OEBPS/Text/{i}.xhtml": (
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                "<title>Hidden title</title><style>hiddenstyle</style></head>"
+                f"<body>{body}</body></html>"
+            ).encode()
+            for i, body in enumerate(chapters)
+        }
+        files.update({f"OEBPS/Text/{i}.xhtml": data for i, data in (raw or {}).items()})
+        return epub_factory(overrides={"OEBPS/book.opf": opf.encode()}, extra=files)
 
     return make
 
@@ -522,3 +521,54 @@ def test_search_gin_plan_and_blob_cascade(db_engine):
         session.flush()
         connection.execute(delete(Blob).where(Blob.sha256 == "a" * 64))
         assert connection.scalar(select(func.count()).select_from(BookText)) == 0
+
+
+def test_non_utf8_chapter_is_skipped_and_the_rest_indexed(
+    client, db_engine, library_users, search_epub, tmp_path, caplog
+):
+    import logging
+
+    data = search_epub(
+        chapters=["<p>Runs fine.</p>", "<p>placeholder</p>", "<p>Jumps too.</p>"],
+        raw={1: b"<html><body><p>caf\xe9 broken latin1 \xff\xfe</p></body></html>"},
+    )
+    path = tmp_path / "book.epub"
+    path.write_bytes(data)
+    with caplog.at_level(logging.WARNING, logger="booksync.epub.text"):
+        chunks = list(extract_text(path))
+    assert [c.spine_index for c in chunks] == [0, 2]
+    assert "Text/1.xhtml" in caplog.text
+    book = upload(client, library_users[0], data)
+    sweep(client, db_engine)
+    got = client.get(f"/v1/books/{book['id']}", headers=library_users[0].headers)
+    assert got.json()["search_index"] == "ready"
+    assert query(client, library_users[0], "jumps")["hits"]
+
+
+def test_late_decode_failure_leaves_no_partial_chapter(
+    client, db_engine, library_users, search_epub, tmp_path
+):
+    from booksync.epub.safezip import CHUNK_SIZE
+
+    para = b"<p>" + b"alpha beta gamma. " * 40 + b"</p>"
+    body = para * (3 * CHUNK_SIZE // len(para) + 1)
+    assert len(body) > 2 * CHUNK_SIZE
+    raw = b"<html><body>" + body + b"<p>bad \xff\xfe tail</p></body></html>"
+    data = search_epub(
+        chapters=["<p>Runs fine.</p>", "<p>placeholder</p>", "<p>Jumps too.</p>"],
+        raw={1: raw},
+    )
+    path = tmp_path / "book.epub"
+    path.write_bytes(data)
+    chunks = list(extract_text(path))
+    assert [c.spine_index for c in chunks] == [0, 2]
+    book = upload(client, library_users[0], data)
+    sweep(client, db_engine)
+    with db_engine.connect() as conn:
+        spines = set(
+            conn.execute(text("select distinct spine_index from book_text")).scalars()
+        )
+    assert spines == {0, 2}
+    assert query(client, library_users[0], "jumps")["hits"]
+    assert not query(client, library_users[0], "alpha")["hits"]
+    assert book["id"]

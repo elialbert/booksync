@@ -688,6 +688,54 @@ def test_extracted_authors_are_truncated_to_stored_limits(caplog):
         result = bounded_authors(authors)
     assert len(result) == MAX_AUTHORS
     assert all(len(a["name"]) == MAX_AUTHOR_FIELD_LENGTH for a in result)
-    assert "Truncated extracted authors" in caplog.text
+    assert "Dropped extracted authors" in caplog.text
     short = [{"name": "A"}]
     assert bounded_authors(short) == short
+
+
+def test_bounded_authors_log_says_what_was_cut(caplog):
+    import logging
+
+    from booksync.library.extract import bounded_authors
+    from booksync.sync.edits import MAX_AUTHOR_FIELD_LENGTH, MAX_AUTHORS
+
+    with caplog.at_level(logging.INFO, logger="booksync.library.extract"):
+        bounded_authors([{"name": "n" * (MAX_AUTHOR_FIELD_LENGTH + 1)}])
+    assert "entries" not in caplog.text
+    assert f"{MAX_AUTHOR_FIELD_LENGTH} characters" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="booksync.library.extract"):
+        bounded_authors([{"name": "n"}] * (MAX_AUTHORS + 1))
+    assert f"{MAX_AUTHORS} entries" in caplog.text
+    assert "characters" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "é̂",  # base plus two combining marks
+        "\U0001f469‍\U0001f467",  # ZWJ emoji sequence
+        "❤️",  # base plus variation selector
+    ],
+)
+def test_bounded_authors_never_splits_a_combining_sequence(tail):
+    from booksync.library.extract import bounded_authors
+    from booksync.sync.edits import MAX_AUTHOR_FIELD_LENGTH
+
+    # The sequence straddles the cap: its base sits just inside it.
+    name = "a" * (MAX_AUTHOR_FIELD_LENGTH - 1) + tail
+    (result,) = bounded_authors([{"name": name}])
+    assert result["name"] == "a" * (MAX_AUTHOR_FIELD_LENGTH - 1)
+    # A sequence that fits whole is kept whole.
+    fits = "a" * (MAX_AUTHOR_FIELD_LENGTH - len(tail)) + tail
+    assert bounded_authors([{"name": fits}])[0]["name"] == fits
+    # An all-combining string still gets cut at the cap rather than emptied.
+    (hostile,) = bounded_authors([{"name": "́" * 1000}])
+    assert len(hostile["name"]) == MAX_AUTHOR_FIELD_LENGTH
+
+
+def test_truncate_text_drops_an_oversized_cluster_whole():
+    from booksync.library.extract import truncate_text
+
+    assert truncate_text("x" + "́" * 300, 256) == ""
+    assert truncate_text("́" * 300, 256) == "́" * 256

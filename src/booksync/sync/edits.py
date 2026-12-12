@@ -81,7 +81,6 @@ def validate_json_size(value: object, limit: int) -> None:
 
 
 def validate_strokes(strokes: object) -> None:
-    validate_json_size(strokes, 65536)
     if not isinstance(strokes, list) or not strokes:
         raise invalid_op()
     points = 0
@@ -93,6 +92,8 @@ def validate_strokes(strokes: object) -> None:
         points += len(stroke) // 2
     if points > 4000:
         raise invalid_op()
+    # Shape first: the size check serializes, which must only see valid JSON.
+    validate_json_size(strokes, 65536)
 
 
 def validate_number(value: object, lower: float, upper: float) -> None:
@@ -111,7 +112,6 @@ def validate_layout(layout: object) -> None:
     reject_unknown(layout, keys)
     if layout.keys() != keys:
         raise invalid_op()
-    validate_json_size(layout, 1024)
     validate_number(layout["aspect_ratio"], 0.1, 10.0)
     if layout["aspect_ratio"] == 10.0:
         raise invalid_op()
@@ -121,6 +121,7 @@ def validate_layout(layout: object) -> None:
         or not 1 <= len(layout["layout_id"]) <= 128
     ):
         raise invalid_op()
+    validate_json_size(layout, 1024)
 
 
 class Author(BaseModel):

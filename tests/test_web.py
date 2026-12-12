@@ -1642,6 +1642,69 @@ def test_create_agent_token_uses_csrf_and_fixed_scopes(
         assert session.get(Device, token.device_id).platform == "agent"
 
 
+def test_web_search_snippets_escape_hostile_text_and_wildcards(
+    client: TestClient, db_engine: Engine, web: Browser, epub_factory
+) -> None:
+    from test_search import search_epub as search_epub_fixture
+
+    from booksync.search.indexer import index_pending
+
+    make = search_epub_fixture.__wrapped__(epub_factory)
+    hostile = (
+        "<p>Runs &lt;script&gt;alert(1)&lt;/script&gt; "
+        "&lt;img src=x onerror=alert(1)&gt; 100% sure_thing.</p>"
+    )
+    upload_response = web.http.post(
+        "/web/books/upload",
+        data={"csrf": web.csrf},
+        files={
+            "file": (
+                "h.epub",
+                make(chapters=[hostile], title="Hostile"),
+                "application/epub+zip",
+            )
+        },
+    )
+    assert upload_response.status_code == 303
+    with Session(db_engine) as session:
+        index_pending(session, client.app.state.settings)
+    page = web.get("/web/books", params={"q": "runs"}).text
+    assert "Matches inside books" in page
+    matches = page.split("Matches inside books", 1)[1].split("</ul>", 1)[0]
+    assert "<script" not in matches and "<img" not in matches
+    assert "&lt;script&gt;" in matches and "&lt;img" in matches
+    assert "<mark>Runs</mark>" in matches
+    # `%` and `_` in a library query are literals, not LIKE wildcards.
+    assert "Hostile" in web.get("/web/books", params={"q": "Hostile"}).text
+    for wildcard in ("%", "_", "H_stile", "H%e"):
+        assert "Hostile" not in web.get("/web/books", params={"q": wildcard}).text
+
+
+def test_web_device_and_token_actions_are_owner_only(
+    client: TestClient, db_engine: Engine, web: Browser
+) -> None:
+    phone = rest_login(client, "eli")
+    device_id, token_id = phone["device_id"], phone["token_id"]
+    # `sara` shares eli's tenant; `mallory` does not. Neither may act on eli's
+    # device or token, and neither may learn that they exist.
+    for who in ("sara", "mallory"):
+        other = make_web(client, who)
+        assert str(device_id) not in other.get("/web/devices").text
+        assert str(token_id) not in other.get("/web/devices").text
+        rename = other.post(f"/web/devices/{device_id}/rename", {"name": "Pwned"})
+        delete = other.post(f"/web/devices/{device_id}/delete")
+        revoke = other.post(f"/web/tokens/{token_id}/revoke")
+        assert rename.status_code == 404, who
+        assert delete.status_code == 404, who
+        assert revoke.status_code == 404, who
+    headers = bearer(phone["token"])
+    assert client.get("/v1/me", headers=headers).status_code == 200
+    names = {
+        d["id"]: d["name"] for d in client.get("/v1/devices", headers=headers).json()
+    }
+    assert names[device_id] != "Pwned"
+
+
 def test_library_badge_labels_are_unique_within_the_team():
     book_id, ids = uuid4(), [uuid4() for _ in range(4)]
     names = ["Eli", "Eli 1", "Eli 1b", "eli"]

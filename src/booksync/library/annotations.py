@@ -185,7 +185,8 @@ def list_annotations(
                         if quote
                         else None,
                         row.note,
-                        f"Ink: {row.color}, {len(row.strokes)} stroke(s)"
+                        f"Ink: {markdown_title(row.color)}, "
+                        f"{len(row.strokes)} stroke(s)"
                         if row.kind == "ink"
                         else None,
                         f"Location: {row.locator['href']}",
