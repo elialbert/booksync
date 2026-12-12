@@ -156,14 +156,16 @@ POST /v1/tokens            (device token with write scope)
 {"id": "c9…", "token": "bks_…", "prefix": "bks_6Q2M", "device_id": "77…", "scopes": ["read"], "expires_at": null}
 ```
 
-The secret is returned once. `GET /v1/tokens` lists all the user's tokens,
-including device, api and agent kinds, without secrets, so a single stale
+The secret is returned once. `GET /v1/tokens` returns a plain JSON array (no
+pagination) of all the user's tokens, including device, api and agent kinds,
+without secrets, so a single stale
 device token can be revoked with `DELETE /v1/tokens/{id}`. The `agent` kind
 and its stricter credential restrictions are specified in §21.3.
 
 ### 3.4 Devices
 
-`GET /v1/devices` → `[{id, name, platform, client_version, created_at, last_seen_at, last_pull_rev, revoked_at, current: bool}]`.
+`GET /v1/devices` returns a plain JSON array (no pagination):
+`[{id, name, platform, client_version, created_at, last_seen_at, last_pull_rev, revoked_at, current: bool}]`.
 §21.4 adds optional `library_management` capability/reporting metadata.
 `PATCH /v1/devices/{id}` renames. `DELETE /v1/devices/{id}` revokes the device
 and all its tokens; its history (positions, authored annotations) remains.
@@ -298,7 +300,8 @@ stroke (Q22, §18). Multiple `ink` records may exist on the same page.
   singleton strokes of `[10000,10000]`) (Q23, §18). Empty `strokes` (`[]`) is
   rejected: erasing the last stroke deletes the record (tombstone) instead.
 - **`opacity`**: translucent ink alpha in `(0, 1]` (booleans and non-finite
-  numbers rejected). Omitted on create defaults to `0.35`.
+  numbers rejected). Omitted on create defaults to `0.35`; an explicit `null`
+  is rejected, on create and on update.
 - **`width`**: normalized stroke width relative to the authored page content
   box width in `(0, 0.25]` (e.g. `0.03` ≈ 3% of page content box width).
 - **`layout`**: layout fingerprint object recording the authored page geometry
@@ -980,8 +983,9 @@ Kindle input is converted by Calibre's `ebook-convert` in the isolated,
 networkless Compose converter service over a shared spool and Unix socket.
 The worker must be PID 1 in its own PID namespace with private `/proc` (no
 init wrapper or host PID mode). It serializes jobs and, at startup and before
-replying to each job, repeatedly SIGKILLs and reaps every other process until
-none remain. This includes double-forked descendants that escaped the job's
+replying to each job, repeatedly SIGKILLs and reaps every other process of its
+own uid until none remain; other users' processes (such as a root-owned
+healthcheck exec) are left alone. This includes double-forked descendants that escaped the job's
 process group with `setsid()`. If cleanup fails or takes over 5 s, the worker
 exits, tearing down the namespace before any later job can run.
 The app copies the output through a no-follow regular-file descriptor into
@@ -1106,7 +1110,7 @@ where noted in §3.1).
 | `GET /v1/books?q=&tag=&removed=false&sort=title\|added\|recent&limit=&page_token=` | List the caller's tenant library. `q` matches title, author, series. `sort=recent` uses the caller's positions. |
 | `GET /v1/books/{id}` | One book in the caller's tenant, with the caller's `position` and `favorite` embedded (`favorite: false` when the caller has no book state row). |
 | `PATCH /v1/books/{id}` | Edit metadata (any member of the tenant). A `favorite` field in the body writes the caller's book state in the same transaction (last-writer-wins: `If-Match` applies to the book row only); changing both the book and the book state allocates two consecutive revs. The response embeds `favorite` like `GET`. `409 precondition_failed` with the current row when `If-Match` is stale and a field conflicts. |
-| `DELETE /v1/books/{id}` | Soft remove for the caller's tenant: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed A stale `If-Match` returns `409 precondition_failed` with the current row (`entity`) when `removed` was changed by another device after that revision (§8, same rule as `PATCH`); a stale `If-Match` with no conflicting `removed` change still applies, per field-level merge. `?purge=true` purges within the caller's tenant, tombstoning every live position, book state and annotation on it in that tenant (with global blob GC across all tenants); requires a `device`-kind token (`403 forbidden`). |
+| `DELETE /v1/books/{id}` | Soft remove for the caller's tenant: a `removed=true` write through the merge engine (§8), so it records `field_meta.removed`, honours `If-Match`, and is a no-op without a new rev if already removed. A stale `If-Match` returns `409 precondition_failed` with the current row (`entity`) when `removed` was changed by another device after that revision (§8, same rule as `PATCH`); a stale `If-Match` with no conflicting `removed` change still applies, per field-level merge. `?purge=true` purges within the caller's tenant, tombstoning every live position, book state and annotation on it in that tenant (with global blob GC across all tenants); requires a `device`-kind token (`403 forbidden`). |
 | `GET /v1/books/{id}/positions` | The caller's current position plus each of the caller's devices' last reported position (for "furthest read"). Caller-only. |
 | `GET /v1/books/{id}/team/positions` | Read-only current positions of eligible teammates (`user_id != caller.id`, `share_with_team = true`, `disabled_at IS NULL`) on this book (scope `read`). |
 | `GET /v1/books/{id}/annotations?kind=&limit=&page_token=` | The caller's live annotations in reading order: `total_progression NULLS LAST, created_at, id`. `kind` accepts `highlight`, `note`, `bookmark`, `ink`. `?format=markdown` exports (for `ink`, emits a brief summary with color, stroke count and location). Caller-only. |
@@ -2755,7 +2759,9 @@ additive, with no backfill. Downgrade drops the table and its data.
 ### 23.3 Which scope a key uses
 
 **The client decides** the scope of each key, and the server stores what it is
-sent. All clients of one user must agree, so they SHOULD follow this table:
+sent. A client picks its `device_type` itself: `phone` on an iPhone, `tablet`
+on an iPad, and for any other device a lowercase name matching
+`^[a-z][a-z0-9_]{0,31}$`. All clients of one user must agree, so they SHOULD follow this table:
 
 | Scope | Keys |
 | --- | --- |
